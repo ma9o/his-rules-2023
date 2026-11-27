@@ -13,6 +13,7 @@ At session start, the Game Master records the **tmux pane map** in the gitignore
 ## Roles
 
 ### Game Master (Orchestrator) AI
+- **Session setup:** At game start, follow [Session Setup & Tooling](#session-setup--tooling) — verify VASSAL via `/api/health` (detecting the human's `seatedSide`), split the provided subagents tmux window evenly into 5 panes, launch the user's chosen harness in each, record the pane mapping in `.his-session.json` via `msg.py init`, start `chat_watcher.py`, and brief each Power AI on its assigned power.
 - **Owns high-level flow:** Drives the [Sequence of Play](rules/07-sequence-of-play.md) and rules ([`rules/`](rules/)), advances turns/phases, deals cards, handles bookkeeping, and resolves neutral/contested mechanics (dice, sieges, debates, winter, New World).
 - **Trust-but-verify pacing:** Trust each player (human and Power AIs) to execute legal actions on their own during impulses, diplomacy, and deployment — do not micromanage step-by-step or stall the game to pre-approve routine moves. Instead, verify the resulting board state/log at the end of an impulse, diplomacy sequence, or phase; keep the game moving, and only intervene (via `POST /api/undo` or a `.vsav` checkpoint if necessary) when a real rules error needs correcting.
 - **Checkpoints:** Save a `.vsav` checkpoint into the gitignored `saves/` folder (`POST /api/game/save`, e.g. `saves/t2-diplomacy.vsav`, `saves/t2-action.vsav`) at phase boundaries, since `POST /api/undo` caps at 20 commands.
@@ -27,7 +28,7 @@ At session start, the Game Master records the **tmux pane map** in the gitignore
   - Always passes `"actor": "<OwnPower>"` on `POST` actions so VASSAL attributes card plays, dice rolls, and movements cleanly.
 - **Impulse hand-back:** When finished with an impulse, Spring Deployment, or diplomacy step, notify the GM via `msg.py --from <OwnPower> --to GM "[DONE] <1-line summary>"`.
 - **Contested pause points:** Execute routine CP/movement/reformation actions directly, **but** pause and ping the GM before rolling dice whenever another power has a reaction window (Interception, Avoid Battle, Withdraw into Fortification, Response/Combat cards, Theological Debates, or simultaneous Diet of Worms). For simultaneous hidden plays (Diet of Worms, Combat Cards), participating AI(s) commit their choice to the GM via `msg.py` first, then the human declares/plays theirs, then both reveal.
-- **References:** Consult your power's strategy guide in [`player-aids/strategy/`](player-aids/strategy/), the verified map topology in [`rules/map.md`](rules/map.md), and verbatim card text in [`rules/cards.md`](rules/cards.md) (also returned live by `/api/hand`).
+- **References:** Consult the Rule Book ([`README.md`](README.md) → [`rules/`](rules/)), your power's strategy guide ([`player-aids/strategy/`](player-aids/strategy/)), verified map topology ([`rules/map.md`](rules/map.md)), verbatim card text ([`rules/cards.md`](rules/cards.md), also returned live by `/api/hand`), and the bridge API ([`vassal-bridge/README.md`](vassal-bridge/README.md)).
 
 ### Human Player (×1)
 - Plays board actions directly in the VASSAL GUI seated as their chosen power.
@@ -57,19 +58,31 @@ At session start, the Game Master records the **tmux pane map** in the gitignore
 
 ---
 
-## Session Manifest, Messaging (`msg.py`), & Chat Push (`chat_watcher.py`)
+## Session Setup & Tooling
 
-### 1. Initialize `.his-session.json` (GM, once per session)
-```bash
-python3 vassal-bridge/msg.py init \
-  --pane GM=his:1.1 \
-  --pane Ottoman=his:1.2 \
-  --pane Hapsburgs=his:1.3 \
-  --pane England=his:1.4 \
-  --pane France=his:2.1 \
-  --pane Protestant=his:2.2
-```
-*(Omit the human-controlled power — auto-detected from `/api/health` or inferred from the 5 assigned powers. Also creates `saves/`.)*
+### 1. Boot the 5 Power AI Panes & Record the Session (GM, once per session)
+The human normally starts with VASSAL open (already seated as their power) and a tmux window ready for the 5 Power AIs, then tells the GM which window and agent harness command to use. To bootstrap the game:
+
+1. **Detect the human power:** `curl -s http://127.0.0.1:18421/api/health` — confirm `lockHumanHand=true` and note `seatedSide` (the remaining 5 major powers go to AIs).
+2. **Spawn 5 evenly divided panes in the subagents window (`<win>`):** Starting from its 1 existing pane, split 4 times in the repo root, re-tiling after each split so tmux never hits `pane too small`:
+   ```bash
+   for _ in 1 2 3 4; do
+     tmux split-window -t <win> -c "$PWD"
+     tmux select-layout -t <win> tiled
+   done
+   ```
+3. **Label panes & launch the chosen harness:** List the 5 pane IDs (`tmux list-panes -t <win> -F '#{session_name}:#{window_index}.#{pane_index}'`), assign the 5 non-human powers in Impulse Order (`Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`, `Protestant` minus the human), set pane titles (`tmux select-pane -t <pane> -T <Power>`), and start the requested harness command in each shell pane.
+4. **Record the session manifest (`.his-session.json`):** Get the GM's own pane (`tmux display-message -p '#{session_name}:#{window_index}.#{pane_index}'`) and run `msg.py init` (omitting the human power — auto-detected from `/api/health`; also creates `saves/`):
+   ```bash
+   python3 vassal-bridge/msg.py init \
+     --pane GM=his:1.1 \
+     --pane Ottoman=his:2.1 \
+     --pane Hapsburgs=his:2.2 \
+     --pane England=his:2.3 \
+     --pane France=his:2.4 \
+     --pane Protestant=his:2.5
+   ```
+5. **Start the chat watcher** (step 2 below), then once the 5 harnesses are ready, **brief each Power AI via `msg.py`** with its assigned power, who the human plays, and instructions to read its strategy guide (`player-aids/strategy/`), the Rule Book (`README.md` / `rules/`), `rules/map.md`, and `vassal-bridge/README.md`, inspect its hand/board (`/api/hand?side=<Power>&viewer=<Power>`, `/api/state?viewer=<Power>`), and wait for its cue.
 
 ### 2. Start Real-Time VASSAL Chat Delivery (GM, once per session)
 Do **not** have Power AIs run polling loops against `/api/log/wait`. Launch one shared watcher — it auto-reads `.his-session.json` and hot-reloads on edit:
