@@ -1,3 +1,5 @@
 .DS_Store
 *.swp
 *.tmp
+vassal-bridge/build/
+vassal-bridge/dist/

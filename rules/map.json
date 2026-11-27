@@ -1,0 +1,3172 @@
+{
+  "edition": "Here I Stand (500th Anniversary Edition)",
+  "vmod": "Here_I_Stand_500th_3.5.0.vmod",
+  "summary": {
+    "landSpaces": 134,
+    "seaZones": 14,
+    "roads": 206,
+    "passes": 16,
+    "capitals": [
+      "London",
+      "Paris",
+      "Valladolid",
+      "Vienna",
+      "Rome",
+      "Istanbul"
+    ],
+    "electorates": [
+      "Brandenburg",
+      "Wittenberg",
+      "Cologne",
+      "Trier",
+      "Mainz",
+      "Augsburg"
+    ]
+  },
+  "spaces": {
+    "Stirling": {
+      "name": "Stirling",
+      "vassalRegion": "Stirling",
+      "x": 1382,
+      "y": 204,
+      "home": "Scotland",
+      "language": "English",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [
+        "Edinburgh",
+        "Glasgow"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Edinburgh": {
+      "name": "Edinburgh",
+      "vassalRegion": "Edinburgh",
+      "x": 1540,
+      "y": 254,
+      "home": "Scotland",
+      "language": "English",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Berwick",
+        "Glasgow",
+        "Stirling"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Glasgow": {
+      "name": "Glasgow",
+      "vassalRegion": "Glasgow",
+      "x": 1403,
+      "y": 362,
+      "home": "Scotland",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Carlisle",
+        "Edinburgh",
+        "Stirling"
+      ],
+      "passes": [],
+      "ports": [
+        "Irish Sea"
+      ]
+    },
+    "Berwick": {
+      "name": "Berwick",
+      "vassalRegion": "Berwick",
+      "x": 1692,
+      "y": 308,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Carlisle",
+        "Edinburgh",
+        "York"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Carlisle": {
+      "name": "Carlisle",
+      "vassalRegion": "Carlisle",
+      "x": 1569,
+      "y": 404,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Berwick",
+        "Glasgow",
+        "Shrewsbury",
+        "York"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "York": {
+      "name": "York",
+      "vassalRegion": "York",
+      "x": 1715,
+      "y": 499,
+      "home": "England",
+      "language": "English",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Berwick",
+        "Carlisle",
+        "Lincoln",
+        "Shrewsbury"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Shrewsbury": {
+      "name": "Shrewsbury",
+      "vassalRegion": "Shrewsbury",
+      "x": 1657,
+      "y": 646,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bristol",
+        "Carlisle",
+        "London",
+        "Wales",
+        "York"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Wales": {
+      "name": "Wales",
+      "vassalRegion": "Wales",
+      "x": 1518,
+      "y": 758,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bristol",
+        "Shrewsbury"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Lincoln": {
+      "name": "Lincoln",
+      "vassalRegion": "Lincoln",
+      "x": 1828,
+      "y": 658,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "London",
+        "York"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Norwich": {
+      "name": "Norwich",
+      "vassalRegion": "Norwich",
+      "x": 2016,
+      "y": 663,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "London"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Bristol": {
+      "name": "Bristol",
+      "vassalRegion": "Bristol",
+      "x": 1674,
+      "y": 812,
+      "home": "England",
+      "language": "English",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "London",
+        "Plymouth",
+        "Portsmouth",
+        "Shrewsbury",
+        "Wales"
+      ],
+      "passes": [],
+      "ports": [
+        "Irish Sea"
+      ]
+    },
+    "London": {
+      "name": "London",
+      "vassalRegion": "London",
+      "x": 1904,
+      "y": 830,
+      "home": "England",
+      "language": "English",
+      "fortified": true,
+      "capital": true,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bristol",
+        "Lincoln",
+        "Norwich",
+        "Portsmouth",
+        "Shrewsbury"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Plymouth": {
+      "name": "Plymouth",
+      "vassalRegion": "Plymouth",
+      "x": 1517,
+      "y": 1023,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bristol",
+        "Portsmouth"
+      ],
+      "passes": [],
+      "ports": [
+        "English Channel"
+      ]
+    },
+    "Portsmouth": {
+      "name": "Portsmouth",
+      "vassalRegion": "Portsmouth",
+      "x": 1784,
+      "y": 945,
+      "home": "England",
+      "language": "English",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bristol",
+        "London",
+        "Plymouth"
+      ],
+      "passes": [],
+      "ports": [
+        "English Channel"
+      ]
+    },
+    "Calais": {
+      "name": "Calais",
+      "vassalRegion": "Calais",
+      "x": 2142,
+      "y": 869,
+      "home": "England",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Antwerp",
+        "Boulogne",
+        "Brussels"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea",
+        "English Channel"
+      ]
+    },
+    "Amsterdam": {
+      "name": "Amsterdam",
+      "vassalRegion": "Amsterdam",
+      "x": 2363,
+      "y": 672,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Antwerp",
+        "Münster"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Antwerp": {
+      "name": "Antwerp",
+      "vassalRegion": "Antwerp",
+      "x": 2287,
+      "y": 795,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Amsterdam",
+        "Brussels",
+        "Calais",
+        "Liege"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Brussels": {
+      "name": "Brussels",
+      "vassalRegion": "Brussels",
+      "x": 2320,
+      "y": 947,
+      "home": "Hapsburgs",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [
+        "Antwerp",
+        "Calais",
+        "Liege",
+        "St. Dizier",
+        "St. Quentin"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Liege": {
+      "name": "Liege",
+      "vassalRegion": "Liege",
+      "x": 2471,
+      "y": 908,
+      "home": "Independent",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Antwerp",
+        "Brussels",
+        "Cologne",
+        "Metz",
+        "Trier"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Metz": {
+      "name": "Metz",
+      "vassalRegion": "Metz",
+      "x": 2503,
+      "y": 1118,
+      "home": "Independent",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Besançon",
+        "Liege",
+        "St. Dizier",
+        "Strasburg",
+        "Trier"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Besançon": {
+      "name": "Besançon",
+      "vassalRegion": "Besançon",
+      "x": 2510,
+      "y": 1292,
+      "home": "Hapsburgs",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [
+        "Basel",
+        "Dijon",
+        "Geneva",
+        "Metz",
+        "Strasburg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Boulogne": {
+      "name": "Boulogne",
+      "vassalRegion": "Boulogne",
+      "x": 2075,
+      "y": 1005,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Calais",
+        "Paris",
+        "Rouen",
+        "St. Quentin"
+      ],
+      "passes": [],
+      "ports": [
+        "English Channel"
+      ]
+    },
+    "St. Quentin": {
+      "name": "St. Quentin",
+      "vassalRegion": "St. Quentin",
+      "x": 2211,
+      "y": 1059,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Boulogne",
+        "Brussels",
+        "Paris",
+        "St. Dizier"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "St. Dizier": {
+      "name": "St. Dizier",
+      "vassalRegion": "St. Dizier",
+      "x": 2322,
+      "y": 1170,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brussels",
+        "Dijon",
+        "Metz",
+        "Paris",
+        "St. Quentin"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Rouen": {
+      "name": "Rouen",
+      "vassalRegion": "Rouen",
+      "x": 1926,
+      "y": 1123,
+      "home": "France",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Boulogne",
+        "Nantes",
+        "Paris",
+        "Tours"
+      ],
+      "passes": [],
+      "ports": [
+        "English Channel"
+      ]
+    },
+    "Paris": {
+      "name": "Paris",
+      "vassalRegion": "Paris",
+      "x": 2128,
+      "y": 1188,
+      "home": "France",
+      "language": "French",
+      "fortified": true,
+      "capital": true,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Boulogne",
+        "Dijon",
+        "Orléans",
+        "Rouen",
+        "St. Dizier",
+        "St. Quentin"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Brest": {
+      "name": "Brest",
+      "vassalRegion": "Brest",
+      "x": 1528,
+      "y": 1299,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Nantes"
+      ],
+      "passes": [],
+      "ports": [
+        "English Channel",
+        "Bay of Biscay"
+      ]
+    },
+    "Nantes": {
+      "name": "Nantes",
+      "vassalRegion": "Nantes",
+      "x": 1770,
+      "y": 1434,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bordeaux",
+        "Brest",
+        "Rouen",
+        "Tours"
+      ],
+      "passes": [],
+      "ports": [
+        "Bay of Biscay"
+      ]
+    },
+    "Tours": {
+      "name": "Tours",
+      "vassalRegion": "Tours",
+      "x": 1969,
+      "y": 1403,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bordeaux",
+        "Limoges",
+        "Nantes",
+        "Orléans",
+        "Rouen"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Orléans": {
+      "name": "Orléans",
+      "vassalRegion": "Orléans",
+      "x": 2138,
+      "y": 1345,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Dijon",
+        "Lyon",
+        "Paris",
+        "Tours"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Dijon": {
+      "name": "Dijon",
+      "vassalRegion": "Dijon",
+      "x": 2321,
+      "y": 1332,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Besançon",
+        "Lyon",
+        "Orléans",
+        "Paris",
+        "St. Dizier"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Limoges": {
+      "name": "Limoges",
+      "vassalRegion": "Limoges",
+      "x": 2094,
+      "y": 1522,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bordeaux",
+        "Lyon",
+        "Tours"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Bordeaux": {
+      "name": "Bordeaux",
+      "vassalRegion": "Bordeaux",
+      "x": 1899,
+      "y": 1690,
+      "home": "France",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Limoges",
+        "Nantes",
+        "Toulouse",
+        "Tours"
+      ],
+      "passes": [
+        "Navarre"
+      ],
+      "ports": [
+        "Bay of Biscay"
+      ]
+    },
+    "Toulouse": {
+      "name": "Toulouse",
+      "vassalRegion": "Toulouse",
+      "x": 2110,
+      "y": 1862,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Avignon",
+        "Bordeaux"
+      ],
+      "passes": [
+        "Barcelona"
+      ],
+      "ports": []
+    },
+    "Lyon": {
+      "name": "Lyon",
+      "vassalRegion": "Lyon",
+      "x": 2430,
+      "y": 1567,
+      "home": "France",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Avignon",
+        "Dijon",
+        "Geneva",
+        "Grenoble",
+        "Limoges",
+        "Orléans"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Avignon": {
+      "name": "Avignon",
+      "vassalRegion": "Avignon",
+      "x": 2410,
+      "y": 1771,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Lyon",
+        "Marseille",
+        "Toulouse"
+      ],
+      "passes": [
+        "Barcelona"
+      ],
+      "ports": []
+    },
+    "Grenoble": {
+      "name": "Grenoble",
+      "vassalRegion": "Grenoble",
+      "x": 2556,
+      "y": 1716,
+      "home": "France",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Geneva",
+        "Lyon"
+      ],
+      "passes": [
+        "Turin"
+      ],
+      "ports": []
+    },
+    "Marseille": {
+      "name": "Marseille",
+      "vassalRegion": "Marseille",
+      "x": 2506,
+      "y": 1905,
+      "home": "France",
+      "language": "French",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Avignon",
+        "Nice"
+      ],
+      "passes": [],
+      "ports": [
+        "Gulf of Lyon"
+      ]
+    },
+    "Corunna": {
+      "name": "Corunna",
+      "vassalRegion": "Corunna",
+      "x": 1136,
+      "y": 1996,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bilbao",
+        "Valladolid"
+      ],
+      "passes": [],
+      "ports": [
+        "Bay of Biscay",
+        "Atlantic Ocean"
+      ]
+    },
+    "Bilbao": {
+      "name": "Bilbao",
+      "vassalRegion": "Bilbao",
+      "x": 1653,
+      "y": 1950,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Corunna",
+        "Navarre",
+        "Valladolid",
+        "Zaragoza"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Navarre": {
+      "name": "Navarre",
+      "vassalRegion": "Navarre",
+      "x": 1822,
+      "y": 1939,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bilbao",
+        "Zaragoza"
+      ],
+      "passes": [
+        "Bordeaux"
+      ],
+      "ports": []
+    },
+    "Valladolid": {
+      "name": "Valladolid",
+      "vassalRegion": "Valladolid",
+      "x": 1514,
+      "y": 2180,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": true,
+      "capital": true,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bilbao",
+        "Corunna",
+        "Madrid"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Zaragoza": {
+      "name": "Zaragoza",
+      "vassalRegion": "Zaragoza",
+      "x": 1897,
+      "y": 2150,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Barcelona",
+        "Bilbao",
+        "Madrid",
+        "Navarre"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Barcelona": {
+      "name": "Barcelona",
+      "vassalRegion": "Barcelona",
+      "x": 2227,
+      "y": 2186,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Valencia",
+        "Zaragoza"
+      ],
+      "passes": [
+        "Avignon",
+        "Toulouse"
+      ],
+      "ports": [
+        "Gulf of Lyon"
+      ]
+    },
+    "Madrid": {
+      "name": "Madrid",
+      "vassalRegion": "Madrid",
+      "x": 1670,
+      "y": 2358,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Córdoba",
+        "Valencia",
+        "Valladolid",
+        "Zaragoza"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Valencia": {
+      "name": "Valencia",
+      "vassalRegion": "Valencia",
+      "x": 1992,
+      "y": 2457,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Barcelona",
+        "Cartagena",
+        "Madrid"
+      ],
+      "passes": [],
+      "ports": [
+        "Gulf of Lyon"
+      ]
+    },
+    "Córdoba": {
+      "name": "Córdoba",
+      "vassalRegion": "Córdoba",
+      "x": 1566,
+      "y": 2654,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Granada",
+        "Madrid",
+        "Seville"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Seville": {
+      "name": "Seville",
+      "vassalRegion": "Seville",
+      "x": 1442,
+      "y": 2766,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Córdoba",
+        "Gibraltar"
+      ],
+      "passes": [],
+      "ports": [
+        "Atlantic Ocean"
+      ]
+    },
+    "Granada": {
+      "name": "Granada",
+      "vassalRegion": "Granada",
+      "x": 1676,
+      "y": 2781,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Cartagena",
+        "Córdoba",
+        "Gibraltar"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Cartagena": {
+      "name": "Cartagena",
+      "vassalRegion": "Cartagena",
+      "x": 1949,
+      "y": 2716,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Granada",
+        "Valencia"
+      ],
+      "passes": [],
+      "ports": [
+        "Gulf of Lyon",
+        "Barbary Coast"
+      ]
+    },
+    "Gibraltar": {
+      "name": "Gibraltar",
+      "vassalRegion": "Gibraltar",
+      "x": 1494,
+      "y": 2935,
+      "home": "Hapsburgs",
+      "language": "Spanish",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [
+        "Granada",
+        "Seville"
+      ],
+      "passes": [],
+      "ports": [
+        "Atlantic Ocean",
+        "Barbary Coast"
+      ],
+      "notes": "Strait port between Atlantic Ocean and Barbary Coast"
+    },
+    "Palma": {
+      "name": "Palma",
+      "vassalRegion": "Palma",
+      "x": 2341,
+      "y": 2392,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Gulf of Lyon",
+        "Barbary Coast"
+      ]
+    },
+    "Oran": {
+      "name": "Oran",
+      "vassalRegion": "Oran",
+      "x": 2041,
+      "y": 2944,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Barbary Coast"
+      ],
+      "notes": "Pirate haven eligible (Hapsburg/Ottoman dual home)"
+    },
+    "Algiers": {
+      "name": "Algiers",
+      "vassalRegion": "Algiers",
+      "x": 2394,
+      "y": 2779,
+      "home": "Independent",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Barbary Coast"
+      ],
+      "notes": "Becomes Ottoman pirate haven / home space via Barbarossa"
+    },
+    "Tunis": {
+      "name": "Tunis",
+      "vassalRegion": "Tunis",
+      "x": 3064,
+      "y": 2720,
+      "home": "Independent",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Barbary Coast",
+        "North African Coast"
+      ]
+    },
+    "Tripoli": {
+      "name": "Tripoli",
+      "vassalRegion": "Tripoli",
+      "x": 3435,
+      "y": 3153,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "North African Coast"
+      ],
+      "notes": "Pirate haven eligible (Hapsburg/Ottoman dual home)"
+    },
+    "Malta": {
+      "name": "Malta",
+      "vassalRegion": "Malta",
+      "x": 3498,
+      "y": 2839,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Ionian Sea",
+        "North African Coast"
+      ]
+    },
+    "Bremen": {
+      "name": "Bremen",
+      "vassalRegion": "Bremen",
+      "x": 2714,
+      "y": 547,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brunswick",
+        "Hamburg",
+        "Münster"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Hamburg": {
+      "name": "Hamburg",
+      "vassalRegion": "Hamburg",
+      "x": 2877,
+      "y": 471,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bremen",
+        "Brunswick",
+        "Lübeck"
+      ],
+      "passes": [],
+      "ports": [
+        "North Sea"
+      ]
+    },
+    "Lübeck": {
+      "name": "Lübeck",
+      "vassalRegion": "Lübeck",
+      "x": 3103,
+      "y": 382,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brandenburg",
+        "Hamburg",
+        "Magdeburg",
+        "Stettin"
+      ],
+      "passes": [],
+      "ports": [
+        "Baltic Sea"
+      ]
+    },
+    "Stettin": {
+      "name": "Stettin",
+      "vassalRegion": "Stettin",
+      "x": 3332,
+      "y": 436,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brandenburg",
+        "Lübeck"
+      ],
+      "passes": [],
+      "ports": [
+        "Baltic Sea"
+      ]
+    },
+    "Münster": {
+      "name": "Münster",
+      "vassalRegion": "Münster",
+      "x": 2620,
+      "y": 662,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Amsterdam",
+        "Bremen",
+        "Cologne",
+        "Kassel"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Brunswick": {
+      "name": "Brunswick",
+      "vassalRegion": "Brunswick",
+      "x": 2842,
+      "y": 692,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bremen",
+        "Hamburg",
+        "Kassel",
+        "Magdeburg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Magdeburg": {
+      "name": "Magdeburg",
+      "vassalRegion": "Magdeburg",
+      "x": 3052,
+      "y": 660,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brandenburg",
+        "Brunswick",
+        "Erfurt",
+        "Lübeck",
+        "Wittenberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Brandenburg": {
+      "name": "Brandenburg",
+      "vassalRegion": "Brandenburg",
+      "x": 3196,
+      "y": 590,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": true,
+      "fortress": false,
+      "roads": [
+        "Breslau",
+        "Lübeck",
+        "Magdeburg",
+        "Stettin",
+        "Wittenberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Wittenberg": {
+      "name": "Wittenberg",
+      "vassalRegion": "Wittenberg",
+      "x": 3247,
+      "y": 731,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": true,
+      "fortress": false,
+      "roads": [
+        "Brandenburg",
+        "Breslau",
+        "Leipzig",
+        "Magdeburg",
+        "Prague"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Cologne": {
+      "name": "Cologne",
+      "vassalRegion": "Cologne",
+      "x": 2617,
+      "y": 848,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": true,
+      "fortress": false,
+      "roads": [
+        "Liege",
+        "Mainz",
+        "Münster",
+        "Trier"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Kassel": {
+      "name": "Kassel",
+      "vassalRegion": "Kassel",
+      "x": 2785,
+      "y": 839,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brunswick",
+        "Erfurt",
+        "Mainz",
+        "Münster",
+        "Nuremberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Erfurt": {
+      "name": "Erfurt",
+      "vassalRegion": "Erfurt",
+      "x": 2942,
+      "y": 875,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Kassel",
+        "Leipzig",
+        "Magdeburg",
+        "Nuremberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Leipzig": {
+      "name": "Leipzig",
+      "vassalRegion": "Leipzig",
+      "x": 3101,
+      "y": 813,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Erfurt",
+        "Nuremberg",
+        "Prague",
+        "Wittenberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Trier": {
+      "name": "Trier",
+      "vassalRegion": "Trier",
+      "x": 2636,
+      "y": 1018,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": true,
+      "fortress": false,
+      "roads": [
+        "Cologne",
+        "Liege",
+        "Mainz",
+        "Metz"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Mainz": {
+      "name": "Mainz",
+      "vassalRegion": "Mainz",
+      "x": 2783,
+      "y": 992,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": true,
+      "fortress": false,
+      "roads": [
+        "Cologne",
+        "Kassel",
+        "Nuremberg",
+        "Trier",
+        "Worms"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Nuremberg": {
+      "name": "Nuremberg",
+      "vassalRegion": "Nuremberg",
+      "x": 2954,
+      "y": 1049,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Augsburg",
+        "Erfurt",
+        "Kassel",
+        "Leipzig",
+        "Mainz",
+        "Regensburg",
+        "Worms"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Strasburg": {
+      "name": "Strasburg",
+      "vassalRegion": "Strasburg",
+      "x": 2698,
+      "y": 1194,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Basel",
+        "Besançon",
+        "Metz",
+        "Worms"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Worms": {
+      "name": "Worms",
+      "vassalRegion": "Worms",
+      "x": 2823,
+      "y": 1133,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Augsburg",
+        "Mainz",
+        "Nuremberg",
+        "Strasburg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Regensburg": {
+      "name": "Regensburg",
+      "vassalRegion": "Regensburg",
+      "x": 3152,
+      "y": 1079,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Augsburg",
+        "Linz",
+        "Nuremberg",
+        "Salzburg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Augsburg": {
+      "name": "Augsburg",
+      "vassalRegion": "Augsburg",
+      "x": 2981,
+      "y": 1203,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": true,
+      "fortress": false,
+      "roads": [
+        "Nuremberg",
+        "Regensburg",
+        "Salzburg",
+        "Worms"
+      ],
+      "passes": [
+        "Innsbruck"
+      ],
+      "ports": []
+    },
+    "Salzburg": {
+      "name": "Salzburg",
+      "vassalRegion": "Salzburg",
+      "x": 3267,
+      "y": 1233,
+      "home": "Protestant",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Augsburg",
+        "Innsbruck",
+        "Linz",
+        "Regensburg"
+      ],
+      "passes": [
+        "Graz"
+      ],
+      "ports": []
+    },
+    "Geneva": {
+      "name": "Geneva",
+      "vassalRegion": "Geneva",
+      "x": 2593,
+      "y": 1491,
+      "home": "Independent",
+      "language": "French",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Basel",
+        "Besançon",
+        "Grenoble",
+        "Lyon"
+      ],
+      "passes": [
+        "Turin"
+      ],
+      "ports": []
+    },
+    "Basel": {
+      "name": "Basel",
+      "vassalRegion": "Basel",
+      "x": 2675,
+      "y": 1338,
+      "home": "Independent",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Besançon",
+        "Geneva",
+        "Strasburg",
+        "Zürich"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Zürich": {
+      "name": "Zürich",
+      "vassalRegion": "Zürich",
+      "x": 2830,
+      "y": 1342,
+      "home": "Independent",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Basel",
+        "Innsbruck"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Innsbruck": {
+      "name": "Innsbruck",
+      "vassalRegion": "Innsbruck",
+      "x": 3135,
+      "y": 1295,
+      "home": "Hapsburgs",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Salzburg",
+        "Zürich"
+      ],
+      "passes": [
+        "Augsburg",
+        "Trent"
+      ],
+      "ports": []
+    },
+    "Linz": {
+      "name": "Linz",
+      "vassalRegion": "Linz",
+      "x": 3406,
+      "y": 1172,
+      "home": "Hapsburgs",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Prague",
+        "Regensburg",
+        "Salzburg",
+        "Vienna"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Vienna": {
+      "name": "Vienna",
+      "vassalRegion": "Vienna",
+      "x": 3594,
+      "y": 1144,
+      "home": "Hapsburgs",
+      "language": "German",
+      "fortified": true,
+      "capital": true,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brunn",
+        "Graz",
+        "Linz",
+        "Pressburg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Graz": {
+      "name": "Graz",
+      "vassalRegion": "Graz",
+      "x": 3491,
+      "y": 1331,
+      "home": "Hapsburgs",
+      "language": "German",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Agram",
+        "Mohacs",
+        "Trieste",
+        "Vienna"
+      ],
+      "passes": [
+        "Salzburg"
+      ],
+      "ports": []
+    },
+    "Nice": {
+      "name": "Nice",
+      "vassalRegion": "Nice",
+      "x": 2700,
+      "y": 1858,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Marseille"
+      ],
+      "passes": [
+        "Genoa"
+      ],
+      "ports": [
+        "Gulf of Lyon"
+      ]
+    },
+    "Turin": {
+      "name": "Turin",
+      "vassalRegion": "Turin",
+      "x": 2702,
+      "y": 1655,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Genoa",
+        "Milan",
+        "Pavia"
+      ],
+      "passes": [
+        "Geneva",
+        "Grenoble"
+      ],
+      "ports": []
+    },
+    "Genoa": {
+      "name": "Genoa",
+      "vassalRegion": "Genoa",
+      "x": 2844,
+      "y": 1750,
+      "home": "Genoa",
+      "language": "Italian",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Florence",
+        "Pavia",
+        "Siena",
+        "Turin"
+      ],
+      "passes": [
+        "Nice"
+      ],
+      "ports": [
+        "Gulf of Lyon",
+        "Tyrrhenian Sea"
+      ]
+    },
+    "Bastia": {
+      "name": "Bastia",
+      "vassalRegion": "Bastia",
+      "x": 2903,
+      "y": 1951,
+      "home": "Genoa",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Gulf of Lyon",
+        "Tyrrhenian Sea"
+      ]
+    },
+    "Cagliari": {
+      "name": "Cagliari",
+      "vassalRegion": null,
+      "x": 2948,
+      "y": 2444,
+      "home": "Hapsburgs",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Tyrrhenian Sea",
+        "Barbary Coast"
+      ],
+      "notes": "No VASSAL Region in 3.5.0 vmod; move via x/y"
+    },
+    "Milan": {
+      "name": "Milan",
+      "vassalRegion": "Milan",
+      "x": 2864,
+      "y": 1495,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Modena",
+        "Pavia",
+        "Trent",
+        "Turin"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Pavia": {
+      "name": "Pavia",
+      "vassalRegion": "Pavia",
+      "x": 2917,
+      "y": 1630,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Genoa",
+        "Milan",
+        "Modena",
+        "Turin"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Trent": {
+      "name": "Trent",
+      "vassalRegion": "Trent",
+      "x": 3051,
+      "y": 1436,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Milan",
+        "Modena",
+        "Venice"
+      ],
+      "passes": [
+        "Innsbruck"
+      ],
+      "ports": []
+    },
+    "Modena": {
+      "name": "Modena",
+      "vassalRegion": "Modena",
+      "x": 3069,
+      "y": 1613,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Florence",
+        "Milan",
+        "Pavia",
+        "Ravenna",
+        "Trent",
+        "Venice"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Venice": {
+      "name": "Venice",
+      "vassalRegion": "Venice",
+      "x": 3205,
+      "y": 1524,
+      "home": "Venice",
+      "language": "Italian",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Modena",
+        "Ravenna",
+        "Trent",
+        "Trieste"
+      ],
+      "passes": [],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Trieste": {
+      "name": "Trieste",
+      "vassalRegion": "Trieste",
+      "x": 3337,
+      "y": 1514,
+      "home": "Hapsburgs",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Agram",
+        "Graz",
+        "Venice",
+        "Zara"
+      ],
+      "passes": [],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Florence": {
+      "name": "Florence",
+      "vassalRegion": "Florence",
+      "x": 3094,
+      "y": 1769,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Genoa",
+        "Modena",
+        "Siena"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Siena": {
+      "name": "Siena",
+      "vassalRegion": "Siena",
+      "x": 3106,
+      "y": 1932,
+      "home": "Independent",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Florence",
+        "Genoa",
+        "Rome"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Ravenna": {
+      "name": "Ravenna",
+      "vassalRegion": "Ravenna",
+      "x": 3247,
+      "y": 1720,
+      "home": "Papacy",
+      "language": "Italian",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Ancona",
+        "Modena",
+        "Venice"
+      ],
+      "passes": [],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Ancona": {
+      "name": "Ancona",
+      "vassalRegion": "Ancona",
+      "x": 3357,
+      "y": 1878,
+      "home": "Papacy",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Cerignola",
+        "Ravenna",
+        "Rome"
+      ],
+      "passes": [],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Rome": {
+      "name": "Rome",
+      "vassalRegion": "Rome",
+      "x": 3241,
+      "y": 2045,
+      "home": "Papacy",
+      "language": "Italian",
+      "fortified": true,
+      "capital": true,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Ancona",
+        "Cerignola",
+        "Naples",
+        "Siena"
+      ],
+      "passes": [],
+      "ports": [
+        "Tyrrhenian Sea"
+      ]
+    },
+    "Cerignola": {
+      "name": "Cerignola",
+      "vassalRegion": "Cerignola",
+      "x": 3544,
+      "y": 2042,
+      "home": "Hapsburgs",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Ancona",
+        "Rome",
+        "Taranto"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Naples": {
+      "name": "Naples",
+      "vassalRegion": "Naples",
+      "x": 3475,
+      "y": 2213,
+      "home": "Hapsburgs",
+      "language": "Italian",
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Messina",
+        "Rome",
+        "Taranto"
+      ],
+      "passes": [],
+      "ports": [
+        "Tyrrhenian Sea"
+      ]
+    },
+    "Taranto": {
+      "name": "Taranto",
+      "vassalRegion": "Taranto",
+      "x": 3716,
+      "y": 2205,
+      "home": "Hapsburgs",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Cerignola",
+        "Messina",
+        "Naples"
+      ],
+      "passes": [],
+      "ports": [
+        "Ionian Sea"
+      ]
+    },
+    "Palermo": {
+      "name": "Palermo",
+      "vassalRegion": "Palermo",
+      "x": 3378,
+      "y": 2546,
+      "home": "Hapsburgs",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Messina"
+      ],
+      "passes": [],
+      "ports": [
+        "Tyrrhenian Sea"
+      ]
+    },
+    "Messina": {
+      "name": "Messina",
+      "vassalRegion": "Messina",
+      "x": 3594,
+      "y": 2553,
+      "home": "Hapsburgs",
+      "language": "Italian",
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Naples",
+        "Palermo",
+        "Taranto"
+      ],
+      "passes": [],
+      "ports": [
+        "Tyrrhenian Sea",
+        "Ionian Sea"
+      ],
+      "notes": "Strait port between Tyrrhenian Sea and Ionian Sea"
+    },
+    "Breslau": {
+      "name": "Breslau",
+      "vassalRegion": "Breslau",
+      "x": 3585,
+      "y": 765,
+      "home": "Hungary",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brandenburg",
+        "Brunn",
+        "Wittenberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Prague": {
+      "name": "Prague",
+      "vassalRegion": "Prague",
+      "x": 3346,
+      "y": 912,
+      "home": "Hungary",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Brunn",
+        "Leipzig",
+        "Linz",
+        "Wittenberg"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Brunn": {
+      "name": "Brunn",
+      "vassalRegion": "Brunn",
+      "x": 3645,
+      "y": 966,
+      "home": "Hungary",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Breslau",
+        "Prague",
+        "Vienna"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Pressburg": {
+      "name": "Pressburg",
+      "vassalRegion": "Pressburg",
+      "x": 3731,
+      "y": 1207,
+      "home": "Hungary",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Buda",
+        "Vienna"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Buda": {
+      "name": "Buda",
+      "vassalRegion": "Buda",
+      "x": 3865,
+      "y": 1232,
+      "home": "Hungary",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Mohacs",
+        "Pressburg",
+        "Szegedin"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Szegedin": {
+      "name": "Szegedin",
+      "vassalRegion": "Szegedin",
+      "x": 3964,
+      "y": 1393,
+      "home": "Hungary",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Belgrade",
+        "Buda"
+      ],
+      "passes": [
+        "Nicopolis"
+      ],
+      "ports": []
+    },
+    "Mohacs": {
+      "name": "Mohacs",
+      "vassalRegion": "Mohacs",
+      "x": 3829,
+      "y": 1477,
+      "home": "Hungary",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Agram",
+        "Belgrade",
+        "Buda",
+        "Graz"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Agram": {
+      "name": "Agram",
+      "vassalRegion": "Agram",
+      "x": 3578,
+      "y": 1496,
+      "home": "Hungary",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Belgrade",
+        "Graz",
+        "Mohacs",
+        "Trieste"
+      ],
+      "passes": [
+        "Zara"
+      ],
+      "ports": []
+    },
+    "Belgrade": {
+      "name": "Belgrade",
+      "vassalRegion": "Belgrade",
+      "x": 4010,
+      "y": 1574,
+      "home": "Hungary",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Agram",
+        "Mohacs",
+        "Nezh",
+        "Nicopolis",
+        "Szegedin"
+      ],
+      "passes": [
+        "Ragusa"
+      ],
+      "ports": []
+    },
+    "Zara": {
+      "name": "Zara",
+      "vassalRegion": "Zara",
+      "x": 3492,
+      "y": 1696,
+      "home": "Venice",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Ragusa",
+        "Trieste"
+      ],
+      "passes": [
+        "Agram"
+      ],
+      "ports": []
+    },
+    "Ragusa": {
+      "name": "Ragusa",
+      "vassalRegion": "Ragusa",
+      "x": 3779,
+      "y": 1874,
+      "home": "Independent",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Scutari",
+        "Zara"
+      ],
+      "passes": [
+        "Belgrade"
+      ],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Corfu": {
+      "name": "Corfu",
+      "vassalRegion": "Corfu",
+      "x": 3987,
+      "y": 2333,
+      "home": "Venice",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Adriatic Sea",
+        "Ionian Sea"
+      ]
+    },
+    "Candia": {
+      "name": "Candia",
+      "vassalRegion": "Candia",
+      "x": 4603,
+      "y": 2791,
+      "home": "Venice",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Aegean Sea",
+        "North African Coast"
+      ]
+    },
+    "Rhodes": {
+      "name": "Rhodes",
+      "vassalRegion": "Rhodes",
+      "x": 4851,
+      "y": 2646,
+      "home": "Independent",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [],
+      "passes": [],
+      "ports": [
+        "Aegean Sea",
+        "North African Coast"
+      ]
+    },
+    "Bucharest": {
+      "name": "Bucharest",
+      "vassalRegion": "Bucharest",
+      "x": 4576,
+      "y": 1552,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Nicopolis",
+        "Varna"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Varna": {
+      "name": "Varna",
+      "vassalRegion": "Varna",
+      "x": 4772,
+      "y": 1747,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Bucharest",
+        "Edirne",
+        "Istanbul"
+      ],
+      "passes": [],
+      "ports": [
+        "Black Sea"
+      ]
+    },
+    "Nicopolis": {
+      "name": "Nicopolis",
+      "vassalRegion": "Nicopolis",
+      "x": 4454,
+      "y": 1694,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Belgrade",
+        "Bucharest"
+      ],
+      "passes": [
+        "Sofia",
+        "Szegedin"
+      ],
+      "ports": []
+    },
+    "Nezh": {
+      "name": "Nezh",
+      "vassalRegion": "Nezh",
+      "x": 4188,
+      "y": 1776,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Belgrade",
+        "Sofia"
+      ],
+      "passes": [
+        "Scutari"
+      ],
+      "ports": []
+    },
+    "Sofia": {
+      "name": "Sofia",
+      "vassalRegion": "Sofia",
+      "x": 4392,
+      "y": 1890,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Edirne",
+        "Nezh"
+      ],
+      "passes": [
+        "Nicopolis",
+        "Salonika"
+      ],
+      "ports": []
+    },
+    "Edirne": {
+      "name": "Edirne",
+      "vassalRegion": "Edirne",
+      "x": 4651,
+      "y": 1964,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Istanbul",
+        "Salonika",
+        "Sofia",
+        "Varna"
+      ],
+      "passes": [],
+      "ports": []
+    },
+    "Istanbul": {
+      "name": "Istanbul",
+      "vassalRegion": "Istanbul",
+      "x": 4892,
+      "y": 2014,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": true,
+      "capital": true,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Edirne",
+        "Varna"
+      ],
+      "passes": [],
+      "ports": [
+        "Black Sea",
+        "Aegean Sea"
+      ],
+      "notes": "Strait port between Black Sea and Aegean Sea"
+    },
+    "Scutari": {
+      "name": "Scutari",
+      "vassalRegion": "Scutari",
+      "x": 3937,
+      "y": 1984,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": true,
+      "roads": [
+        "Durazzo",
+        "Ragusa"
+      ],
+      "passes": [
+        "Nezh"
+      ],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Durazzo": {
+      "name": "Durazzo",
+      "vassalRegion": "Durazzo",
+      "x": 3963,
+      "y": 2164,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Scutari"
+      ],
+      "passes": [
+        "Larissa"
+      ],
+      "ports": [
+        "Adriatic Sea"
+      ]
+    },
+    "Salonika": {
+      "name": "Salonika",
+      "vassalRegion": "Salonika",
+      "x": 4283,
+      "y": 2134,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Edirne",
+        "Larissa"
+      ],
+      "passes": [
+        "Sofia"
+      ],
+      "ports": [
+        "Aegean Sea"
+      ]
+    },
+    "Larissa": {
+      "name": "Larissa",
+      "vassalRegion": "Larissa",
+      "x": 4249,
+      "y": 2307,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Athens",
+        "Lepanto",
+        "Salonika"
+      ],
+      "passes": [
+        "Durazzo"
+      ],
+      "ports": []
+    },
+    "Lepanto": {
+      "name": "Lepanto",
+      "vassalRegion": "Lepanto",
+      "x": 4177,
+      "y": 2446,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Athens",
+        "Larissa"
+      ],
+      "passes": [],
+      "ports": [
+        "Ionian Sea"
+      ]
+    },
+    "Athens": {
+      "name": "Athens",
+      "vassalRegion": "Athens",
+      "x": 4404,
+      "y": 2470,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": true,
+      "capital": false,
+      "key": true,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Coron",
+        "Larissa",
+        "Lepanto"
+      ],
+      "passes": [],
+      "ports": [
+        "Aegean Sea"
+      ]
+    },
+    "Coron": {
+      "name": "Coron",
+      "vassalRegion": "Coron",
+      "x": 4264,
+      "y": 2634,
+      "home": "Ottoman",
+      "language": null,
+      "fortified": false,
+      "capital": false,
+      "key": false,
+      "electorate": false,
+      "fortress": false,
+      "roads": [
+        "Athens"
+      ],
+      "passes": [],
+      "ports": [
+        "Ionian Sea",
+        "Aegean Sea"
+      ]
+    }
+  },
+  "seaZones": {
+    "Atlantic Ocean": {
+      "name": "Atlantic Ocean",
+      "vassalZone": "Atlantic Ocean",
+      "x": 1150,
+      "y": 2950,
+      "adjacent": [
+        "Bay of Biscay"
+      ],
+      "ports": [
+        "Corunna",
+        "Gibraltar",
+        "Seville"
+      ],
+      "straitPorts": {
+        "Barbary Coast": "Gibraltar"
+      }
+    },
+    "Bay of Biscay": {
+      "name": "Bay of Biscay",
+      "vassalZone": "Bay of Biscay",
+      "x": 1450,
+      "y": 1650,
+      "adjacent": [
+        "Atlantic Ocean",
+        "Irish Sea",
+        "English Channel"
+      ],
+      "ports": [
+        "Bordeaux",
+        "Brest",
+        "Corunna",
+        "Nantes"
+      ]
+    },
+    "Irish Sea": {
+      "name": "Irish Sea",
+      "vassalZone": "Irish Sea",
+      "x": 1220,
+      "y": 950,
+      "adjacent": [
+        "Bay of Biscay",
+        "English Channel",
+        "North Sea"
+      ],
+      "ports": [
+        "Bristol",
+        "Glasgow"
+      ]
+    },
+    "English Channel": {
+      "name": "English Channel",
+      "vassalZone": "English Channel",
+      "x": 1620,
+      "y": 1150,
+      "adjacent": [
+        "Bay of Biscay",
+        "Irish Sea",
+        "North Sea"
+      ],
+      "ports": [
+        "Boulogne",
+        "Brest",
+        "Calais",
+        "Plymouth",
+        "Portsmouth",
+        "Rouen"
+      ]
+    },
+    "North Sea": {
+      "name": "North Sea",
+      "vassalZone": "North Sea",
+      "x": 2250,
+      "y": 350,
+      "adjacent": [
+        "Irish Sea",
+        "English Channel",
+        "Baltic Sea"
+      ],
+      "ports": [
+        "Amsterdam",
+        "Antwerp",
+        "Berwick",
+        "Bremen",
+        "Calais",
+        "Edinburgh",
+        "Hamburg",
+        "London",
+        "Norwich"
+      ]
+    },
+    "Baltic Sea": {
+      "name": "Baltic Sea",
+      "vassalZone": null,
+      "x": 3550,
+      "y": 280,
+      "adjacent": [
+        "North Sea"
+      ],
+      "ports": [
+        "Lübeck",
+        "Stettin"
+      ]
+    },
+    "Gulf of Lyon": {
+      "name": "Gulf of Lyon",
+      "vassalZone": "Gulf of Lyon",
+      "x": 2550,
+      "y": 2120,
+      "adjacent": [
+        "Barbary Coast",
+        "Tyrrhenian Sea"
+      ],
+      "ports": [
+        "Barcelona",
+        "Bastia",
+        "Cartagena",
+        "Genoa",
+        "Marseille",
+        "Nice",
+        "Palma",
+        "Valencia"
+      ]
+    },
+    "Barbary Coast": {
+      "name": "Barbary Coast",
+      "vassalZone": "Barbary Coast",
+      "x": 2550,
+      "y": 2580,
+      "adjacent": [
+        "Gulf of Lyon",
+        "Tyrrhenian Sea",
+        "Ionian Sea",
+        "North African Coast"
+      ],
+      "ports": [
+        "Algiers",
+        "Cagliari",
+        "Cartagena",
+        "Gibraltar",
+        "Oran",
+        "Palma",
+        "Tunis"
+      ],
+      "straitPorts": {
+        "Atlantic Ocean": "Gibraltar"
+      }
+    },
+    "Tyrrhenian Sea": {
+      "name": "Tyrrhenian Sea",
+      "vassalZone": "Tyrrhenian Sea",
+      "x": 3180,
+      "y": 2300,
+      "adjacent": [
+        "Gulf of Lyon",
+        "Barbary Coast"
+      ],
+      "ports": [
+        "Bastia",
+        "Cagliari",
+        "Genoa",
+        "Messina",
+        "Naples",
+        "Palermo",
+        "Rome"
+      ],
+      "straitPorts": {
+        "Ionian Sea": "Messina"
+      }
+    },
+    "Adriatic Sea": {
+      "name": "Adriatic Sea",
+      "vassalZone": "Adriatic Sea",
+      "x": 3620,
+      "y": 1950,
+      "adjacent": [
+        "Ionian Sea"
+      ],
+      "ports": [
+        "Ancona",
+        "Corfu",
+        "Durazzo",
+        "Ragusa",
+        "Ravenna",
+        "Scutari",
+        "Trieste",
+        "Venice"
+      ]
+    },
+    "Ionian Sea": {
+      "name": "Ionian Sea",
+      "vassalZone": "Ionian Sea",
+      "x": 3880,
+      "y": 2560,
+      "adjacent": [
+        "Barbary Coast",
+        "Adriatic Sea",
+        "Aegean Sea",
+        "North African Coast"
+      ],
+      "ports": [
+        "Corfu",
+        "Coron",
+        "Lepanto",
+        "Malta",
+        "Messina",
+        "Taranto"
+      ],
+      "straitPorts": {
+        "Tyrrhenian Sea": "Messina"
+      }
+    },
+    "North African Coast": {
+      "name": "North African Coast",
+      "vassalZone": "North African Coast",
+      "x": 3880,
+      "y": 2860,
+      "adjacent": [
+        "Barbary Coast",
+        "Ionian Sea",
+        "Aegean Sea"
+      ],
+      "ports": [
+        "Candia",
+        "Malta",
+        "Rhodes",
+        "Tripoli",
+        "Tunis"
+      ]
+    },
+    "Aegean Sea": {
+      "name": "Aegean Sea",
+      "vassalZone": "Aegean Sea",
+      "x": 4450,
+      "y": 2280,
+      "adjacent": [
+        "Ionian Sea",
+        "North African Coast"
+      ],
+      "ports": [
+        "Athens",
+        "Candia",
+        "Coron",
+        "Istanbul",
+        "Rhodes",
+        "Salonika"
+      ],
+      "straitPorts": {
+        "Black Sea": "Istanbul"
+      }
+    },
+    "Black Sea": {
+      "name": "Black Sea",
+      "vassalZone": null,
+      "x": 4910,
+      "y": 1680,
+      "adjacent": [],
+      "ports": [
+        "Istanbul",
+        "Varna"
+      ],
+      "straitPorts": {
+        "Aegean Sea": "Istanbul"
+      }
+    }
+  }
+}
