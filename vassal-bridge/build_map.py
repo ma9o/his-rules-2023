@@ -122,7 +122,7 @@ SPACE_META = [
     ("Turin",       [],                    "Independent", "Italian", [],                                  ""),
     ("Genoa",       ["key"],               "Genoa",       "Italian", ["Gulf of Lyon", "Tyrrhenian Sea"],  ""),
     ("Bastia",      [],                    "Genoa",       None,      ["Gulf of Lyon", "Tyrrhenian Sea"],  ""),
-    ("Cagliari",    [],                    "Hapsburgs",   None,      ["Tyrrhenian Sea", "Barbary Coast"], "No VASSAL Region in 3.5.0 vmod; move via x/y"),
+    ("Cagliari",    [],                    "Hapsburgs",   None,      ["Tyrrhenian Sea", "Barbary Coast"], "Patched into VASSAL RegionGrid at runtime by vassal-http-bridge"),
     ("Milan",       ["key"],               "Independent", "Italian", [],                                  ""),
     ("Pavia",       [],                    "Independent", "Italian", [],                                  ""),
     ("Trent",       [],                    "Independent", "Italian", [],                                  ""),
@@ -361,8 +361,8 @@ SEA_ZONES = {
     },
     "Baltic Sea": {
         "adjacent": ["North Sea"],
-        "vassalZone": None,
-        "x": 3550, "y": 280,
+        "vassalZone": "Baltic Sea",
+        "x": 3550, "y": 225,
     },
     "Gulf of Lyon": {
         "adjacent": ["Barbary Coast", "Tyrrhenian Sea"],
@@ -406,8 +406,8 @@ SEA_ZONES = {
     "Black Sea": {
         "adjacent": [],
         "straitPorts": {"Aegean Sea": "Istanbul"},
-        "vassalZone": None,
-        "x": 4910, "y": 1680,
+        "vassalZone": "Black Sea",
+        "x": 4935, "y": 1720,
     },
 }
 
@@ -452,7 +452,7 @@ def build_and_validate(vmod_path: str):
         x, y, has_region = coords[name]
         spaces[name] = {
             "name": name,
-            "vassalRegion": name if has_region else None,
+            "vassalRegion": name,
             "x": x,
             "y": y,
             "home": home,
@@ -585,7 +585,7 @@ def write_markdown(data: dict, md_path: str):
         "## Land Spaces (134)",
         "",
         "> **Pass** connections cost **2 CP** (block Spring Deployment, interception, and adjacent control/unrest removal). "
-        "Space names match VASSAL `Region` names verbatim (except `Cagliari`, which uses `x=2948, y=2444`).",
+        "All 134 space names and 14 sea zone names match the VASSAL bridge verbatim (`Cagliari`, `Baltic Sea`, and `Black Sea` are patched in automatically at runtime).",
         "",
         "| Space | Type | Home | Lang | Roads (1 CP) | Passes (2 CP) | Ports (Sea Zones) |",
         "| --- | --- | --- | --- | --- | --- | --- |",

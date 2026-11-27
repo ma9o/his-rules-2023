@@ -1942,7 +1942,7 @@
     },
     "Cagliari": {
       "name": "Cagliari",
-      "vassalRegion": null,
+      "vassalRegion": "Cagliari",
       "x": 2948,
       "y": 2444,
       "home": "Hapsburgs",
@@ -1958,7 +1958,7 @@
         "Tyrrhenian Sea",
         "Barbary Coast"
       ],
-      "notes": "No VASSAL Region in 3.5.0 vmod; move via x/y"
+      "notes": "Patched into VASSAL RegionGrid at runtime by vassal-http-bridge"
     },
     "Milan": {
       "name": "Milan",
@@ -2996,9 +2996,9 @@
     },
     "Baltic Sea": {
       "name": "Baltic Sea",
-      "vassalZone": null,
+      "vassalZone": "Baltic Sea",
       "x": 3550,
-      "y": 280,
+      "y": 225,
       "adjacent": [
         "North Sea"
       ],
@@ -3156,9 +3156,9 @@
     },
     "Black Sea": {
       "name": "Black Sea",
-      "vassalZone": null,
-      "x": 4910,
-      "y": 1680,
+      "vassalZone": "Black Sea",
+      "x": 4935,
+      "y": 1720,
       "adjacent": [],
       "ports": [
         "Istanbul",

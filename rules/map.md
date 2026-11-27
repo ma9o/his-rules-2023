@@ -23,7 +23,7 @@ Auto-generated from [`map.json`](map.json) and verified against `Here_I_Stand_50
 
 ## Land Spaces (134)
 
-> **Pass** connections cost **2 CP** (block Spring Deployment, interception, and adjacent control/unrest removal). Space names match VASSAL `Region` names verbatim (except `Cagliari`, which uses `x=2948, y=2444`).
+> **Pass** connections cost **2 CP** (block Spring Deployment, interception, and adjacent control/unrest removal). All 134 space names and 14 sea zone names match the VASSAL bridge verbatim (`Cagliari`, `Baltic Sea`, and `Black Sea` are patched in automatically at runtime).
 
 | Space | Type | Home | Lang | Roads (1 CP) | Passes (2 CP) | Ports (Sea Zones) |
 | --- | --- | --- | --- | --- | --- | --- |

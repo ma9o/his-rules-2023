@@ -62,6 +62,7 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
     attachMonitorSoon(gm);
 
     service = new BridgeService(logMonitor, port, lockHumanHand);
+    SwingUtilities.invokeLater(() -> service.patchModuleMapQuirks());
     server = new MiniHttpServer(port, service::handle);
     try {
       server.start();
@@ -80,6 +81,9 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
     GameModule gm = GameModule.getGameModule();
     if (gameStarting) {
       attachMonitorSoon(gm);
+      if (service != null) {
+        SwingUtilities.invokeLater(() -> service.patchModuleMapQuirks());
+      }
     }
   }
 
