@@ -109,6 +109,16 @@ This repository contains a Markdown conversion of the *Here I Stand* 500th Anniv
   - [Game Credits](rules/appendix-credits-and-sheets.md#game-credits)
   - [Victory Record Sheet](rules/appendix-credits-and-sheets.md#victory-record-sheet)
 
+## Player Aids
+
+- **[Comprehensive Strategy Guide](player-aids/README.md)**
+  - [Ottoman](player-aids/strategy/ottoman.md)
+  - [Hapsburg](player-aids/strategy/hapsburg.md)
+  - [England](player-aids/strategy/england.md)
+  - [France](player-aids/strategy/france.md)
+  - [Papacy](player-aids/strategy/papacy.md)
+  - [Protestant](player-aids/strategy/protestant.md)
+
 ## Notes
 
 - Text is transcribed verbatim from the official GMT Games PDF ([`HIS_RULES_2023-Final.pdf`](https://gmtwebsiteassets.s3.us-west-2.amazonaws.com/nnhis/HIS_RULES_2023-Final.pdf), 44 pages), including examples, footnotes, tables, and rules clarifications.
