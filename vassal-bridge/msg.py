@@ -69,6 +69,20 @@ CANONICAL_ROLES: Dict[str, str] = {
 }
 
 ALL_POWERS = ("Ottoman", "Hapsburgs", "England", "France", "Papacy", "Protestant")
+ROLE_COLORS: Dict[str, Tuple[str, str]] = {
+    "GM": ("colour255", "colour37"),          # teal
+    "Ottoman": ("colour255", "colour28"),     # Ottoman green
+    "Hapsburgs": ("colour16", "colour220"),   # Hapsburg gold
+    "England": ("colour255", "colour160"),    # Tudor crimson
+    "France": ("colour255", "colour27"),      # French royal blue
+    "Papacy": ("colour255", "colour91"),      # Papal purple
+    "Protestant": ("colour16", "colour208"),  # Protestant orange
+}
+PANE_BORDER_FORMAT = (
+    " #{?@his_label,#[bold fg=#{@his_fg} bg=#{@his_bg}] #{@his_label} #[default],#{pane_title}}"
+    " #[dim](#{pane_index})#[default] "
+)
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 DEFAULT_SESSION_NAME = ".his-session.json"
 DEFAULT_DIPLOMACY_MINUTES = 5.0
@@ -190,6 +204,74 @@ def verify_tmux_pane(role: str, target: str) -> Optional[str]:
     return None
 
 
+def infer_harness_name(pane_cmd: str) -> Optional[str]:
+    cmd = pane_cmd.strip().lower()
+    if not cmd:
+        return None
+    if cmd in ("agy", "antigravity"):
+        return "agy"
+    if cmd == "codex":
+        return "codex"
+    if cmd == "claude" or SEMVER_RE.match(cmd):
+        return "claude"
+    return None
+
+
+def tag_tmux_panes(panes: Dict[str, str]) -> List[str]:
+    """
+    Apply persistent, color-coded tmux border badges (@his_label/@his_fg/@his_bg +
+    pane-border-status top) so CLIs overwriting pane_title never erase power names.
+    Returns list of warning/error strings (empty on full success).
+    """
+    errors: List[str] = []
+    windows: List[str] = []
+    for role, target in panes.items():
+        info = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", target, "#{session_name}:#{window_index}\t#{pane_current_command}"],
+            capture_output=True,
+            text=True,
+        )
+        if info.returncode != 0:
+            errors.append(f"Could not inspect {role} ({target}): {info.stderr.strip()}")
+            continue
+        parts = info.stdout.rstrip("\r\n").split("\t", 1)
+        window_id = parts[0].strip() if parts else ""
+        pane_cmd = parts[1].strip() if len(parts) > 1 else ""
+        harness = infer_harness_name(pane_cmd)
+        label = f"{role} ({harness})" if harness else role
+        fg, bg = ROLE_COLORS.get(role, ("colour255", "colour240"))
+
+        cmds = [
+            ["tmux", "set-option", "-p", "-t", target, "@his_label", label],
+            ["tmux", "set-option", "-p", "-t", target, "@his_fg", fg],
+            ["tmux", "set-option", "-p", "-t", target, "@his_bg", bg],
+            ["tmux", "select-pane", "-t", target, "-T", label],
+        ]
+        for c in cmds:
+            proc = subprocess.run(c, capture_output=True, text=True)
+            if proc.returncode != 0:
+                errors.append(f"Failed tagging {role} ({target}): {proc.stderr.strip()}")
+                break
+
+        if window_id and window_id not in windows:
+            windows.append(window_id)
+
+    for win in windows:
+        for opt, val in (
+            ("pane-border-status", "top"),
+            ("pane-border-format", PANE_BORDER_FORMAT),
+        ):
+            proc = subprocess.run(
+                ["tmux", "set-window-option", "-t", win, opt, val],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                errors.append(f"Failed setting {opt} on window {win}: {proc.stderr.strip()}")
+
+    return errors
+
+
 def deliver_tmux(
     deliveries: List[Tuple[str, str, str]],
     enter_delay_sec: float = 0.12,
@@ -292,8 +374,33 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     save_session_atomic(path, session)
     os.makedirs(os.path.join(os.path.dirname(path), saves_dir), exist_ok=True)
+    if not args.no_tag and not args.no_verify:
+        tag_errors = tag_tmux_panes(panes)
+        for err in tag_errors:
+            print(f"WARN: {err}", file=sys.stderr)
     print(f"Wrote session manifest to {path}")
     print(json.dumps(session, indent=2))
+    return 0
+
+
+def cmd_tag(args: argparse.Namespace) -> int:
+    path = resolve_session_path(args.config)
+    session = load_session(path)
+    panes_raw = session.get("panes") or {}
+    panes: Dict[str, str] = {}
+    for k, v in panes_raw.items():
+        r = normalize_role(str(k))
+        if r and v:
+            panes[r] = str(v)
+    if not panes:
+        print(f"ERROR: No panes registered in {path}.", file=sys.stderr)
+        return 2
+    errors = tag_tmux_panes(panes)
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    print(f"Applied color-coded tmux pane banners for {len(panes)} role(s): {', '.join(panes.keys())}")
     return 0
 
 
@@ -516,7 +623,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--human-name", default=None, help="Human's VASSAL player nickname (optional)")
     p_init.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_init.add_argument("--no-verify", action="store_true", help="Skip checking tmux pane existence")
+    p_init.add_argument("--no-tag", action="store_true", help="Skip applying color-coded tmux pane border badges")
     p_init.set_defaults(func=cmd_init)
+
+    # tag
+    p_tag = sub.add_parser("tag", help="(Re-)apply color-coded tmux pane border badges for all registered panes.")
+    p_tag.add_argument("--config", default=None, help="Path to session JSON (default: .his-session.json)")
+    p_tag.set_defaults(func=cmd_tag)
 
     # status
     p_status = sub.add_parser("status", help="Show the current .his-session.json pane map and diplomacy state.")
@@ -566,7 +679,7 @@ def normalize_argv(argv: List[str]) -> List[str]:
     """Allow shorthand `msg.py --from X --to Y "..."` as an alias for `msg.py send ...`."""
     if not argv:
         return argv
-    known = {"init", "status", "diplomacy", "send", "-h", "--help"}
+    known = {"init", "tag", "status", "diplomacy", "send", "-h", "--help"}
     if argv[0] not in known:
         # Check if a known subcommand appears after global-style --config <path>
         if len(argv) >= 3 and argv[0] == "--config" and argv[2] in known:

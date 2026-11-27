@@ -80,8 +80,8 @@ The human normally starts with VASSAL open (already seated as their power) and a
      tmux select-layout -t <win> tiled
    done
    ```
-3. **Label panes & launch the chosen harness:** List the 5 pane IDs (`tmux list-panes -t <win> -F '#{session_name}:#{window_index}.#{pane_index}'`), assign the 5 non-human powers in Impulse Order (`Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`, `Protestant` minus the human), set pane titles (`tmux select-pane -t <pane> -T <Power>`), and start the requested harness command in each shell pane.
-4. **Record the session manifest (`.his-session.json`):** Get the GM's own pane (`tmux display-message -p '#{session_name}:#{window_index}.#{pane_index}'`) and run `msg.py init` (omitting the human power — auto-detected from `/api/health`; also creates `saves/`):
+3. **Launch the chosen harness in each pane:** List the 5 pane IDs (`tmux list-panes -t <win> -F '#{session_name}:#{window_index}.#{pane_index}'`), assign the 5 non-human powers in Impulse Order (`Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`, `Protestant` minus the human), and start the requested harness command in each shell pane.
+4. **Record the session manifest (`.his-session.json`) & tag panes:** Get the GM's own pane (`tmux display-message -p '#{session_name}:#{window_index}.#{pane_index}'`) and run `msg.py init` (omitting the human power — auto-detected from `/api/health`; also creates `saves/` and applies persistent, color-coded tmux top-border badges via `@his_label` so CLIs overwriting `pane_title` never hide power names):
    ```bash
    python3 vassal-bridge/msg.py init \
      --pane GM=his:1.1 \
@@ -91,6 +91,7 @@ The human normally starts with VASSAL open (already seated as their power) and a
      --pane France=his:2.4 \
      --pane Protestant=his:2.5
    ```
+   *(If you swap a harness later, run `python3 vassal-bridge/msg.py tag` to refresh the badges.)*
 5. **Start the chat watcher** (step 2 below), then once the 5 harnesses are ready, **brief each Power AI via `msg.py`** with its assigned power, who the human plays, and instructions to read its strategy guide (`player-aids/strategy/`), the Rule Book (`README.md` / `rules/`), `rules/map.md`, and `vassal-bridge/README.md`, inspect its hand/board (`/api/hand?side=<Power>&viewer=<Power>`, `/api/state?viewer=<Power>`), and wait for its cue.
 
 ### 2. Start Real-Time VASSAL Chat Delivery (GM, once per session)
@@ -108,6 +109,7 @@ python3 vassal-bridge/chat_watcher.py
 ```bash
 # Inspect pane map & diplomacy state (e.g., after context compaction)
 python3 vassal-bridge/msg.py status
+python3 vassal-bridge/msg.py tag        # (re-)apply color-coded tmux pane border badges
 
 # GM opens / closes secret tmux diplomacy (Rule 9.1 Negotiation Segment; defaults to a 5-minute hard cap)
 python3 vassal-bridge/msg.py diplomacy open              # 5-min hard cap (use --minutes N, or 0 for untimed)
