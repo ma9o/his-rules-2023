@@ -86,6 +86,8 @@ Read chronological chat, dice, card-play, and game-report lines captured from VA
 #### `GET /api/log/wait?since=<seq>&timeoutMs=25000&limit=200`
 Long-poll until at least one new log entry arrives after `since` (ideal for the GM waiting on the human player's move in VASSAL).
 
+> **tmux Multi-Agent Helpers:** Initialize `.his-session.json` and send safe diplomacy-gated tmux messages via [`./msg.py`](msg.py) (`python3 msg.py --help`), and push live VASSAL chat to AI panes via [`./chat_watcher.py`](chat_watcher.py) (`python3 chat_watcher.py --help`). See [`../AGENTS.md`](../AGENTS.md).
+
 ---
 
 ### Action Endpoints (`POST`, JSON body)

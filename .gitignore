@@ -1,5 +1,8 @@
 .DS_Store
 *.swp
 *.tmp
+__pycache__/
+.his-session.json
+saves/
 vassal-bridge/build/
 vassal-bridge/dist/
