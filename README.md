@@ -3,7 +3,7 @@
 **500th Anniversary Edition (2023 Final Rules)**  
 Designed by Ed Beach • Published by GMT Games, LLC (`0512-24`, © 2024 GMT Games, LLC)
 
-This repository contains a Markdown conversion of the *Here I Stand* 500th Anniversary Edition Rule Book (`HIS_RULES_2023-Final.pdf`), split by rule section with cross-linked references, Markdown tables, and cropped reference diagrams in [`assets/`](assets/).
+This repository contains a Markdown conversion of the *Here I Stand* 500th Anniversary Edition Rule Book ([`HIS_RULES_2023-Final.pdf`](https://gmtwebsiteassets.s3.us-west-2.amazonaws.com/nnhis/HIS_RULES_2023-Final.pdf)), split by rule section with cross-linked references, Markdown tables, and cropped reference diagrams in [`assets/`](assets/).
 
 ## Table of Contents
 
@@ -111,6 +111,6 @@ This repository contains a Markdown conversion of the *Here I Stand* 500th Anniv
 
 ## Notes
 
-- Text is transcribed verbatim from `HIS_RULES_2023-Final.pdf` (44 pages), including examples, footnotes, tables, and rules clarifications.
+- Text is transcribed verbatim from the official GMT Games PDF ([`HIS_RULES_2023-Final.pdf`](https://gmtwebsiteassets.s3.us-west-2.amazonaws.com/nnhis/HIS_RULES_2023-Final.pdf), 44 pages), including examples, footnotes, tables, and rules clarifications.
 - Visual diagrams, counter anatomy, map callouts, and illustrated examples are stored in [`assets/`](assets/) and embedded inline where they add context.
 - All rights to *Here I Stand* belong to GMT Games, LLC and Ed Beach.
