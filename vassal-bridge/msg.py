@@ -19,8 +19,8 @@ Usage:
   # 2. Check current pane map & diplomacy state (useful after context compaction)
   ./msg.py status
 
-  # 3. GM opens / closes secret tmux diplomacy (Negotiation Segment, Rule 9.1)
-  ./msg.py diplomacy open
+  # 3. GM opens / closes secret tmux diplomacy (Negotiation Segment, Rule 9.1; 5-min hard cap by default)
+  ./msg.py diplomacy open               # defaults to --minutes 5 (use --minutes 0 for untimed)
   ./msg.py diplomacy close
 
   # 4. Send tmux messages safely (shorthand or `send` subcommand)
@@ -71,6 +71,26 @@ CANONICAL_ROLES: Dict[str, str] = {
 ALL_POWERS = ("Ottoman", "Hapsburgs", "England", "France", "Papacy", "Protestant")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 DEFAULT_SESSION_NAME = ".his-session.json"
+DEFAULT_DIPLOMACY_MINUTES = 5.0
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    if mins > 0:
+        return f"{mins}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def diplomacy_remaining_seconds(session: dict, now: Optional[float] = None) -> Optional[float]:
+    deadline = session.get("diplomacyDeadline")
+    if deadline is None:
+        return None
+    try:
+        deadline_f = float(deadline)
+    except (TypeError, ValueError):
+        return None
+    return deadline_f - (time.time() if now is None else now)
 
 
 def normalize_role(name: Optional[str]) -> Optional[str]:
@@ -288,7 +308,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Human power:    {session.get('humanPower') or 'unknown'}")
     if session.get("humanName"):
         print(f"Human nickname: {session['humanName']}")
-    print(f"Diplomacy open: {bool(session.get('diplomacyOpen', False))}")
+    diplo_open = bool(session.get("diplomacyOpen", False))
+    rem = diplomacy_remaining_seconds(session) if diplo_open else None
+    if diplo_open and rem is not None:
+        if rem <= 0:
+            print("Diplomacy open: False (timer EXPIRED — run `msg.py diplomacy close`)")
+        else:
+            print(f"Diplomacy open: True ({format_duration(rem)} remaining)")
+    else:
+        print(f"Diplomacy open: {diplo_open}")
     print(f"Saves dir:      {session.get('savesDir', 'saves')}")
     print("Panes:")
     for role, target in (session.get("panes") or {}).items():
@@ -301,8 +329,29 @@ def cmd_diplomacy(args: argparse.Namespace) -> int:
     session = load_session(path)
     is_open = args.state == "open"
     session["diplomacyOpen"] = is_open
+    if is_open:
+        if args.seconds is not None:
+            duration = max(0.0, float(args.seconds))
+        else:
+            duration = max(0.0, float(args.minutes) * 60.0)
+        if duration > 0:
+            deadline = time.time() + duration
+            session["diplomacyDeadline"] = deadline
+            session["diplomacyDurationSec"] = duration
+            close_clock = time.strftime("%H:%M:%S", time.localtime(deadline))
+            status = (
+                f"OPEN (hard cap: {format_duration(duration)}, closes at {close_clock}; "
+                "secret Power-to-Power tmux messages allowed)"
+            )
+        else:
+            session.pop("diplomacyDeadline", None)
+            session.pop("diplomacyDurationSec", None)
+            status = "OPEN (untimed; secret Power-to-Power tmux messages allowed)"
+    else:
+        session.pop("diplomacyDeadline", None)
+        session.pop("diplomacyDurationSec", None)
+        status = "CLOSED (public VASSAL chat only)"
     save_session_atomic(path, session)
-    status = "OPEN (secret Power-to-Power tmux messages allowed)" if is_open else "CLOSED (public VASSAL chat only)"
     print(f"Diplomacy Negotiation Segment is now {status} [{path}]")
     return 0
 
@@ -377,8 +426,9 @@ def cmd_send(args: argparse.Namespace) -> int:
         print("ERROR: No valid recipients resolved.", file=sys.stderr)
         return 2
 
-    # Enforce secret diplomacy rule: Power <-> Power tmux messages only allowed when diplomacyOpen=true
+    # Enforce secret diplomacy rule: Power <-> Power tmux messages only allowed when diplomacyOpen=true and not expired
     is_power_to_power = (from_role != "GM") and any(r != "GM" for r in recipient_roles)
+    rem_sec = diplomacy_remaining_seconds(session) if diplomacy_open else None
     if is_power_to_power and not diplomacy_open:
         print(
             "BLOCKED: Secret tmux diplomacy is CLOSED (diplomacyOpen=false). "
@@ -388,6 +438,24 @@ def cmd_send(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 3
+    if is_power_to_power and rem_sec is not None and rem_sec <= 0:
+        cap_str = (
+            format_duration(float(session["diplomacyDurationSec"]))
+            if session.get("diplomacyDurationSec")
+            else "time"
+        )
+        print(
+            f"BLOCKED: Secret tmux diplomacy timer EXPIRED ({cap_str} hard cap reached). "
+            "Stop negotiating and ping GM [DONE] / wait for public declarations.",
+            file=sys.stderr,
+        )
+        return 3
+
+    diplo_tag = (
+        f"SECRET DIPLO ({format_duration(rem_sec)} left)"
+        if (rem_sec is not None and rem_sec > 0)
+        else "SECRET DIPLO"
+    )
 
     deliveries: List[Tuple[str, str, str]] = []
     for role in recipient_roles:
@@ -398,7 +466,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             elif role == "GM":
                 payload = f"[FROM {from_role}] {message}"
             else:
-                payload = f"[SECRET DIPLO: {from_role} -> {role}] {message}"
+                payload = f"[{diplo_tag}: {from_role} -> {role}] {message}"
             deliveries.append((role, target, payload))
         elif human_power and role == human_power and "GM" in panes:
             # Human sits in the GM pane; ping them there so they can jump to the AI's pane to negotiate directly
@@ -406,7 +474,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             if from_role == "GM":
                 payload = f"[GM -> {human_power} (Human)] {message}"
             else:
-                payload = f"[SECRET DIPLO: {from_role} -> {human_power} (Human)] {message}"
+                payload = f"[{diplo_tag}: {from_role} -> {human_power} (Human)] {message}"
             deliveries.append((f"{human_power} via GM", target, payload))
         else:
             print(
@@ -422,6 +490,8 @@ def cmd_send(args: argparse.Namespace) -> int:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+    if is_power_to_power and rem_sec is not None and rem_sec > 0:
+        print(f"Diplomacy timer: {format_duration(rem_sec)} remaining (hard cap).")
     return 0
 
 
@@ -458,6 +528,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_diplo = sub.add_parser("diplomacy", help="Open or close the secret tmux Diplomacy Negotiation Segment.")
     p_diplo.add_argument("state", choices=["open", "close"], help="Whether secret Power-to-Power tmux messaging is open")
     p_diplo.add_argument("--config", default=None, help="Path to session JSON (default: .his-session.json)")
+    p_diplo.add_argument(
+        "--minutes",
+        type=float,
+        default=DEFAULT_DIPLOMACY_MINUTES,
+        help="Hard time limit in minutes when opening diplomacy (default: 5; 0 = untimed)",
+    )
+    p_diplo.add_argument(
+        "--seconds",
+        type=float,
+        default=None,
+        help="Override hard time limit in seconds when opening diplomacy",
+    )
     p_diplo.set_defaults(func=cmd_diplomacy)
 
     # send
