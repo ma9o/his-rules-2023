@@ -35,9 +35,11 @@ Usage:
   ./msg.py poll flush    # deliver partial replies early and clear poll
   ./msg.py poll cancel
 
-  # 6. End-of-turn memory save + per-harness context reset (/clear, /new, agy /exit+relaunch) + re-brief
-  ./msg.py memory --turn 3 --memory-dir /tmp/his-session-123 --summary "Papacy 18, France 18..."
-  ./msg.py reset --turn 4 --memory-dir /tmp/his-session-123
+  # 6. Turn-numbered memories, start-of-turn grand strategy & context reset (/clear, /new, agy /exit+relaunch)
+  ./msg.py strategy --turn 1 --memory-dir .his-memories --summary "Turn 1 cards dealt"
+  ./msg.py memory --turn 3 --memory-dir .his-memories --summary "Papacy 18, France 18..."
+  ./msg.py reset --turn 4 --memory-dir .his-memories --poll-ready
+  ./msg.py strategy --turn 4 --summary "Turn 4 cards dealt; Suleiman & Charles V active"
 """
 
 from __future__ import annotations
@@ -110,6 +112,9 @@ SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 DEFAULT_SESSION_NAME = ".his-session.json"
 DEFAULT_GM_QUEUE_NAME = ".his-gm-queue.json"
+DEFAULT_MEMORY_DIR = ".his-memories"
+TURN_MEMORY_GUIDE = "vassal-bridge/guides/turn-memory.md"
+STRATEGY_GUIDE = "vassal-bridge/guides/strategy.md"
 DEFAULT_DIPLOMACY_MINUTES = 5.0
 DEFAULT_POLL_TIMEOUT_SEC = 600.0
 SHELL_COMMANDS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
@@ -622,18 +627,24 @@ def cmd_init(args: argparse.Namespace) -> int:
                 human_power = unassigned[0]
 
     saves_dir = args.saves_dir or "saves"
+    memory_dir = (args.memory_dir or DEFAULT_MEMORY_DIR).strip().rstrip("/")
     session: dict = {
         "url": url,
         "humanPower": human_power,
         "diplomacyOpen": False,
         "savesDir": saves_dir,
+        "memoryDir": memory_dir,
         "panes": panes,
     }
     if args.human_name:
         session["humanName"] = args.human_name.strip()
 
     save_session_atomic(path, session)
-    os.makedirs(os.path.join(os.path.dirname(path), saves_dir), exist_ok=True)
+    base_dir = os.path.dirname(path)
+    os.makedirs(os.path.join(base_dir, saves_dir), exist_ok=True)
+    if memory_dir:
+        mem_abs = memory_dir if os.path.isabs(memory_dir) else os.path.join(base_dir, memory_dir)
+        os.makedirs(mem_abs, exist_ok=True)
     if not args.no_tag and not args.no_verify:
         tag_errors = tag_tmux_panes(panes)
         for err in tag_errors:
@@ -1030,15 +1041,15 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
 
 def cmd_memory(args: argparse.Namespace) -> int:
+    if args.turn < 1:
+        print("ERROR: --turn must be >= 1.", file=sys.stderr)
+        return 2
     path = resolve_session_path(args.config)
     with session_lock(path):
         session = load_session(path)
         panes = normalize_panes(session)
         human_power = normalize_role(session.get("humanPower"))
-        mem_dir = (args.memory_dir or session.get("memoryDir") or "").strip().rstrip("/")
-        if not mem_dir:
-            print("ERROR: Provide --memory-dir (e.g. /tmp/his-session-xyz).", file=sys.stderr)
-            return 2
+        mem_dir = (args.memory_dir or session.get("memoryDir") or DEFAULT_MEMORY_DIR).strip().rstrip("/")
         to_list = args.powers if args.powers else ["all"]
         recipients, err = expand_recipients(
             to_list, panes, from_role="GM", human_power=human_power, include_human_in_all=False
@@ -1050,11 +1061,10 @@ def cmd_memory(args: argparse.Namespace) -> int:
         summary_part = f" ({sanitize_single_line(args.summary)})" if args.summary else ""
         deliveries: List[Tuple[str, str, str]] = []
         for role in recipients:
-            mem_path = f"{mem_dir}/{role}/memory.md"
+            mem_path = f"{mem_dir}/{role}/turn-{args.turn}.md"
             msg = (
-                f"End of Turn {args.turn}{summary_part}: please write/update {mem_path} "
-                f"(~30-60 lines: Turn {args.turn} highlights, diplomatic promises/grudges/reads, "
-                "notable cards seen/removed, and multi-turn strategy — no raw /api/state dumps), "
+                f"End of Turn {args.turn}{summary_part}: write a new Turn {args.turn} memory at {mem_path} "
+                f"(do NOT overwrite earlier turn-*.md files; format freely — see {TURN_MEMORY_GUIDE} for loose guidance), "
                 "then reply `[MEMORY SAVED]` to GM via msg.py."
             )
             deliveries.append((role, panes[role], f"[GM] {msg}"))
@@ -1080,7 +1090,75 @@ def cmd_memory(args: argparse.Namespace) -> int:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    print(f"Cued {', '.join(recipients)} to save memory.md under {mem_dir} (poll active; GM wakes once all confirm).")
+    print(f"Cued {', '.join(recipients)} to save turn-{args.turn}.md under {mem_dir} (poll active; GM wakes once all confirm).")
+    return 0
+
+
+def cmd_strategy(args: argparse.Namespace) -> int:
+    if args.turn < 1:
+        print("ERROR: --turn must be >= 1.", file=sys.stderr)
+        return 2
+    path = resolve_session_path(args.config)
+    with session_lock(path):
+        session = load_session(path)
+        panes = normalize_panes(session)
+        human_power = normalize_role(session.get("humanPower"))
+        mem_dir = (args.memory_dir or session.get("memoryDir") or DEFAULT_MEMORY_DIR).strip().rstrip("/")
+        to_list = args.powers if args.powers else ["all"]
+        recipients, err = expand_recipients(
+            to_list, panes, from_role="GM", human_power=human_power, include_human_in_all=False
+        )
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+
+        summary_part = f" ({sanitize_single_line(args.summary)})" if args.summary else ""
+        deliveries: List[Tuple[str, str, str]] = []
+        for role in recipients:
+            strat_path = f"{mem_dir}/{role}/strategy.md"
+            if args.turn == 1:
+                review_clause = (
+                    f"inspect your live Turn 1 hand (/api/hand?side={role}&viewer={role}) & board state "
+                    f"(/api/state?viewer={role}) and review player-aids/README.md (common pitfalls) & "
+                    f"player-aids/strategy/ (your guide plus rivals'), then carefully write {strat_path}"
+                )
+            else:
+                review_clause = (
+                    f"inspect your live Turn {args.turn} hand (/api/hand?side={role}&viewer={role}) & board state "
+                    f"(/api/state?viewer={role}), review your existing {strat_path} and all prior "
+                    f"{mem_dir}/{role}/turn-*.md memories (plus player-aids/README.md & player-aids/strategy/), "
+                    f"then carefully update {strat_path}"
+                )
+            msg = (
+                f"Start of Turn {args.turn}{summary_part}: {review_clause} "
+                f"to set your rolling grand strategy for Turn {args.turn} and the campaign "
+                f"(format freely — see {STRATEGY_GUIDE} for loose guidance; you may also revise {strat_path} at any time during the turn). "
+                "Reply `[STRATEGY UPDATED]` to GM via msg.py when done."
+            )
+            deliveries.append((role, panes[role], f"[GM] {msg}"))
+
+        enter_delay = args.enter_delay
+        if not args.dry_run:
+            session["memoryDir"] = mem_dir
+            now = time.time()
+            session["activePoll"] = {
+                "label": f"Turn {args.turn} strategy",
+                "order": list(recipients),
+                "pending": list(recipients),
+                "replies": {},
+                "interruptOnAction": False,
+                "interrupted": False,
+                "createdAt": now,
+                "expiresAt": now + max(60.0, float(args.timeout)),
+            }
+            save_session_atomic(path, session)
+
+    errors = deliver_tmux(deliveries, enter_delay_sec=enter_delay, dry_run=args.dry_run, session_path=path)
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    print(f"Cued {', '.join(recipients)} to update strategy.md for Turn {args.turn} under {mem_dir} (poll active; GM wakes once all confirm).")
     return 0
 
 
@@ -1100,7 +1178,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     session = load_session(path)
     panes = normalize_panes(session)
     human_power = normalize_role(session.get("humanPower")) or "Human"
-    mem_dir = (args.memory_dir or session.get("memoryDir") or "").strip().rstrip("/")
+    mem_dir = (args.memory_dir or session.get("memoryDir") or DEFAULT_MEMORY_DIR).strip().rstrip("/")
     enter_delay = args.enter_delay
 
     to_list = args.powers if args.powers else ["all"]
@@ -1196,13 +1274,23 @@ def cmd_reset(args: argparse.Namespace) -> int:
     brief_deliveries: List[Tuple[str, str, str]] = []
     for role, target, _raw_cmd, _harness in plan:
         guide = STRATEGY_GUIDES.get(role, "player-aids/strategy/")
-        mem_clause = f"Read {mem_dir}/{role}/memory.md first, plus " if mem_dir else "Read "
+        if mem_dir:
+            if args.turn is not None and args.turn <= 1:
+                mem_clause = f"Read {mem_dir}/{role}/strategy.md (if it exists) first, plus "
+            else:
+                mem_clause = (
+                    f"Read {mem_dir}/{role}/strategy.md (if it exists) and all prior "
+                    f"{mem_dir}/{role}/turn-*.md memories first, plus "
+                )
+        else:
+            mem_clause = "Read "
         turn_label = f"Turn {args.turn}" if args.turn is not None else "Fresh context"
         extra = f" {sanitize_single_line(args.note)}" if args.note else ""
         brief = (
             f"{turn_label} context brief: You play {role} (Human plays {human_power}). "
             f"{mem_clause}AGENTS.md, vassal-bridge/README.md, the Rule Book (README.md -> rules/ & rules/tables.md), "
-            f"and ALL power strategy guides in player-aids/strategy/ (starting with {guide}, plus rivals' guides to anticipate and counter their strategies); "
+            f"and player-aids/README.md (common pitfalls) plus ALL power strategy guides in player-aids/strategy/ "
+            f"(starting with {guide}, plus rivals' guides to anticipate and counter their strategies); "
             f"inspect your live hand (/api/hand?side={role}&viewer={role}) and board state "
             f"(/api/state?viewer={role} or `python3 vassal-bridge/his.py status --viewer {role}`).{extra} "
             f"Reply `[READY] {role} ready` to GM via msg.py and wait for your cue."
@@ -1931,6 +2019,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--human", default=None, help="Human-controlled power (auto-detected if omitted)")
     p_init.add_argument("--human-name", default=None, help="Human's VASSAL player nickname (optional)")
     p_init.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
+    p_init.add_argument(
+        "--memory-dir",
+        default=DEFAULT_MEMORY_DIR,
+        help=f"Directory for private per-power turn-*.md memories and strategy.md (default: {DEFAULT_MEMORY_DIR})",
+    )
     p_init.add_argument("--no-verify", action="store_true", help="Skip checking tmux pane existence")
     p_init.add_argument("--no-tag", action="store_true", help="Skip applying color-coded tmux pane border badges")
     p_init.set_defaults(func=cmd_init)
@@ -1994,20 +2087,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_poll.add_argument("message", nargs="*", help="Prompt text, or one of: status, cancel, flush")
     p_poll.set_defaults(func=cmd_poll)
 
-    # memory (end-of-turn memory.md prompt with built-in poll barrier)
+    # memory (end-of-turn turn-<N>.md prompt with built-in poll barrier)
     p_mem = sub.add_parser(
         "memory",
-        help="Cue all AI powers to update their end-of-turn memory.md and wake GM once all confirm.",
+        help="Cue all AI powers to write an immutable end-of-turn turn-<N>.md memory and wake GM once all confirm.",
     )
     p_mem.add_argument("--config", default=None, help="Path to session JSON (default: .his-session.json)")
-    p_mem.add_argument("--turn", type=int, required=True, help="Turn number just completed")
-    p_mem.add_argument("--memory-dir", default=None, help="Session temp dir (e.g. /tmp/his-session-xyz; remembered in manifest)")
+    p_mem.add_argument("--turn", type=int, required=True, help="Turn number just completed (>= 1)")
+    p_mem.add_argument(
+        "--memory-dir",
+        default=None,
+        help=f"Per-power memory/strategy directory (default: manifest memoryDir or {DEFAULT_MEMORY_DIR})",
+    )
     p_mem.add_argument("--summary", default="", help="Optional 1-line turn summary appended to the cue")
     p_mem.add_argument("--powers", action="append", default=[], help="Subset of powers (default: all AI powers)")
     p_mem.add_argument("--timeout", type=float, default=DEFAULT_POLL_TIMEOUT_SEC, help="Poll timeout seconds (default: 600)")
     p_mem.add_argument("--enter-delay", type=float, default=None, help="Seconds before pressing Enter")
     p_mem.add_argument("--dry-run", action="store_true", help="Print what would be sent without calling tmux")
     p_mem.set_defaults(func=cmd_memory)
+
+    # strategy (start-of-turn grand strategy.md update prompt with built-in poll barrier)
+    p_strat = sub.add_parser(
+        "strategy",
+        help="Cue all AI powers at turn start (after Card Draw) to carefully update strategy.md and wake GM once all confirm.",
+    )
+    p_strat.add_argument("--config", default=None, help="Path to session JSON (default: .his-session.json)")
+    p_strat.add_argument("--turn", type=int, required=True, help="Upcoming turn number (>= 1)")
+    p_strat.add_argument(
+        "--memory-dir",
+        default=None,
+        help=f"Per-power memory/strategy directory (default: manifest memoryDir or {DEFAULT_MEMORY_DIR})",
+    )
+    p_strat.add_argument("--summary", default="", help="Optional 1-line turn-start context appended to the cue")
+    p_strat.add_argument("--powers", action="append", default=[], help="Subset of powers (default: all AI powers)")
+    p_strat.add_argument("--timeout", type=float, default=DEFAULT_POLL_TIMEOUT_SEC, help="Poll timeout seconds (default: 600)")
+    p_strat.add_argument("--enter-delay", type=float, default=None, help="Seconds before pressing Enter")
+    p_strat.add_argument("--dry-run", action="store_true", help="Print what would be sent without calling tmux")
+    p_strat.set_defaults(func=cmd_strategy)
 
     # reset (end-of-turn per-harness context wipe, agy relaunch, re-tag, and re-brief)
     p_reset = sub.add_parser(
@@ -2016,7 +2132,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reset.add_argument("--config", default=None, help="Path to session JSON (default: .his-session.json)")
     p_reset.add_argument("--turn", type=int, default=None, help="Upcoming turn number for the fresh context brief")
-    p_reset.add_argument("--memory-dir", default=None, help="Session temp dir containing <Power>/memory.md")
+    p_reset.add_argument(
+        "--memory-dir",
+        default=None,
+        help=f"Directory containing <Power>/strategy.md and <Power>/turn-*.md (default: manifest memoryDir or {DEFAULT_MEMORY_DIR})",
+    )
     p_reset.add_argument("--powers", action="append", default=[], help="Subset of powers to reset (default: all AI powers)")
     p_reset.add_argument("--agy-cmd", default="agy", help="Command used to relaunch agy panes (default: agy)")
     p_reset.add_argument("--wait", type=float, default=5.0, help="Seconds to wait after reset before sending re-briefs (default: 5)")
@@ -2113,7 +2233,7 @@ def normalize_argv(argv: List[str]) -> List[str]:
     """Allow shorthand `msg.py --from X --to Y "..."` as an alias for `msg.py send ...`."""
     if not argv:
         return argv
-    known = {"init", "tag", "status", "diplomacy", "poll", "react", "next", "flush-gm", "memory", "reset", "send", "-h", "--help"}
+    known = {"init", "tag", "status", "diplomacy", "poll", "react", "next", "flush-gm", "memory", "strategy", "reset", "send", "-h", "--help"}
     if argv[0] not in known:
         # Check if a known subcommand appears after global-style --config <path>
         if len(argv) >= 3 and argv[0] == "--config" and argv[2] in known:

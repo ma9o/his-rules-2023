@@ -1,0 +1,15 @@
+# Rolling Grand Strategy Guide (`strategy.md`)
+
+## Hard Rules
+- Maintain **one rolling grand strategy file** per power at `<memoryDir>/<Power>/strategy.md`.
+- **Update it carefully at the start of every turn** (after Card Draw, before Diplomacy) once you've seen your new hand, the live board, and your prior `turn-*.md` history.
+- **You may also update `strategy.md` at any moment during a turn** whenever deals lock in, betrayals happen, a major battle/debate shifts the board, or your plan pivots.
+
+## Suggested Things to Think Through (Free-Form)
+Organize and format `strategy.md` however best helps you play. Good topics to weigh when revising it:
+- **Path to victory & table race:** How you plan to win across the remaining turns, who is currently threatening to win, and what it takes to stop them.
+- **Multi-turn posture:** Which fronts/engines to invest in, where to hold cheaply, and what changed since your last revision.
+- **Diplomatic direction:** Target allies, enemies to isolate, concrete deals to pursue or avoid (informed by your `turn-*.md` trust reads, including the Human).
+- **Current turn plan:** How your current hand (Events, CPs, Responses/Combats, Mandatories) connects to Spring Deployment, priority impulses, and fallback options if Plan A breaks.
+
+Skip raw `/api/state` or verbatim card-text dumps — focus on judgment, priorities, and intent.
