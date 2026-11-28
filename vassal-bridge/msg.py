@@ -1201,7 +1201,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
         extra = f" {sanitize_single_line(args.note)}" if args.note else ""
         brief = (
             f"{turn_label} context brief: You play {role} (Human plays {human_power}). "
-            f"{mem_clause}AGENTS.md, vassal-bridge/README.md, and {guide}; "
+            f"{mem_clause}AGENTS.md, vassal-bridge/README.md, the Rule Book (README.md -> rules/ & rules/tables.md), "
+            f"and ALL power strategy guides in player-aids/strategy/ (starting with {guide}, plus rivals' guides to anticipate and counter their strategies); "
             f"inspect your live hand (/api/hand?side={role}&viewer={role}) and board state "
             f"(/api/state?viewer={role} or `python3 vassal-bridge/his.py status --viewer {role}`).{extra} "
             f"Reply `[READY] {role} ready` to GM via msg.py and wait for your cue."
