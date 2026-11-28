@@ -1,4 +1,4 @@
-package vassalbridge;
+package vassalbridge.impl;
 
 import VASSAL.build.GameModule;
 import VASSAL.build.module.Map;
@@ -9,7 +9,7 @@ import VASSAL.command.NullCommand;
 import VASSAL.counters.Deck;
 import VASSAL.counters.Decorator;
 import VASSAL.counters.GamePiece;
-import vassalbridge.MiniHttpServer.HttpException;
+import vassalbridge.impl.MiniHttpServer.HttpException;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;

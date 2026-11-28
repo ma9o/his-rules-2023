@@ -6,7 +6,7 @@ Tested against **VASSAL 3.8.2** and **Here I Stand (500th Anniversary Edition) 3
 
 ---
 
-## Build & Install
+## Build, Install & Hot Reload
 
 Requires OpenJDK 17+ (`javac`) and VASSAL installed at `/Applications/VASSAL.app` (override with `VENGINE_JAR=...`).
 
@@ -16,13 +16,24 @@ Requires OpenJDK 17+ (`javac`) and VASSAL installed at `/Applications/VASSAL.app
 
 # Build AND install directly into a module's _ext/ folder
 ./build.sh --install ~/Downloads/Here_I_Stand_500th_3.5.0.vmod
+
+# Build AND hot-reload a running VASSAL instance live (no VASSAL restart, keeps port & logSeq)
+./build.sh --reload
+
+# Build, install to _ext/, AND hot-reload live
+./build.sh --install ~/Downloads/Here_I_Stand_500th_3.5.0.vmod --reload
 ```
+
+**Hot-reload architecture (v1.2+):**
+- Only `vassalbridge.HttpBridgeExtension` lives at the root of the `.vmdx` (a permanent 1-file shell holding the loopback `ServerSocket`, thread pool, and JDK-typed `sharedState`).
+- All implementation classes (`MiniHttpServer`, `Json`, `ChatLogMonitor`, `BridgeService`, `PieceSerializer`, `HisCardRules`, `HisQuirkPatcher`, `BridgeBootstrap`) are packaged under `impl/` inside the same `.vmdx` and loaded via an in-memory child `ClassLoader`.
+- `POST /api/bridge/reload` (or overwriting the watched `.vmdx` on disk, which auto-reloads on the next accepted socket as an unbrickable failsafe) atomically swaps in the new implementation while keeping port `18421` bound, preserving `logSeq`/chatter history, and cleanly detaching/reattaching Swing & VASSAL listeners. Only edits to `HttpBridgeExtension.java` itself require restarting VASSAL.
 
 To enable it on an already-open game:
 1. Save your current game in VASSAL (`File → Save Game…` as a `.vsav`).
 2. Run `./build.sh --install /path/to/Here_I_Stand_500th_3.5.0.vmod` (or in VASSAL Module Manager, right-click the module → **Add Extension…** and pick `dist/vassal-http-bridge.vmdx`).
 3. Reopen the module and load your `.vsav` seated as your power.
-4. You'll see `* HTTP Bridge listening on http://127.0.0.1:18421 (lockHumanHand=true)` in VASSAL's chat log.
+4. You'll see `* HTTP Bridge v1.2.0 listening on http://127.0.0.1:18421 (lockHumanHand=true, hotReloadable=true)` in VASSAL's chat log.
 
 ### Environment Variables
 
@@ -30,6 +41,7 @@ To enable it on an already-open game:
 | --- | --- | --- |
 | `VASSAL_BRIDGE_PORT` | `18421` | Loopback port (`127.0.0.1` only). |
 | `VASSAL_BRIDGE_LOCK_HUMAN_HAND` | `true` | When `true` and a human is seated on a power (not Observer), blocks all HTTP reads/mutations of that power's `PlayerHand` and blocks `viewer=omni` (`403`). Set `false` for all-AI spectator games or debugging. |
+| `VASSAL_BRIDGE_VMDX` | *(auto-discovered)* | Optional path to a `.vmdx` archive or compiled `impl/` classes directory to load/watch instead of the installed `_ext/` `.vmdx`. |
 
 ---
 
@@ -55,7 +67,7 @@ Action endpoints automatically return `newLogLines` (chat/dice/report lines prod
 ### Read Endpoints (`GET`)
 
 #### `GET /api/health`
-Bridge status, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `turn`, `lockHumanHand`, `logSeq`, and public fog-of-war-safe `handCounts` (`{side -> count}`).
+Bridge status, `bridgeVersion`, `hotReloadable`, `reloadCount`, `vmdxPath`, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `turn`, `lockHumanHand`, `logSeq`, and public fog-of-war-safe `handCounts` (`{side -> count}`).
 
 #### `GET /api/meta?includeRegions=false`
 Module catalog: all maps (with zones, decks, and optionally all named regions), dice buttons, `GlobalKeyCommand` / `MultiActionButton` names, and spawnable `PieceWindow` palette slots.
@@ -211,6 +223,15 @@ curl -s -X POST http://127.0.0.1:18421/api/game/load \
   -H 'Content-Type: application/json' \
   -d '{"path":"/tmp/turn2-start.vsav","side":"Papacy"}'
 ```
+
+#### `POST /api/bridge/reload` *(v1.2+)*
+Hot-reload all `impl/` classes (`MiniHttpServer`, `Json`, `ChatLogMonitor`, `BridgeService`, `PieceSerializer`, `HisCardRules`, `HisQuirkPatcher`) live from a `.vmdx` archive (or directory) without dropping port `18421` or resetting `logSeq`:
+```bash
+curl -s -X POST http://127.0.0.1:18421/api/bridge/reload \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/abs/path/to/vassal-http-bridge.vmdx"}'
+```
+Omit `"path"` (or pass `{}`) to reload from the currently watched `.vmdx`.
 
 #### `POST /api/batch`
 Run a list of actions sequentially in a single EDT transaction (`op`: `move`, `command`, `spawn`, `delete`, `draw`, `shuffle`, `sendDeck`, `undo`, `roll`/`dice`, `button`, `turn`, `property`, `chat`):

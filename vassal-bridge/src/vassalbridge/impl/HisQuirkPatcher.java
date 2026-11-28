@@ -1,4 +1,4 @@
-package vassalbridge;
+package vassalbridge.impl;
 
 import VASSAL.build.GameModule;
 import VASSAL.build.module.Map;
@@ -24,6 +24,7 @@ import VASSAL.counters.SetGlobalProperty;
 
 import javax.swing.SwingUtilities;
 import java.awt.Point;
+import java.beans.PropertyChangeListener;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Locale;
@@ -32,7 +33,8 @@ import java.util.Locale;
  * Runtime patches for known quirks/bugs in Here I Stand (500th Anniversary Edition) 3.5.0.
  */
 public final class HisQuirkPatcher {
-  private boolean turnListenerAttached;
+  private MutableProperty attachedTurnProp;
+  private PropertyChangeListener turnListener;
 
   /**
    * Patches known bugs/quirks in Here I Stand (500th Anniversary Edition) 3.5.0 at runtime:
@@ -90,11 +92,11 @@ public final class HisQuirkPatcher {
     patchVpCaps(gm);
 
     // 4. Attach Turn listener for documented 3.5.0 Sickly Edward / Mary I Turn 6 bug
-    if (!turnListenerAttached) {
+    if (turnListener == null) {
       MutableProperty turnProp = gm.getMutableProperty("Turn");
       if (turnProp != null) {
-        turnListenerAttached = true;
-        turnProp.addMutablePropertyChangeListener(evt -> {
+        attachedTurnProp = turnProp;
+        turnListener = evt -> {
           Object nv = evt.getNewValue();
           if (nv == null) return;
           int newTurn;
@@ -105,9 +107,18 @@ public final class HisQuirkPatcher {
           }
           // Run after TurnTracker finishes firing TurnGlobalHotkey (AddCards)
           SwingUtilities.invokeLater(() -> enforceSicklyEdwardMaryRule(newTurn));
-        });
+        };
+        turnProp.addMutablePropertyChangeListener(turnListener);
       }
     }
+  }
+
+  public void shutdown() {
+    if (attachedTurnProp != null && turnListener != null) {
+      attachedTurnProp.removeMutablePropertyChangeListener(turnListener);
+    }
+    attachedTurnProp = null;
+    turnListener = null;
   }
 
   private static void addSeaZone(ZonedGrid zg, String name, String path) {

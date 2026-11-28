@@ -1,4 +1,4 @@
-package vassalbridge;
+package vassalbridge.impl;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;

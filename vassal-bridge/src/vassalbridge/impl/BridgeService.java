@@ -1,4 +1,4 @@
-package vassalbridge;
+package vassalbridge.impl;
 
 import VASSAL.Info;
 import VASSAL.build.Buildable;
@@ -40,7 +40,7 @@ import VASSAL.counters.PieceCloner;
 import VASSAL.counters.PieceIterator;
 import VASSAL.counters.Properties;
 import VASSAL.counters.Stack;
-import vassalbridge.MiniHttpServer.HttpException;
+import vassalbridge.impl.MiniHttpServer.HttpException;
 
 import javax.imageio.ImageIO;
 import javax.swing.Action;
@@ -69,31 +69,53 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 /**
  * Implements all HTTP JSON API endpoints for reading VASSAL board state
  * (with per-power fog-of-war) and executing game actions on the Swing EDT.
  */
 public final class BridgeService {
+  public static final String BRIDGE_VERSION = "1.2.0";
+
   private final SecureRandom secureRandom = new SecureRandom();
   private final PieceSerializer serializer = new PieceSerializer();
   private final HisQuirkPatcher quirkPatcher = new HisQuirkPatcher();
 
   private final ChatLogMonitor logMonitor;
   private final int port;
+  private final java.util.Map<String, Object> sharedState;
+  private final Function<String, java.util.Map<String, Object>> reloader;
   private volatile boolean lockHumanHand;
   private boolean impersonatingActor;
   private String realSeatedSideDuringImpersonation;
 
   public BridgeService(ChatLogMonitor logMonitor, int port, boolean lockHumanHand) {
+    this(logMonitor, port, lockHumanHand, new ConcurrentHashMap<>(), null);
+  }
+
+  public BridgeService(
+      ChatLogMonitor logMonitor,
+      int port,
+      boolean lockHumanHand,
+      java.util.Map<String, Object> sharedState,
+      Function<String, java.util.Map<String, Object>> reloader) {
     this.logMonitor = logMonitor;
     this.port = port;
     this.lockHumanHand = lockHumanHand;
+    this.sharedState = sharedState != null ? sharedState : new ConcurrentHashMap<>();
+    this.reloader = reloader;
   }
 
   public void patchModuleMapQuirks() {
     quirkPatcher.patchModuleMapQuirks();
+  }
+
+  public void shutdown() {
+    quirkPatcher.shutdown();
   }
 
   public MiniHttpServer.Response handle(MiniHttpServer.Request req) throws Exception {
@@ -172,6 +194,8 @@ public final class BridgeService {
           return MiniHttpServer.Response.ok(executeWithLogs(() -> loadGame(body)));
         case "/api/batch":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> executeBatch(body)));
+        case "/api/bridge/reload":
+          return MiniHttpServer.Response.ok(reloadBridge(body));
         default:
           return MiniHttpServer.Response.error(404, "Unknown POST endpoint: " + path);
       }
@@ -383,7 +407,16 @@ public final class BridgeService {
     }
     java.util.Map<String, Object> out = new LinkedHashMap<>();
     out.put("ok", true);
-    out.put("bridgeVersion", "1.1.0");
+    out.put("bridgeVersion", BRIDGE_VERSION);
+    out.put("hotReloadable", reloader != null);
+    Object rc = sharedState.get("reloadCount");
+    if (rc instanceof AtomicInteger) {
+      out.put("reloadCount", ((AtomicInteger) rc).get());
+    }
+    Object vp = sharedState.get("vmdxPath");
+    if (vp instanceof String && !((String) vp).isEmpty()) {
+      out.put("vmdxPath", vp);
+    }
     out.put("vassalVersion", Info.getVersion());
     out.put("moduleName", gm.getGameName());
     out.put("moduleVersion", gm.getGameVersion());
@@ -396,6 +429,14 @@ public final class BridgeService {
     out.put("lockHumanHand", lockHumanHand);
     out.put("logSeq", logMonitor.latestSeq());
     return out;
+  }
+
+  private java.util.Map<String, Object> reloadBridge(java.util.Map<String, Object> body) {
+    if (reloader == null) {
+      throw new HttpException(500, "Hot reload is not enabled in this runtime");
+    }
+    String path = str(body, "path");
+    return reloader.apply(path);
   }
 
   private java.util.Map<String, Object> getMeta(boolean includeRegions) {

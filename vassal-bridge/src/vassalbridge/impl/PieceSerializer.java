@@ -1,4 +1,4 @@
-package vassalbridge;
+package vassalbridge.impl;
 
 import VASSAL.build.GameModule;
 import VASSAL.build.module.Map;

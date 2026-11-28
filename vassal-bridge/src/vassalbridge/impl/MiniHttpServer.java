@@ -1,25 +1,21 @@
-package vassalbridge;
+package vassalbridge.impl;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Minimal loopback-only HTTP/1.1 JSON server using java.net.ServerSocket.
- * Works inside VASSAL's bundled JRE even when jdk.httpserver is not present.
+ * Minimal stateless HTTP/1.1 JSON connection handler.
+ * Accepts sockets dispatched by the permanent HttpBridgeExtension ServerSocket shell,
+ * allowing HTTP parsing, routing, and responses to hot-reload cleanly.
  */
 public final class MiniHttpServer {
   private static final int MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -137,56 +133,13 @@ public final class MiniHttpServer {
     }
   }
 
-  private final int port;
   private final Handler handler;
-  private final AtomicBoolean running = new AtomicBoolean(false);
-  private ServerSocket serverSocket;
-  private ExecutorService pool;
-  private Thread acceptThread;
 
-  public MiniHttpServer(int port, Handler handler) {
-    this.port = port;
+  public MiniHttpServer(Handler handler) {
     this.handler = handler;
   }
 
-  public int getPort() {
-    return serverSocket != null ? serverSocket.getLocalPort() : port;
-  }
-
-  public void start() throws IOException {
-    if (!running.compareAndSet(false, true)) return;
-    InetAddress loopback = InetAddress.getByName("127.0.0.1");
-    serverSocket = new ServerSocket(port, 50, loopback);
-    pool = Executors.newCachedThreadPool(r -> {
-      Thread t = new Thread(r, "vassal-bridge-http");
-      t.setDaemon(true);
-      return t;
-    });
-    acceptThread = new Thread(this::acceptLoop, "vassal-bridge-accept");
-    acceptThread.setDaemon(true);
-    acceptThread.start();
-  }
-
-  public void stop() {
-    if (!running.compareAndSet(true, false)) return;
-    try {
-      if (serverSocket != null) serverSocket.close();
-    } catch (IOException ignored) {}
-    if (pool != null) pool.shutdownNow();
-  }
-
-  private void acceptLoop() {
-    while (running.get()) {
-      try {
-        Socket client = serverSocket.accept();
-        pool.submit(() -> handleClient(client));
-      } catch (IOException e) {
-        if (!running.get()) break;
-      }
-    }
-  }
-
-  private void handleClient(Socket socket) {
+  public void handleClient(Socket socket) {
     try (Socket s = socket) {
       s.setSoTimeout(60_000);
       BufferedInputStream in = new BufferedInputStream(s.getInputStream());
