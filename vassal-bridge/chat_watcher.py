@@ -40,18 +40,24 @@ Config JSON format (or auto-loaded from `.his-session.json`):
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 
 CANONICAL_ROLES: Dict[str, str] = {
@@ -88,6 +94,15 @@ MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_-]*)")
 
 # Strip ANSI/control chars before sending to tmux
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+")
+SILENT_CHAT_PREFIX_RE = re.compile(r"^\[(?:act|action|info|log|silent)\b[^\]]*\]", re.IGNORECASE)
+DEFAULT_GM_QUEUE_NAME = ".his-gm-queue.json"
+HARNESS_ENTER_DELAYS: Dict[str, float] = {
+    "codex": 0.60,
+    "claude": 0.20,
+    "agy": 0.15,
+}
+PROMPT_PLACEHOLDER_PREFIXES = ("try ", "ask ", "type ", "send ", "message ", "enter ", "what ")
 
 
 def normalize_role(name: Optional[str]) -> Optional[str]:
@@ -139,7 +154,7 @@ class WatcherConfig:
     gm_reports: bool = False
     report_debounce_sec: float = 2.0
     wait_timeout_ms: int = 45_000
-    enter_delay_sec: float = 0.12
+    enter_delay_sec: Optional[float] = None
     dry_run: bool = False
     verbose: bool = False
 
@@ -226,15 +241,163 @@ def verify_tmux_panes(panes: Dict[str, str]) -> None:
             log_warn(f"tmux target for {role} ('{target}') not found right now: {proc.stderr.strip()}")
 
 
+def tmux_target_lock_path(target: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target.strip())
+    return os.path.join(tempfile.gettempdir(), f"his-tmux-send-{safe}.lock")
+
+
+@contextmanager
+def tmux_targets_lock(targets: List[str]) -> Iterator[None]:
+    """Acquire exclusive per-target locks in deterministic sorted order (shared with msg.py)."""
+    if fcntl is None:
+        yield
+        return
+    unique_paths = sorted({tmux_target_lock_path(t) for t in targets if t})
+    handles = []
+    try:
+        for lp in unique_paths:
+            f = open(lp, "a+", encoding="utf-8")
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            handles.append(f)
+        yield
+    finally:
+        for f in reversed(handles):
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            finally:
+                f.close()
+
+
+def infer_harness_name(pane_cmd: str) -> Optional[str]:
+    cmd = pane_cmd.strip().lower()
+    if not cmd:
+        return None
+    if cmd in ("agy", "antigravity"):
+        return "agy"
+    if cmd == "codex":
+        return "codex"
+    if cmd == "claude" or SEMVER_RE.match(cmd):
+        return "claude"
+    return None
+
+
+def detect_pane_harness(target: str) -> Optional[str]:
+    proc = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", target, "#{pane_current_command}"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return infer_harness_name(proc.stdout.strip())
+
+
+def extract_pane_prompt_draft(target: str) -> Optional[str]:
+    proc = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-t", target],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    non_empty = [ln.rstrip() for ln in proc.stdout.splitlines() if ln.strip()]
+    tail = non_empty[-10:]
+    prompt_idx = -1
+    prompt_rest = ""
+    for i in range(len(tail) - 1, -1, -1):
+        m = re.match(r"^\s*[>❯›]\s?(.*)$", tail[i])
+        if m:
+            prompt_idx = i
+            prompt_rest = m.group(1).strip()
+            break
+    if prompt_idx == -1 or len(tail[prompt_idx + 1 :]) > 5 or not prompt_rest:
+        return None
+    low = prompt_rest.lower()
+    if any(low.startswith(pref) for pref in PROMPT_PLACEHOLDER_PREFIXES):
+        return None
+    return prompt_rest
+
+
+def gm_queue_path_for(config_path: Optional[str]) -> str:
+    base = os.path.dirname(os.path.abspath(config_path)) if config_path else os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..")
+    )
+    return os.path.join(base, DEFAULT_GM_QUEUE_NAME)
+
+
+def gm_queue_has_items(qpath: str) -> bool:
+    return os.path.isfile(qpath) and os.path.getsize(qpath) > 2
+
+
+@contextmanager
+def file_lock(lock_path: str) -> Iterator[None]:
+    if fcntl is None:
+        yield
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def enqueue_gm_message(qpath: str, payload: str) -> int:
+    with file_lock(f"{qpath}.lock"):
+        items: List[dict] = []
+        if os.path.isfile(qpath):
+            try:
+                raw = json.load(open(qpath, "r", encoding="utf-8"))
+                if isinstance(raw, list):
+                    items = raw
+            except Exception:
+                items = []
+        items.append({"ts": time.time(), "payload": payload})
+        fd, tmp = tempfile.mkstemp(prefix=".his-gm-q.", suffix=".tmp", dir=os.path.dirname(qpath))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(items, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, qpath)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return len(items)
+
+
+def drain_gm_queue(qpath: str) -> List[str]:
+    if not os.path.isfile(qpath):
+        return []
+    with file_lock(f"{qpath}.lock"):
+        if not os.path.isfile(qpath):
+            return []
+        try:
+            raw = json.load(open(qpath, "r", encoding="utf-8"))
+            items = raw if isinstance(raw, list) else []
+        except Exception:
+            items = []
+        try:
+            os.unlink(qpath)
+        except OSError:
+            pass
+        return [str(x.get("payload", "")).strip() for x in items if isinstance(x, dict) and x.get("payload")]
+
+
 def deliver_to_panes(
     targets: List[Tuple[str, str]],
     payload: str,
-    enter_delay_sec: float,
+    enter_delay_sec: Optional[float],
     dry_run: bool,
+    gm_queue_path: Optional[str] = None,
+    guard_gm_input: bool = True,
 ) -> None:
     """
     Send a single-line message to one or more tmux panes safely using literal
-    `send-keys -l`, a short settle delay, then `Enter`.
+    `send-keys -l`, per-harness settle delay (with Codex Enter retry), and GM prompt clobber protection.
     """
     if not targets:
         return
@@ -247,34 +410,71 @@ def deliver_to_panes(
         log_info(f"[DRY-RUN] -> [{role_list}] {clean}")
         return
 
-    sent_targets: List[Tuple[str, str]] = []
+    immediate: List[Tuple[str, str]] = []
     for role, target in targets:
-        proc = subprocess.run(
-            ["tmux", "send-keys", "-t", target, "-l", "--", clean],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            log_warn(f"Failed sending text to {role} ({target}): {proc.stderr.strip()}")
-        else:
-            sent_targets.append((role, target))
+        if role == "GM" and guard_gm_input and gm_queue_path:
+            if extract_pane_prompt_draft(target):
+                qlen = enqueue_gm_message(gm_queue_path, clean)
+                log_info(f"Deferred -> GM({target}) [human typing; queue={qlen}]")
+                continue
+        immediate.append((role, target))
 
-    if not sent_targets:
+    if not immediate:
         return
 
-    if enter_delay_sec > 0:
-        time.sleep(enter_delay_sec)
+    with tmux_targets_lock([target for _, target in immediate]):
+        sent_targets: List[Tuple[str, str, float, Optional[str]]] = []
+        for role, target in immediate:
+            harness = detect_pane_harness(target)
+            delay = (
+                max(0.0, float(enter_delay_sec))
+                if enter_delay_sec is not None
+                else HARNESS_ENTER_DELAYS.get(harness or "", 0.15)
+            )
+            proc = subprocess.run(
+                ["tmux", "send-keys", "-t", target, "-l", "--", clean],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                log_warn(f"Failed sending text to {role} ({target}): {proc.stderr.strip()}")
+            else:
+                sent_targets.append((role, target, delay, harness))
 
-    for role, target in sent_targets:
-        proc = subprocess.run(
-            ["tmux", "send-keys", "-t", target, "Enter"],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            log_warn(f"Failed sending Enter to {role} ({target}): {proc.stderr.strip()}")
+        if not sent_targets:
+            return
 
-    log_info(f"Delivered -> [{role_list}] {clean}")
+        max_delay = max(d for _, _, d, _ in sent_targets)
+        if max_delay > 0:
+            time.sleep(max_delay)
+
+        codex_targets: List[Tuple[str, str]] = []
+        for role, target, _delay, harness in sent_targets:
+            proc = subprocess.run(
+                ["tmux", "send-keys", "-t", target, "Enter"],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                log_warn(f"Failed sending Enter to {role} ({target}): {proc.stderr.strip()}")
+            elif harness == "codex":
+                codex_targets.append((role, target))
+
+        if codex_targets:
+            time.sleep(0.45)
+            probe = clean[:24].lower()
+            tail_probe = clean[-20:].lower()
+            for role, target in codex_targets:
+                draft = extract_pane_prompt_draft(target)
+                if draft and (probe in draft.lower() or tail_probe in draft.lower()):
+                    subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
+                    log_info(f"Retried Enter for Codex pane {role}({target})")
+                    time.sleep(0.1)
+
+        time.sleep(0.05)
+
+    imm_list = ", ".join(f"{r}({t})" for r, t in immediate)
+    log_info(f"Delivered -> [{imm_list}] {clean}")
 
 
 def resolve_sender(raw_sender: str, cfg: WatcherConfig) -> Tuple[Optional[str], bool, str]:
@@ -321,11 +521,14 @@ def route_chat(
     # 2. Power AI routing:
     #    - @all -> all non-sender Power AIs
     #    - @Power -> only the mentioned Power AI(s)
+    #    - Silent narration prefix ([ACT] / [INFO] / [LOG]) with no @mentions -> human-visible only, 0 AI wakeups
     #    - No @mention -> all non-sender Power AIs (except <GM> lines, which stay silent unless @mentioned)
     if has_broadcast:
         targets = ai_power_roles
     elif mentioned_roles:
         targets = [r for r in ai_power_roles if r in mentioned_roles]
+    elif SILENT_CHAT_PREFIX_RE.match(message.strip()):
+        targets = []
     elif sender_role == "GM":
         targets = []
     else:
@@ -497,6 +700,26 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pending_reports: List[Tuple[int, str]] = []
     last_report_time: float = 0.0
+    qpath = gm_queue_path_for(config_path)
+
+    def flush_gm_queue() -> None:
+        if "GM" not in cfg.panes or not gm_queue_has_items(qpath):
+            return
+        gm_target = cfg.panes["GM"]
+        if extract_pane_prompt_draft(gm_target):
+            return
+        queued = drain_gm_queue(qpath)
+        if not queued:
+            return
+        combined = " | ".join(queued)
+        deliver_to_panes(
+            [("GM", gm_target)],
+            combined,
+            cfg.enter_delay_sec,
+            cfg.dry_run,
+            gm_queue_path=qpath,
+            guard_gm_input=False,
+        )
 
     def flush_reports(force: bool = False) -> None:
         nonlocal pending_reports
@@ -510,7 +733,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         joined = " | ".join(sanitize_single_line(t) for _, t in pending_reports)
         seq_tag = f"#{first_seq}" if first_seq == last_seq else f"#{first_seq}-{last_seq}"
         payload = f"[VASSAL LOG {seq_tag}] {joined}"
-        deliver_to_panes([("GM", cfg.panes["GM"])], payload, cfg.enter_delay_sec, cfg.dry_run)
+        deliver_to_panes(
+            [("GM", cfg.panes["GM"])],
+            payload,
+            cfg.enter_delay_sec,
+            cfg.dry_run,
+            gm_queue_path=qpath,
+        )
         pending_reports = []
 
     while running:
@@ -527,8 +756,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as e:
                 log_warn(f"Failed reloading config {config_path}: {e}")
 
-        # Use shorter wait if debounced reports are waiting to flush
+        # Drain any GM messages deferred while the human was typing once the GM prompt clears
+        flush_gm_queue()
+
+        # Use shorter wait if debounced reports OR deferred GM queue items are waiting to flush
         wait_ms = cfg.wait_timeout_ms
+        if gm_queue_has_items(qpath):
+            wait_ms = min(wait_ms, 800)
         if pending_reports:
             rem = cfg.report_debounce_sec - (time.monotonic() - last_report_time)
             if rem <= 0:
@@ -549,6 +783,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             continue
         except TimeoutError:
             flush_reports()
+            flush_gm_queue()
             continue
         except Exception as e:
             if not running:
@@ -567,6 +802,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         entries = resp.get("entries") or []
         if not entries:
             flush_reports()
+            flush_gm_queue()
             continue
 
         # Group simultaneous chat deliveries by identical recipient set to avoid back-to-back Enters
@@ -602,9 +838,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         for target_tuple, msgs in grouped_chats:
             combined = " | ".join(msgs)
-            deliver_to_panes(list(target_tuple), combined, cfg.enter_delay_sec, cfg.dry_run)
+            deliver_to_panes(
+                list(target_tuple),
+                combined,
+                cfg.enter_delay_sec,
+                cfg.dry_run,
+                gm_queue_path=qpath,
+            )
 
         flush_reports()
+        flush_gm_queue()
 
     flush_reports(force=True)
     log_info("chat_watcher stopped.")

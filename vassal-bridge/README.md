@@ -61,10 +61,10 @@ Bridge status, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `tu
 Module catalog: all maps (with zones, decks, and optionally all named regions), dice buttons, `GlobalKeyCommand` / `MultiActionButton` names, and spawnable `PieceWindow` palette slots.
 
 #### `GET /api/state?viewer=gm&maps=Map,Religion&includeCommands=false&allProps=false`
-Full filtered game snapshot: `turn`, `globalProperties` (VPs, Protestant spaces, St. Peter's, Bibles, excommunications, discoveries, etc.), `hands` (counts for all powers; card details only for `viewer`'s own hand), `decks`, and `maps` (each grouped both flat in `pieces` and by space in `byLocation`).
+Full filtered game snapshot: `turn`, `globalProperties` (VPs, Protestant spaces, St. Peter's, Bibles, excommunications, discoveries, etc.), `hands` (counts for all powers; card details only for `viewer`'s own hand), `decks`, and `maps` (each grouped flat in `pieces`, by space in `byLocation`, plus a decoded `spaces` control/religion/unrest summary for `Map`).
 
-#### `GET /api/map?name=Map&viewer=gm&location=Vienna&zone=&search=&includeCommands=false`
-Inspect a single map (`Map`, `Power Cards`, `Religion`, `Land/Naval Units`, `Cards`, `VP`, `Removed Pieces`) with optional filters (`location`, `zone`, `search` are case- and accent-insensitive).
+#### `GET /api/map?name=Map&viewer=gm&locations=Basel,Zurich,Metz&zone=&search=&includeCommands=false`
+Inspect a single map (`Map`, `Power Cards`, `Religion`, `Land/Naval Units`, `Cards`, `VP`, `Removed Pieces`) with optional filters (`location` or comma-separated `locations`, `zone`, and `search` are case- and accent-insensitive). On `Map`, space/key markers include decoded `spaceState` (`controller`, `religion`, `unrest`, `isKey`/`isKeyBase`), squadrons/corsairs include readable `displayName` (from `ShipType`), and the response includes a merged `spaces` summary map.
 
 #### `GET /api/hand?side=France&viewer=France`
 Inspect a power's private hand, including each card's properties (`CP`, `Home`, `Card`), auto-extracted verbatim `cardText` (from the card's `.svg` inside the `.vmod`), and enabled right-click commands (`Play for CP`, `Play as Event`, `Play as Combat Card`, `Play as Response`, `Play Mandatory Event`, `Give to ...`).
@@ -86,7 +86,10 @@ Read chronological chat, dice, card-play, and game-report lines captured from VA
 #### `GET /api/log/wait?since=<seq>&timeoutMs=25000&limit=200`
 Long-poll until at least one new log entry arrives after `since` (ideal for the GM waiting on the human player's move in VASSAL).
 
-> **tmux Multi-Agent Helpers:** Initialize `.his-session.json` and send safe diplomacy-gated tmux messages via [`./msg.py`](msg.py) (`python3 msg.py --help`), and push live VASSAL chat to AI panes via [`./chat_watcher.py`](chat_watcher.py) (`python3 chat_watcher.py --help`). See [`../AGENTS.md`](../AGENTS.md).
+> **CLI & tmux Multi-Agent Helpers:**
+> - [`./his.py`](his.py) (`python3 his.py --help`): concise CLI over the bridge + `rules/map.json` + `rules/cards.json` + `rules/tables.json` (`status`, stateful `log`, accent-insensitive `space`, Rule 18.3/18.4 `refo` + `--zone` scan, Rule 13.2/16 `interceptors`, land/LOC `path`, `card`, `table`, `debaters`, `pool`, `piece`, `flip`, `move`, `spawn`, `prop`, `deal`, `transfer-random`, `purge-diplomacy`, `debate`, `winter-check`, `winter-cleanup`, `audit-cards`, `roll`, `chat`, `save`). Respects `--viewer` (defaults to `gm`).
+> - [`./msg.py`](msg.py) (`python3 msg.py --help`): initialize `.his-session.json`, send lock-protected per-harness tmux messages (Codex auto-delay/retry + GM prompt-clobber queue), run direct AI-to-AI baton reactions (`msg.py react`) and 0-card-skipping baton handoffs (`msg.py next`), GM fan-out/fan-in polls (`msg.py poll`), and automate end-of-turn memory saves & context resets (`msg.py memory`, `msg.py reset`).
+> - [`./chat_watcher.py`](chat_watcher.py) (`python3 chat_watcher.py --help`): push live VASSAL chat to AI panes with per-harness delays, silent `[ACT]` narration filtering, and automatic `.his-gm-queue.json` draining. See [`../AGENTS.md`](../AGENTS.md).
 
 ---
 
@@ -132,12 +135,21 @@ curl -s -X POST http://127.0.0.1:18421/api/decks/draw \
 Shuffle a deck: `{"deck":"Cards","actor":"GM"}`.
 
 #### `POST /api/decks/send`
-Bulk-send all cards from a deck to its configured reshuffle target (e.g. `Turn 3` → `Cards`, `Discard Pile` → `Cards`, `Diplomacy Discard Pile` → `Diplomacy Deck`) or an explicit `"toDeck"`:
+Bulk-send all cards from a deck to its configured reshuffle target (e.g. `Turn 3` → `Cards`, `Discard Pile` → `Cards`, `Diplomacy Discard Pile` → `Diplomacy Deck`) or an explicit `"toDeck"`. Refuses sending 2-player Diplomacy decks (`Add Turn After SL`, `Diplomacy Deck`, `Diplomacy Discard Pile`) into `Cards` unless `"force": true` is explicitly passed:
 ```bash
 curl -s -X POST http://127.0.0.1:18421/api/decks/send \
   -H 'Content-Type: application/json' \
   -d '{"deck":"Turn 3","actor":"GM"}'
 ```
+
+#### `POST /api/decks/purge-diplomacy` *(v1.1+)*
+Fog-of-war-safe server-side cleanup: scans `Cards` (default) for any stray 2-player `(D)` Diplomacy cards (`#201`–`#219`), returns them to `Diplomacy Deck`, and reshuffles `Cards` without revealing card identities. (`POST /api/decks/draw` from `Cards` into a `PlayerHand` also auto-purges any stray `(D)` cards before drawing.)
+
+#### `POST /api/hands/transfer-random` *(v1.1+)*
+Uniformly picks `count` (default `1`) random card(s) from an AI `PlayerHand` (`fromSide`, excluding Home Cards by default and optionally Mandatory Events via `"excludeMandatory": true`) and moves them cleanly to `toSide` (redacted response) or `toDeck` (e.g. `"Discard Pile"`, returning revealed discarded card name & CP). Returns `403` if `fromSide` is the locked human hand.
+
+#### `POST /api/reactions/eligible` *(v1.1+, internal to `msg.py react`)*
+Fog-of-war-safe server-side Response/Combat card gate used internally by `msg.py react`. Checks ONLY non-locked AI hands (never the human hand) for cards matching `trigger` (`move`, `assault`, `assault_post`, `piracy`, `naval_move`, `naval_combat`, `field_battle_step1`, `field_battle_combat`, `event`, `papal_bull_cranmer`, etc.) and returns only `eligibleSides` — never card names, IDs, or counts. LLMs must not call this endpoint directly; use `msg.py react` so secret passes stay masked.
 
 #### `POST /api/undo`
 Undo the last `count` (`1..20`, default `1`) logged VASSAL commands cleanly:
@@ -226,9 +238,16 @@ curl -s -X POST http://127.0.0.1:18421/api/batch \
     - `1`–`7` = Catholic (`1` Ottoman, `2` Hapsburg, `3` England, `4` France, `5` Papacy, `6` Protestant, `7` Independent)
     - `11`–`17` = Protestant (`11` Ottoman, `12` Hapsburg, `13` England, `14` France, `15` Papacy, `16` Protestant, `17` Independent)
   - Right-click commands (`POST /api/pieces/command`) flip control/religion/unrest and automatically update global counters (`ProtestantSpaces`, `ProtEngSpaces`, VPs).
-- **Cards in `PlayerHand`:** `properties.Home == "1"` marks a power's Home Card; `properties.Card == "1"` marks drawn deck cards; `properties.CP` is the CP value; `cardText` contains the verbatim rules text extracted live from the card's `.svg`. A full offline reference of all 142 cards is also generated in [`../rules/cards.json`](../rules/cards.json) and [`../rules/cards.md`](../rules/cards.md) via `./extract_cards.py`.
+- **Cards in `PlayerHand`:** `properties.Home == "1"` marks a power's Home Card; `properties.Card == "1"` marks drawn deck cards; `properties.CP` is the CP value; `cardText` contains the verbatim rules text extracted live from the card's `.svg`. A full offline reference of all 142 cards is also generated in [`../rules/cards.json`](../rules/cards.json) and [`../rules/cards.md`](../rules/cards.md) via `./extract_cards.py`. (The bridge filters out the unnamed immobile placeholder piece present in every HIS `PlayerHand`, so `hands.<Power>.count` equals the exact number of real cards in hand.)
+- **Card Lifecycle & Reconciliation Quirks (HIS 3.5.0):**
+  - **8 Ruler-replacement Mandatory Events self-delete when played** (*Clement VII*, *Paul III*, *Julius III*, *Calvin*, *Edward VI*, *Henry II*, *Mary I*, *Elizabeth I*): playing them flips the ruler piece on `Power Cards` and executes `delete;;` — they do **not** enter `Discard Pile` or `Removed From Game`.
+  - **Other removed cards** (one-shot Mandatory Events and `RemoveFromGame` cards played *as Event*) go to the `Removed From Game` deck on the **`Cards` map** (not `Map`).
+  - **Unplayed turn-deadline Mandatory Events** (*Clement VII*, *Barbary Pirates*, *Paul III*, *Schmalkaldic League*, *Society of Jesus*) are pulled by `End Turn` onto **`Map` at `(1165, 765)`** (below the discard pile), outside any deck.
+  - **Played Home Cards** move to each power's ruler box on the **`Power Cards` map** (layer `Cards`), not `Discard Pile`. Note that if the human toggles *"Hide played home cards"* on `Power Cards`, VASSAL's built-in `End Turn` hotkey skips that layer — the bridge still sees them via `map.getAllPieces()` so the GM can return any unreturned Home Cards to hands if needed.
+  - **Advancing the turn (`POST /api/turn` `next`) already triggers `End Turn`:** Do **not** manually trigger the `End Turn` button before calling `/api/turn next`, or Turn-end hooks (reshuffling, debaters, reformers) will fire twice.
 - **Built-in HIS buttons (`POST /api/buttons/trigger`):** `Deal O 1`..`6`, `Deal H 1`..`8`, `Deal E 1`..`6`, `Deal F 1`..`6`, `Deal Pa 1`..`5`, `Deal Pa1 Dip`, `Deal Pr 1`..`6`, `Deal Pr 1 Dip`, `End Turn`, `Papal Unc`/`Papal Com`, `Luth Unc`/`Luth Com`, `Calv Unc`/`Calv Com`, `Ang Unc`/`Ang Com`, and per-hand `Give Card to <Power>` / `Discard Random Card`.
-- **Automatic 3.5.0 bug & quirk patches:** On load, the bridge automatically patches four known issues in `Here_I_Stand_500th_3.5.0.vmod` at runtime (non-destructively, compatible with existing `.vsav` saves):
+- **Automatic 3.5.0 bug & quirk patches:** On load, the bridge automatically patches known issues in `Here_I_Stand_500th_3.5.0.vmod` at runtime (non-destructively, compatible with existing `.vsav` saves):
   1. Adds the missing `Cagliari` `Region` and `Baltic Sea` / `Black Sea` `Zone` polygons to `Map` (and disables land snapping when moving fleets to sea zones).
   2. Fixes the documented **VP cap = 27 bug** by raising all 56 piece-level `*VP` `SetGlobalProperty` caps from `27` → `29`.
   3. Fixes the documented **Pregnancy Chart / Sickly Edward / Mary I bug**: when Sickly Edward is born (`Pregnancy5=true`, `Pregnancy6=false`) and Henry VIII is still alive on Turn 6, holds `Mary I` in `Variable` and moves her into `Cards` on the first turn after `Edward VI` is played (`HenryDead=true`).
+  4. Rebinds all `DrawPile` references (and deck listeners) to live `Deck` instances after `POST /api/game/load` so decks (`Cards`, `Discard Pile`, `Removed From Game`, etc.) never freeze on stale pre-load instances, and reads maps via `getAllPieces()` so GUI layer toggles never blind the API.

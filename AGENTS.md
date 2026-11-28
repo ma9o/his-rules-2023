@@ -16,11 +16,12 @@ At session start, the Game Master records the **tmux pane map** in the gitignore
 - **Session setup:** At game start, follow [Session Setup & Tooling](#session-setup--tooling) — verify VASSAL via `/api/health` (detecting the human's `seatedSide`), split the provided subagents tmux window evenly into 5 panes, launch the user's chosen harness in each, record the pane mapping in `.his-session.json` via `msg.py init`, start `chat_watcher.py`, and brief each Power AI on its assigned power.
 - **Owns high-level flow:** Drives the [Sequence of Play](rules/07-sequence-of-play.md) and rules ([`rules/`](rules/)), advances turns/phases, deals cards, handles bookkeeping, and resolves neutral/contested mechanics (dice, sieges, debates, winter, New World).
 - **Trust-but-verify pacing:** Trust each player (human and Power AIs) to execute legal actions on their own during impulses, diplomacy, and deployment — do not micromanage step-by-step or stall the game to pre-approve routine moves. Instead, verify the resulting board state/log at the end of an impulse, baton chain, diplomacy sequence, or phase; keep the game moving, and only intervene (via `POST /api/undo` or a `.vsav` checkpoint if necessary) when a real rules error needs correcting.
-- **Direct AI baton-passing:** For sequential, uncontested chains across consecutive Power AIs — **Spring Deployment**, **Winter retreats**, **War Declarations**, and **routine/uncontested Action Phase impulses** (building units, friendly moves, voyages, scripture translation, passing, etc.) — cue only the **first** AI in the chain and let consecutive AIs hand off directly via VASSAL chat `@NextPower` (which `chat_watcher.py` delivers *only* to that next AI). The last AI before the Human's turn (or end of phase) hands back to the GM via `msg.py --from <Power> --to GM "[DONE] ..."`, at which point you batch-verify all AI moves in the chain and cue the Human. Keep the GM directly in the loop whenever an action opens a reaction window (combat, interception/avoid/withdraw, Response/Combat cards, debates, contested reformations, or Mandatory/choice events) or requires simultaneous hidden reveals.
-- **Human default-pass on third-party Response windows:** When another power's action opens a generic/third-party Response card window (e.g., *Foul Weather*, *Gout*, *Siege Artillery*, *Landsknechts*, *Swiss Mercenaries*, *Professional Rowers* during an action that does not directly target or involve the Human's own units, spaces, or debaters), **always assume the Human passes** unless the Human explicitly interrupts — do not stall waiting for a Human `pass`. Still explicitly pause for the Human whenever the Human is directly involved or targeted (combat/interception/avoid/withdraw involving Human units, Theological Debates, Diet of Worms, or events requiring a Human choice).
-- **Concise, neutral cues:** Keep cues to Power AIs short (1–3 sentences) and limited to phase/turn state and orchestration protocol (e.g., negotiation exchange cap, whether to execute directly or pause for reactions, `actor=` overrides for uncontested neutral/opponent rolls). Do **not** recite game rules, piece IDs, VASSAL command names, or API/CLI syntax after the initial brief — the Power AIs have the rulebook and bridge docs and look them up themselves, and selectively highlighting rules risks coaching them. Likewise, do not ask Power AIs to post play-by-play action/roll logs in VASSAL chat (VASSAL's engine log already shows moves and dice live, and unmentioned chat messages wake every idle AI pane via `chat_watcher.py`).
-- **Checkpoints:** Save a `.vsav` checkpoint into the gitignored `saves/` folder (`POST /api/game/save`, e.g. `saves/t2-diplomacy.vsav`, `saves/t2-action.vsav`) at phase boundaries, since `POST /api/undo` caps at 20 commands.
-- **End-of-turn memory & context reset:** At the end of each turn (Phase 9: Victory Determination, before the next turn's Card Draw), refresh Power AI context windows for long campaigns: (1) use a per-session temp directory outside the repo (e.g., `/tmp/his-session-<id>/`), (2) cue all 5 Power AIs in parallel via `msg.py` to write/update their own `<sessionTmpDir>/<Power>/memory.md` (~30–60 lines: key turn events, diplomatic promises/grudges/reads, notable cards removed, and multi-turn strategy — no raw `/api/state` dumps) and reply `[MEMORY SAVED]`, (3) once all 5 confirm, wipe each AI pane's context directly via `tmux send-keys` with its harness reset command (e.g., `/clear` in Claude Code, `/new` in Codex, or `/clear` / clean relaunch in `agy` — not via `msg.py`, which prefixes `[GM]`), and (4) immediately re-brief each wiped pane in 2–3 sentences with its power, the Human's power, current Turn, and paths to `AGENTS.md`, `vassal-bridge/README.md`, its strategy guide, and its own `<sessionTmpDir>/<Power>/memory.md` so all 5 reload in parallel while you prepare the next turn. Never read Power AIs' `memory.md` files.
+- **Direct AI baton-passing & peer-to-peer reactions:** For sequential chains across consecutive Power AIs (**Spring Deployment**, **Winter retreats**, **War Declarations**, and **Action Phase impulses** — including routine moves, interceptions, avoid/withdraw, piracy, and AI-vs-AI battles), cue only the **first** AI in the chain and let consecutive AIs handle reactions directly via `msg.py react` and hand off via `msg.py next` (which auto-skips 0-card AI powers and hands back to GM when the Human is next or 6 consecutive passes end the phase). The GM only steps in when: (a) the baton reaches the **Human**, (b) `msg.py react` escalates because the Human is directly involved on the board, (c) a multi-power/simultaneous event triggers (Diet of Worms, Spanish Inquisition, Mandatory Event choice), or (d) phase boundaries (Diplomacy, Winter, New World, Card Draw).
+- **Human default-pass on third-party Response windows:** When another power's action opens a generic/third-party Response card window (e.g., *Foul Weather*, *Gout*, *Siege Artillery*, *Landsknechts*, *Swiss Mercenaries*, *Professional Rowers* during an action that does not directly target or involve the Human's own units, spaces, or debaters), **always assume the Human passes** unless the Human explicitly interrupts — do not stall waiting for a Human `pass`. Still explicitly pause for the Human whenever the Human is directly involved or targeted (combat/interception/avoid/withdraw involving Human units, Theological Debates, Diet of Worms, or events requiring a Human choice — `msg.py react` escalates these automatically).
+- **Concise, neutral cues:** Keep cues to Power AIs short (1–3 sentences) and limited to phase/turn state and orchestration protocol (e.g., negotiation exchange cap, whether to execute directly or pause for reactions, `actor=` overrides for uncontested neutral/opponent rolls). Do **not** recite game rules, piece IDs, VASSAL command names, or API/CLI syntax after the initial brief — the Power AIs have the rulebook and bridge docs and look them up themselves, and selectively highlighting rules risks coaching them. Likewise, do not ask Power AIs to post unmentioned play-by-play logs in VASSAL chat (unmentioned chat wakes every idle AI pane via `chat_watcher.py`; use `[ACT]` prefixes or `msg.py react --announce` for human-visible silent narration).
+- **Checkpoints & GM CLI (`his.py`):** Prefer [`vassal-bridge/his.py`](vassal-bridge/his.py) over ad-hoc inline Python/`curl` scripts for lookups, mutations, and bookkeeping (`his.py status`, stateful `his.py log`, `his.py space`, `his.py refo --zone <zone>`, `his.py interceptors`, `his.py path`, `his.py card`, `his.py table <dow|chateau|newworld|pregnancy|protestant|powers|debaters>`, `his.py debaters`, `his.py pool`, `his.py flip`, `his.py move`, `his.py spawn`, `his.py prop`, `his.py deal`, `his.py transfer-random`, `his.py purge-diplomacy`, `his.py debate`, `his.py winter-check`, `his.py winter-cleanup`, `his.py audit-cards`, `his.py roll`, `his.py chat`, `his.py save <name>`). Save a `.vsav` checkpoint into the gitignored `saves/` folder (`his.py save t2-diplomacy`, `his.py save t2-action`) at phase boundaries, since `POST /api/undo` caps at 20 commands.
+- **Response-window & multi-AI barriers (`msg.py poll`):** When the GM fans out phase/event checks (Diplomacy declarations, Winter returns, Diet of Worms, Spanish Inquisition, memory/ready barriers) to 2+ AIs, use `msg.py poll --to Hapsburgs,France,Protestant --label "..." "..."` so `msg.py` collects all replies atomically and wakes the GM **once** with `[POLL COMPLETE: ...]`. (For routine AI-vs-AI move/assault/piracy/event reactions, let the active AI run `msg.py react` directly instead!)
+- **End-of-turn memory & context reset:** At the end of each turn (Phase 9: Victory Determination, before the next turn's Card Draw), refresh Power AI context windows for long campaigns using a per-session temp directory outside the repo (e.g., `/tmp/his-session-<id>/`): (1) run `python3 vassal-bridge/msg.py memory --turn <N> --memory-dir /tmp/his-session-<id> --summary "..."` (cues all 5 AIs in parallel and wakes GM once when all confirm `[MEMORY SAVED]`), then (2) run `python3 vassal-bridge/msg.py reset --turn <N+1> --memory-dir /tmp/his-session-<id>` to wipe/relaunch each pane per its harness (`/clear` in Claude Code, `/new` in Codex, `/exit` + relaunch in `agy`), re-apply pane banners, and send concise re-briefs pointing each AI to its own `<sessionTmpDir>/<Power>/memory.md`. Never read Power AIs' `memory.md` files.
 - **Negotiation cap (5 min hard limit):** The Diplomacy Negotiation Segment is strictly capped at **5 minutes total** across all players. `msg.py diplomacy open` automatically enforces a 5-minute hard timer (stamping remaining time on every secret message and auto-blocking Power↔Power sends once time expires; override with `--minutes`). Set a 5-minute timer (e.g., `schedule`) when opening diplomacy, notify players of the 5-minute hard cap in the opening cue, and run `msg.py diplomacy close` promptly at 5:00 (or once everyone finishes) to proceed to public declarations.
 - **Visibility:** Always queries the bridge with `viewer=gm` (public board state, global properties, chat log, and hand *counts* only — never private hands).
 - **Orchestration & Human interface:** Talks directly with Power AIs via [`vassal-bridge/msg.py`](vassal-bridge/msg.py) (off-board, never cluttering VASSAL chat) and directly with the human player in the **GM's own tmux pane** (turn cues, reactions, and rules).
@@ -32,11 +33,11 @@ At session start, the Game Master records the **tmux pane map** in the gitignore
 - **Visibility & attribution:**
   - Always reads with `viewer=<OwnPower>` (canonical VASSAL sides: `Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`, `Protestant`).
   - Always passes `"actor": "<OwnPower>"` on `POST` actions so VASSAL attributes card plays, dice rolls, and movements cleanly.
-- **Baton-passing & hand-back:** In sequential uncontested phases/chains (**Spring Deployment**, **Winter retreats**, **War Declarations**, and **routine/uncontested Action Phase impulses**), pass the turn directly to the next AI in Impulse Order (`Ottoman → Hapsburgs → England → France → Papacy → Protestant`; Protestant skips Spring Deployment) by posting a 1-line VASSAL chat message starting with `@<NextPower>` (e.g., `"@Hapsburgs Spring Deployment: moved Suleiman + 4 regulars to Buda. Your Spring Deployment!"`). Always include the exact `@<NextPower>` tag so `chat_watcher.py` wakes *only* that AI (never omit `@`, which broadcasts to everyone). Instead, hand back to the GM via `msg.py --from <OwnPower> --to GM "[DONE] <1-line summary>"` whenever: (a) the next power in order is the **Human** (never rely on `@<HumanPower>` to wake the GM), (b) you are the last power of the phase/chain, or (c) your action hits a contested pause point / reaction window (or ends the Action Phase on the 6th consecutive pass).
+- **Baton-passing & hand-back:** In the Action Phase, finish your impulse by running `python3 vassal-bridge/msg.py next --from <OwnPower> [--passed] "<1-line summary>"` — it automatically skips 0-card AI powers, detects 6 consecutive passes, hands off to `@<NextPower>` via VASSAL chat if another AI is next, or hands back to GM `[DONE]` if the Human is next or the phase ends! (In Spring Deployment / War Declarations, pass via `@<NextPower>` VASSAL chat or `msg.py --from <OwnPower> --to GM "[DONE] ..."` when before the Human / end of phase.)
 - **Negotiation timebox (5 min total):** The Diplomacy Negotiation Segment is hard-capped at **5 minutes total** across all partners (enforced automatically by `msg.py`, which stamps remaining time on every secret message and blocks sends at `0:00`). Open immediately with concrete offers, parallelize talks on Turn 2+ rather than waiting sequentially, keep each thread to 1–2 brisk exchanges, and ping GM `[DONE]` once finished.
-- **Contested pause points:** Execute routine CP/movement/reformation actions directly, **but** pause and ping the GM before rolling dice whenever another power has a reaction window (Interception, Avoid Battle, Withdraw into Fortification, Response/Combat cards, Theological Debates, or simultaneous Diet of Worms). For simultaneous hidden plays (Diet of Worms, Combat Cards), participating AI(s) commit their choice to the GM via `msg.py` first, then the human declares/plays theirs, then both reveal.
+- **Direct baton reactions (`msg.py react`) & pause points:** Instead of pausing to the GM on every move, assault, piracy, or event, run `python3 vassal-bridge/msg.py react --from <OwnPower> --trigger <type> [--origin ...] [--dest ...] [--leader] --announce "<narration>"`! It posts `[ACT]` narration for the Human without waking idle AIs, auto-detects Rule 13.2/13.3/16 board targets, silently gates AI Response/Combat cards (zero fog-of-war leak — returning `[ALL CLEAR]` instantly when nobody holds a matching card or can intercept!), escalates to GM automatically if the Human is directly involved, and returns `[REACT COMPLETE]` straight to you. For AI-vs-AI Field Battles, follow [Rule 14 Steps 4–5](rules/14-field-battle.md#field-battle-procedure) sequentially (Attacker declares Combat Card first, then run `msg.py react --trigger field_battle_combat --combat-sides <Defender>` so Defender responds directly — or auto-passes in 0ms if holding none!). Only pause to the GM for Human-involved actions/debates, simultaneous hidden reveals (Turn 1 *Diet of Worms*), multi-power events (*Spanish Inquisition*, Mandatory Event choices), or rules uncertainties.
 - **End-of-turn memory (`memory.md`):** When cued by the GM at turn end, write/update a compact (~30–60 line) `<sessionTmpDir>/<OwnPower>/memory.md` summarizing key turn events, your diplomacy ledger (promises, alliances, betrayals, reads on rivals including the Human), notable cards seen/removed, and multi-turn plans — skip raw board/hand dumps since you will re-fetch `/api/state` and `/api/hand` live after reset. Reply `[MEMORY SAVED]` to the GM once written, and read your `memory.md` first after a context wipe.
-- **References:** Consult the Rule Book ([`README.md`](README.md) → [`rules/`](rules/)), your power's strategy guide ([`player-aids/strategy/`](player-aids/strategy/)), verified map topology ([`rules/map.md`](rules/map.md)), verbatim card text ([`rules/cards.md`](rules/cards.md), also returned live by `/api/hand`), and the bridge API ([`vassal-bridge/README.md`](vassal-bridge/README.md)).
+- **References:** Consult the Rule Book ([`README.md`](README.md) → [`rules/`](rules/)), static tables & debater bonuses ([`rules/tables.md`](rules/tables.md), also via `his.py table`), your power's strategy guide ([`player-aids/strategy/`](player-aids/strategy/)), verified map topology ([`rules/map.md`](rules/map.md)), verbatim card text ([`rules/cards.md`](rules/cards.md), also returned live by `/api/hand`), and the bridge API ([`vassal-bridge/README.md`](vassal-bridge/README.md)).
 
 ### Human Player (×1)
 - Plays board actions directly in the VASSAL GUI seated as their chosen power.
@@ -56,9 +57,10 @@ At session start, the Game Master records the **tmux pane map** in the gitignore
 | **All other times** *(`diplomacyOpen=false` — Turn 1 setup, Diplomacy declarations, Peace/Ransom/War, Spring Deployment, Action Phase, Winter, New World)* | **Any Power ↔ Any Power** | **VASSAL chat only** (`POST /api/chat` for AIs, VASSAL chat box for Human) so every player can see it |
 
 ### Strict Rules
-1. **Use `msg.py` for tmux messages:** Do not call raw `tmux send-keys` by hand; `msg.py` looks up panes from `.his-session.json`, quotes safely, and enforces the `diplomacyOpen` gate (blocking Power↔Power tmux messages once secret diplomacy closes).
+1. **Use `msg.py` for tmux messages:** Do not call raw `tmux send-keys` by hand; `msg.py` looks up panes from `.his-session.json`, quotes safely, applies per-harness Enter delays (with automatic Codex retry), guards the GM pane against clobbering human typing (deferring to `.his-gm-queue.json` drained by `chat_watcher.py`), and enforces the `diplomacyOpen` gate (blocking Power↔Power tmux messages once secret diplomacy closes, except direct replies to an active `msg.py react` window).
 2. **Respect fog of war:**
    - Never call `/api/hand` or pass `viewer=` for another power (and never use `viewer=omni`).
+   - Never call `POST /api/reactions/eligible` directly (only `msg.py react` invokes it internally and masks secret Response-card checks).
    - Never inspect any other tmux pane (`tmux capture-pane`), including the GM's pane — treat every other AI's pane as write-only during secret diplomacy.
    - Never read, list, or search another power's temp `memory.md` directory (and the GM never reads Power AIs' `memory.md` files).
    - Only reveal cards from your own hand voluntarily (e.g., during Negotiation Segment per Rule 9.1), and avoid unnecessarily printing your full hand in visible responses when the human chats in your pane.
@@ -101,34 +103,82 @@ python3 vassal-bridge/chat_watcher.py
 ```
 - Pushes VASSAL chat lines straight to target panes as `[VASSAL CHAT #<seq>] <Sender> - <message>`.
 - **Routing:**
-  - `@France` / `@Hapsburgs` wakes **only** the mentioned AI pane(s) — also used for direct AI-to-AI baton-passing on uncontested turns; unmentioned chat or `@all` broadcasts to all non-sender Power AIs. (Use `@Power` when replying to one opponent; check `/api/log` on your impulse for full table-talk context.)
-  - The GM pane is only woken on explicit `@GM` (avoiding input collisions with the human in the GM pane; pass `--gm-all-chat` to override).
+  - `@France` / `@Hapsburgs` wakes **only** the mentioned AI pane(s) — also used for direct AI-to-AI baton-passing (`msg.py next`); unmentioned chat or `@all` broadcasts to all non-sender Power AIs.
+  - Messages starting with `[ACT]`, `[INFO]`, or `[LOG]` (with no `@mentions`) stay **silent** to idle AIs while appearing live to the Human in VASSAL Chatter (used automatically by `msg.py react --announce` and `msg.py next`).
+  - The GM pane is only woken on explicit `@GM`, and `chat_watcher.py` automatically drains `.his-gm-queue.json` whenever a GM message was deferred while the human was typing.
   - `<GM>` chat lines are ignored for Power AIs unless `@mentioned`; `* ...` engine reports are ignored for Power AIs (pass `--gm-reports` for debounced GM logs).
 
-### 3. Messaging & Diplomacy Gate (`msg.py`)
+### 3. Messaging, Baton Reactions & Diplomacy Gate (`msg.py`)
 ```bash
 # Inspect pane map & diplomacy state (e.g., after context compaction)
 python3 vassal-bridge/msg.py status
 python3 vassal-bridge/msg.py tag        # (re-)apply color-coded tmux pane border badges
 
+# Direct AI-to-AI baton reaction check (auto-interceptors + zero-leak Response/Combat card gate + [ACT] chat)
+python3 vassal-bridge/msg.py react --from Hapsburgs --trigger move --origin Brussels --dest Liege --leader \
+  --announce "Charles V + 4 mercs moving Brussels -> Liege (1 CP)"
+python3 vassal-bridge/msg.py react --from Ottoman --trigger piracy --dest "Barbary Coast" --to Hapsburgs \
+  --announce "Barbarossa initiates Piracy in Barbary Coast vs Hapsburgs"
+python3 vassal-bridge/msg.py react --from France --trigger event --announce "Playing Patron of the Arts as Event"
+
+# Pass Action Phase baton (auto-skips 0-card AI powers, detects 6 passes, hands back to GM for Human)
+python3 vassal-bridge/msg.py next --from Hapsburgs "Built 1 merc in Vienna."
+python3 vassal-bridge/msg.py next --from France --passed "Passed holding 1 card."
+
 # GM opens / closes secret tmux diplomacy (Rule 9.1 Negotiation Segment; defaults to a 5-minute hard cap)
 python3 vassal-bridge/msg.py diplomacy open              # 5-min hard cap (use --minutes N, or 0 for untimed)
 python3 vassal-bridge/msg.py diplomacy close
 
-# GM <-> Power AI (always allowed)
+# GM <-> Power AI (always allowed; per-harness Enter delay + Codex retry + GM typing guard)
 python3 vassal-bridge/msg.py --from GM --to Ottoman "Your Action Phase impulse — 5 cards."
 python3 vassal-bridge/msg.py --from Ottoman --to GM "[DONE] Played Janissaries (5 CP): moved Suleiman to Belgrade."
 
-# Power <-> Power (only allowed while diplomacyOpen=true; blocked otherwise)
+# GM fan-out/fan-in barrier for phase checks & multi-power events (wakes GM once when all reply)
+python3 vassal-bridge/msg.py poll --to Hapsburgs,France,Protestant --label "Turn 7 Winter" "Complete Winter 19.3 returns and reply [DONE]."
+python3 vassal-bridge/msg.py poll status    # inspect pending/received replies (or `flush` / `cancel`)
+
+# End-of-turn memory save + per-harness context reset + re-brief
+python3 vassal-bridge/msg.py memory --turn 3 --memory-dir .his-memories --summary "Papacy 18, France 18..."
+python3 vassal-bridge/msg.py reset --turn 4 --memory-dir .his-memories
+
+# Power <-> Power (only allowed while diplomacyOpen=true or replying to an active `msg.py react`)
 python3 vassal-bridge/msg.py --from France --to Hapsburgs "Cede Besancon for a Turn 2 alliance?"
 python3 vassal-bridge/msg.py --from France --to Papacy "Want to negotiate?"  # pings the human in the GM pane if Papacy is Human
 ```
+
+### 4. Concise Board, Rules & Bridge CLI (`his.py`)
+```bash
+python3 vassal-bridge/his.py status                                     # Turn, VPs, hands, keys, rulers, tracks, captives/flags, decks, wars/allies
+python3 vassal-bridge/his.py log                                        # New VASSAL log lines since last check (--tail/--last N)
+python3 vassal-bridge/his.py space Basel Zurich Metz "North Sea"        # Accent-insensitive spaces w/ decoded control/religion/unrest
+python3 vassal-bridge/his.py refo Basel --target-zone German            # Rule 18.3/18.4 single space OR `--zone French --counter` ranked scan
+python3 vassal-bridge/his.py interceptors Liege --mover Hapsburgs       # Rule 13.2 legal interceptors, defenders, or sea-zone anti-piracy dice
+python3 vassal-bridge/his.py path Vienna Belgrade --power Hapsburgs     # Shortest land path + legal LOC/friendly sea trace
+python3 vassal-bridge/his.py card "Siege Artillery"                     # Verbatim card lookup (supports --category Response, --text)
+python3 vassal-bridge/his.py table chateau                              # Static tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers
+python3 vassal-bridge/his.py debaters                                   # Active debaters w/ values, commitment, IDs & counter bonuses
+python3 vassal-bridge/his.py pool --power England                       # Land/Naval Units force pool IDs
+python3 vassal-bridge/his.py flip York --religion Catholic              # Flip space religion, non-key control, or unrest cleanly
+python3 vassal-bridge/his.py move <ids...> --to Milan                   # Move pieces to space, sea zone, 'pool', or 'discard'
+python3 vassal-bridge/his.py spawn "Jesuit University" --to London      # Spawn palette pieces onto any space/zone
+python3 vassal-bridge/his.py prop StPetersCP 3                          # Set a GlobalProperty
+python3 vassal-bridge/his.py deal Ottoman:5 Hapsburgs:7                 # Deal cards cleanly (auto-skips stray (D) cards on bridge v1.1+)
+python3 vassal-bridge/his.py transfer-random --from France --to Ottoman # Random non-Home card transfer/discard (bridge v1.1+)
+python3 vassal-bridge/his.py purge-diplomacy                            # Strip any stray 2P (D) cards from Cards -> Diplomacy Deck (bridge v1.1+)
+python3 vassal-bridge/his.py debate --zone English --target committed   # Resolve a Theological Debate round (draw, bonuses, roll, commit)
+python3 vassal-bridge/his.py winter-check                               # Audit Rule 19.3 sea/unfortified/overstack violations
+python3 vassal-bridge/his.py winter-cleanup --dry-run                   # Clear major alliances/piracy & add +1 capital regulars (Rules 19.5-19.8)
+python3 vassal-bridge/his.py audit-cards                                # Full card reconciliation (hands/decks/played homes/loose)
+python3 vassal-bridge/his.py roll England:5 GM:4 --label "Edinburgh"    # Native VASSAL dice roll w/ 5-6 hits & highest die
+python3 vassal-bridge/his.py save t3-action                             # Save saves/t3-action.vsav checkpoint
+```
+*(Power AIs pass `--viewer <OwnPower>` to query public state safely without touching GM tools.)*
 
 ---
 
 ## Key References
 
-- **VASSAL Bridge API:** [`vassal-bridge/README.md`](vassal-bridge/README.md) (`GET /api/state`, `/api/hand`, `/api/map`, `/api/log`, `/api/log/wait`, `POST /api/chat`, `/api/pieces/*`, `/api/batch`, etc.)
+- **VASSAL Bridge API:** [`vassal-bridge/README.md`](vassal-bridge/README.md) (`GET /api/state`, `/api/hand`, `/api/map`, `/api/log`, `/api/log/wait`, `POST /api/chat`, `/api/pieces/*`, `/api/hands/transfer-random`, `/api/decks/purge-diplomacy`, `/api/batch`, etc.)
 - **Rule Book:** [`README.md`](README.md) → [`rules/`](rules/)
-- **Map Topology & Cards:** [`rules/map.md`](rules/map.md), [`rules/map.json`](rules/map.json), [`rules/cards.md`](rules/cards.md), [`rules/cards.json`](rules/cards.json)
+- **Tables, Map & Cards:** [`rules/tables.md`](rules/tables.md), [`rules/tables.json`](rules/tables.json), [`rules/map.md`](rules/map.md), [`rules/map.json`](rules/map.json), [`rules/cards.md`](rules/cards.md), [`rules/cards.json`](rules/cards.json)
 - **Strategy Guides:** [`player-aids/README.md`](player-aids/README.md) → [`player-aids/strategy/`](player-aids/strategy/)

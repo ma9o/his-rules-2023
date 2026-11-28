@@ -74,6 +74,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.security.SecureRandom;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -87,6 +88,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -95,6 +97,8 @@ import java.util.regex.Pattern;
  */
 public final class BridgeService {
   private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{InCombiningDiacriticalMarks}+");
+  private static final Pattern CARD_SVG_NUM_PATTERN = Pattern.compile("HIS-(\\d+)(?:-2P)?\\.svg", Pattern.CASE_INSENSITIVE);
+  private final SecureRandom secureRandom = new SecureRandom();
 
   public static final class HttpException extends RuntimeException {
     public final int status;
@@ -171,6 +175,12 @@ public final class BridgeService {
           return MiniHttpServer.Response.ok(executeWithLogs(() -> shuffleDeck(body)));
         case "/api/decks/send":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> sendDeck(body)));
+        case "/api/decks/purge-diplomacy":
+          return MiniHttpServer.Response.ok(executeWithLogs(() -> purgeDiplomacyCards(body)));
+        case "/api/hands/transfer-random":
+          return MiniHttpServer.Response.ok(executeWithLogs(() -> transferRandomHandCards(body)));
+        case "/api/reactions/eligible":
+          return MiniHttpServer.Response.ok(runOnEdt(() -> checkReactionEligibility(body)));
         case "/api/dice/roll":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> rollDice(body)));
         case "/api/buttons/trigger":
@@ -380,7 +390,7 @@ public final class BridgeService {
     GameState gs = gm.getGameState();
     java.util.Map<String, Object> out = new LinkedHashMap<>();
     out.put("ok", true);
-    out.put("bridgeVersion", "1.0.0");
+    out.put("bridgeVersion", "1.1.0");
     out.put("vassalVersion", Info.getVersion());
     out.put("moduleName", gm.getGameName());
     out.put("moduleVersion", gm.getGameVersion());
@@ -433,7 +443,7 @@ public final class BridgeService {
 
       List<java.util.Map<String, Object>> decks = new ArrayList<>();
       for (DrawPile dp : m.getAllDescendantComponentsOf(DrawPile.class)) {
-        Deck d = dp.getDeck();
+        Deck d = resolveLiveDeck(dp);
         java.util.Map<String, Object> dm = new LinkedHashMap<>();
         dm.put("name", dp.getConfigureName());
         dm.put("faceDown", d != null && d.isFaceDown());
@@ -529,7 +539,7 @@ public final class BridgeService {
     for (Map m : getAllMaps()) {
       if (!(m instanceof PlayerHand)) continue;
       boolean canView = canViewMap(m, viewer);
-      List<GamePiece> handPieces = collectFlatPieces(m, false);
+      List<GamePiece> handPieces = collectHandPieces(m);
       java.util.Map<String, Object> hm = new LinkedHashMap<>();
       hm.put("map", m.getMapName());
       hm.put("owners", getPrivateMapOwners(m));
@@ -551,7 +561,7 @@ public final class BridgeService {
     for (Map m : getAllMaps()) {
       if (isPrivateMap(m) && !canViewMap(m, viewer)) continue;
       for (DrawPile dp : m.getAllDescendantComponentsOf(DrawPile.class)) {
-        Deck d = dp.getDeck();
+        Deck d = resolveLiveDeck(dp);
         if (d == null) continue;
         java.util.Map<String, Object> dm = new LinkedHashMap<>();
         dm.put("name", dp.getConfigureName());
@@ -588,6 +598,8 @@ public final class BridgeService {
     String mapName = req.param("name", "Map");
     ViewerContext viewer = resolveViewer(req.param("viewer", "public"));
     String location = req.param("location");
+    String locations = req.param("locations");
+    String locSpec = !isBlank(locations) ? locations : location;
     String zone = req.param("zone");
     String search = req.param("search");
     boolean includeCommands = req.boolParam("includeCommands", false);
@@ -601,7 +613,7 @@ public final class BridgeService {
     out.put("ok", true);
     out.put("viewer", viewer.raw);
     out.put("map", m.getMapName());
-    out.putAll(serializeMap(m, viewer, location, zone, search, includeCommands));
+    out.putAll(serializeMap(m, viewer, locSpec, zone, search, includeCommands));
     return out;
   }
 
@@ -633,7 +645,7 @@ public final class BridgeService {
         (isHumanLockedPrivateMap(hand) ? " (human hand is locked)" : ""));
     }
 
-    List<GamePiece> pieces = collectFlatPieces(hand, false);
+    List<GamePiece> pieces = collectHandPieces(hand);
     List<java.util.Map<String, Object>> cards = new ArrayList<>();
     for (GamePiece p : pieces) {
       cards.add(serializePiece(p, true, true));
@@ -1085,7 +1097,7 @@ public final class BridgeService {
 
     return withActorSide(actor, () -> {
       DrawPile dp = findDrawPileRequired(deckName);
-      Deck deck = dp.getDeck();
+      Deck deck = resolveLiveDeck(dp);
       if (deck == null) {
         throw new HttpException(404, "DrawPile '" + deckName + "' has no active Deck");
       }
@@ -1110,6 +1122,12 @@ public final class BridgeService {
       }
       Destination dest = resolveDestination(destSpec, deck.getMap());
       boolean faceUp = body.containsKey("faceUp") ? bool(body, "faceUp", true) : deck.isDrawFaceUp();
+      boolean allowDiplomacy = bool(body, "allowDiplomacy", false);
+      int autoPurgedDiplomacy = 0;
+      if (!allowDiplomacy && "cards".equals(normalizeKey(dp.getConfigureName()))
+          && (dest.map instanceof PlayerHand)) {
+        autoPurgedDiplomacy = purgeTwoPlayerDiplomacyFromDeck(deck);
+      }
 
       int available = deck.getPieceCount();
       int toDraw = Math.min(count, available);
@@ -1162,6 +1180,9 @@ public final class BridgeService {
       out.put("remainingInDeck", deck.getPieceCount());
       out.put("toMap", dest.map.getMapName());
       out.put("redacted", !callerCanSeeDest);
+      if (autoPurgedDiplomacy > 0) {
+        out.put("autoPurgedDiplomacyCards", autoPurgedDiplomacy);
+      }
       if (callerCanSeeDest) {
         List<java.util.Map<String, Object>> piecesOut = new ArrayList<>();
         for (GamePiece p : drawn) {
@@ -1181,7 +1202,7 @@ public final class BridgeService {
     String actor = str(body, "actor");
     return withActorSide(actor, () -> {
       DrawPile dp = findDrawPileRequired(deckName);
-      Deck deck = dp.getDeck();
+      Deck deck = resolveLiveDeck(dp);
       if (deck == null) {
         throw new HttpException(404, "DrawPile '" + deckName + "' has no active Deck");
       }
@@ -1204,15 +1225,27 @@ public final class BridgeService {
     }
     String toDeckName = str(body, "toDeck");
     String actor = str(body, "actor");
+    boolean force = bool(body, "force", false);
 
     return withActorSide(actor, () -> {
       DrawPile dp = findDrawPileRequired(deckName);
-      Deck deck = dp.getDeck();
+      Deck deck = resolveLiveDeck(dp);
       if (deck == null) {
         throw new HttpException(404, "DrawPile '" + deckName + "' has no active Deck");
       }
       if (isHumanLockedPrivateMap(deck.getMap())) {
         throw new HttpException(403, "Cannot send pieces out of locked human hand deck");
+      }
+      String srcNorm = normalizeKey(dp.getConfigureName());
+      String effectiveTarget = isBlank(toDeckName) ? deck.getReshuffleTarget() : toDeckName;
+      String dstNorm = normalizeKey(effectiveTarget);
+      boolean isTwoPlayerDiploDeck = "add turn after sl".equals(srcNorm)
+          || "diplomacy deck".equals(srcNorm)
+          || "diplomacy discard pile".equals(srcNorm);
+      if (!force && isTwoPlayerDiploDeck && "cards".equals(dstNorm)) {
+        throw new HttpException(400,
+          "Refusing to send 2-player Diplomacy deck '" + dp.getConfigureName()
+          + "' into main 'Cards' deck (contains (D) cards unused in 6-player games; pass force=true to override).");
       }
       int beforeCount = deck.getPieceCount();
       GameModule gm = GameModule.getGameModule();
@@ -1236,7 +1269,7 @@ public final class BridgeService {
         return out;
       } else {
         DrawPile targetDp = findDrawPileRequired(toDeckName);
-        Deck targetDeck = targetDp.getDeck();
+        Deck targetDeck = resolveLiveDeck(targetDp);
         if (targetDeck == null || targetDeck.getMap() == null) {
           throw new HttpException(404, "Target deck '" + toDeckName + "' has no active Deck");
         }
@@ -1263,6 +1296,393 @@ public final class BridgeService {
         return out;
       }
     });
+  }
+
+  private int extractCardNumber(GamePiece p) {
+    GamePiece innermost = Decorator.getInnermost(p);
+    if (innermost instanceof BasicPiece) {
+      Set<String> imgNames = new LinkedHashSet<>();
+      ((BasicPiece) innermost).addLocalImageNames(imgNames);
+      for (String img : imgNames) {
+        if (img == null) continue;
+        Matcher m = CARD_SVG_NUM_PATTERN.matcher(img);
+        if (m.find()) {
+          try {
+            return Integer.parseInt(m.group(1));
+          } catch (NumberFormatException ignored) {}
+        }
+      }
+    }
+    return -1;
+  }
+
+  private boolean isTwoPlayerDiplomacyCard(GamePiece p) {
+    int num = extractCardNumber(p);
+    if (num >= 200) return true;
+    String nm = safeName(p, true);
+    if (nm != null && nm.trim().endsWith("(D)")) return true;
+    GamePiece innermost = Decorator.getInnermost(p);
+    if (innermost != null && innermost.getName() != null && innermost.getName().trim().endsWith("(D)")) {
+      return true;
+    }
+    return false;
+  }
+
+  private boolean isMandatoryEventCard(GamePiece p) {
+    for (java.util.Map<String, Object> cmd : extractKeyCommands(p)) {
+      String nm = String.valueOf(cmd.getOrDefault("name", "")).toLowerCase(Locale.ROOT);
+      if (nm.contains("mandatory")) return true;
+    }
+    int num = extractCardNumber(p);
+    // All 500th Anniversary Mandatory Event card numbers (8..23, 113..114)
+    return (num >= 8 && num <= 23) || num == 113 || num == 114;
+  }
+
+  private int purgeTwoPlayerDiplomacyFromDeck(Deck cardsDeck) {
+    if (cardsDeck == null) return 0;
+    List<GamePiece> stray = new ArrayList<>();
+    for (int i = 0; i < cardsDeck.getPieceCount(); i++) {
+      GamePiece p = cardsDeck.getPieceAt(i);
+      if (isTwoPlayerDiplomacyCard(p)) {
+        stray.add(p);
+      }
+    }
+    if (stray.isEmpty()) return 0;
+    DrawPile diploDp = DrawPile.findDrawPile("Diplomacy Deck");
+    Deck diploDeck = resolveLiveDeck(diploDp);
+    if (diploDeck == null || diploDeck.getMap() == null) {
+      return 0;
+    }
+    GameModule gm = GameModule.getGameModule();
+    Command batch = new NullCommand();
+    for (GamePiece p : stray) {
+      batch = batch.append(Decorator.putOldProperties(p));
+      batch = batch.append(diploDeck.getMap().placeOrMerge(p, diploDeck.getPosition()));
+    }
+    if (!batch.isNull()) {
+      gm.sendAndLog(batch);
+    }
+    Command shuf = cardsDeck.shuffle();
+    if (shuf != null && !shuf.isNull()) {
+      gm.sendAndLog(shuf);
+    }
+    repaintAllMaps();
+    return stray.size();
+  }
+
+  private java.util.Map<String, Object> purgeDiplomacyCards(java.util.Map<String, Object> body) {
+    String deckName = str(body, "deck");
+    if (isBlank(deckName)) deckName = "Cards";
+    String actor = str(body, "actor");
+    final String finalDeckName = deckName;
+
+    return withActorSide(actor, () -> {
+      DrawPile dp = findDrawPileRequired(finalDeckName);
+      Deck deck = resolveLiveDeck(dp);
+      if (deck == null) {
+        throw new HttpException(404, "DrawPile '" + finalDeckName + "' has no active Deck");
+      }
+      int purged = purgeTwoPlayerDiplomacyFromDeck(deck);
+      DrawPile diploDp = DrawPile.findDrawPile("Diplomacy Deck");
+      Deck diploDeck = resolveLiveDeck(diploDp);
+      if (purged > 0) {
+        Chatter ch = GameModule.getGameModule().getChatter();
+        if (ch != null) {
+          ch.send("* Purged " + purged + " stray 2-player (D) card(s) from " + dp.getConfigureName()
+              + " back to Diplomacy Deck and reshuffled.");
+        }
+      }
+      java.util.Map<String, Object> out = new LinkedHashMap<>();
+      out.put("ok", true);
+      out.put("deck", dp.getConfigureName());
+      out.put("purgedCount", purged);
+      out.put("remainingCount", deck.getPieceCount());
+      if (diploDeck != null) {
+        out.put("diplomacyDeckCount", diploDeck.getPieceCount());
+      }
+      return out;
+    });
+  }
+
+  private java.util.Map<String, Object> transferRandomHandCards(java.util.Map<String, Object> body) {
+    String rawFrom = str(body, "fromSide");
+    if (isBlank(rawFrom)) rawFrom = str(body, "from");
+    if (isBlank(rawFrom)) {
+      throw new HttpException(400, "Provide 'fromSide' (source major power)");
+    }
+    String fromSide = resolveSideName(rawFrom);
+    if (fromSide == null) {
+      throw new HttpException(400, "Unknown fromSide '" + rawFrom + "'");
+    }
+    String rawToSide = str(body, "toSide");
+    String rawToDeck = str(body, "toDeck");
+    if (isBlank(rawToSide) && isBlank(rawToDeck)) {
+      throw new HttpException(400, "Provide 'toSide' or 'toDeck' (e.g. 'Discard Pile')");
+    }
+    String toSide = isBlank(rawToSide) ? null : resolveSideName(rawToSide);
+    if (!isBlank(rawToSide) && toSide == null) {
+      throw new HttpException(400, "Unknown toSide '" + rawToSide + "'");
+    }
+    int count = Math.max(1, integer(body, "count", 1));
+    boolean excludeHome = bool(body, "excludeHome", true);
+    boolean excludeMandatory = bool(body, "excludeMandatory", false);
+    String actor = str(body, "actor");
+    if (isBlank(actor)) actor = "GM";
+
+    return withActorSide(actor, () -> {
+      PlayerHand fromHand = findPlayerHand(fromSide);
+      if (fromHand == null) {
+        throw new HttpException(404, "No PlayerHand map found for '" + fromSide + "'");
+      }
+      if (isHumanLockedPrivateMap(fromHand)) {
+        throw new HttpException(403, "Cannot transfer random cards from locked human hand '" + fromSide + "'");
+      }
+
+      java.util.Map<String, Object> destSpec = new LinkedHashMap<>();
+      boolean toPublicDeck = false;
+      if (toSide != null) {
+        destSpec.put("map", toSide);
+      } else {
+        destSpec.put("deck", rawToDeck);
+        toPublicDeck = true;
+      }
+      Destination dest = resolveDestination(destSpec, fromHand);
+
+      List<GamePiece> candidates = new ArrayList<>();
+      for (GamePiece p : collectHandPieces(fromHand)) {
+        java.util.Map<String, Object> props = extractPieceProperties(p, true);
+        if (excludeHome && "1".equals(String.valueOf(props.get("Home")))) continue;
+        if (excludeMandatory && isMandatoryEventCard(p)) continue;
+        candidates.add(p);
+      }
+
+      int toMoveCount = Math.min(count, candidates.size());
+      List<GamePiece> picked = new ArrayList<>();
+      List<GamePiece> pool = new ArrayList<>(candidates);
+      for (int i = 0; i < toMoveCount; i++) {
+        int idx = secureRandom.nextInt(pool.size());
+        picked.add(pool.remove(idx));
+      }
+
+      GameModule gm = GameModule.getGameModule();
+      Command batch = new NullCommand();
+      List<java.util.Map<String, Object>> publicReveals = new ArrayList<>();
+      for (GamePiece p : picked) {
+        batch = batch.append(Decorator.putOldProperties(p));
+        if (toPublicDeck) {
+          ChangeTracker ct = new ChangeTracker(p);
+          p.setProperty(Properties.OBSCURED_BY, null);
+          Command ch = ct.getChangeCommandIfChanged();
+          if (ch != null) batch = batch.append(ch);
+          java.util.Map<String, Object> props = extractPieceProperties(p, true);
+          java.util.Map<String, Object> rev = new LinkedHashMap<>();
+          rev.put("id", p.getId());
+          rev.put("name", safeName(p, true));
+          rev.put("cp", props.get("CP"));
+          publicReveals.add(rev);
+        }
+        Point pt = dest.point;
+        if (!dest.noSnap && !dest.isDeck && !(dest.map instanceof PlayerHand)) {
+          pt = dest.map.snapTo(pt);
+        }
+        batch = batch.append(dest.map.placeOrMerge(p, pt));
+        KeyStroke mk = dest.map.getMoveKey();
+        if (mk != null && !dest.isDeck) {
+          batch = batch.append(p.keyEvent(mk));
+        }
+      }
+      if (!batch.isNull()) {
+        gm.sendAndLog(batch);
+      }
+      fromHand.repaint();
+      dest.map.repaint();
+
+      Chatter chatter = gm.getChatter();
+      if (chatter != null && !picked.isEmpty()) {
+        if (toSide != null) {
+          chatter.send("* " + fromSide + " transfers " + picked.size() + " random card(s) to " + toSide + ".");
+        } else {
+          List<String> labels = new ArrayList<>();
+          for (java.util.Map<String, Object> rev : publicReveals) {
+            labels.add(rev.get("name") + (rev.get("cp") != null ? " (" + rev.get("cp") + " CP)" : ""));
+          }
+          chatter.send("* " + fromSide + " randomly discards " + String.join(", ", labels)
+              + " to " + rawToDeck + ".");
+        }
+      }
+
+      java.util.Map<String, Object> out = new LinkedHashMap<>();
+      out.put("ok", true);
+      out.put("fromSide", fromSide);
+      if (toSide != null) out.put("toSide", toSide);
+      if (rawToDeck != null) out.put("toDeck", rawToDeck);
+      out.put("eligiblePoolCount", candidates.size());
+      out.put("transferredCount", picked.size());
+      out.put("fromRemainingCount", collectHandPieces(fromHand).size());
+      out.put("redacted", !toPublicDeck);
+      if (toPublicDeck) {
+        out.put("cards", publicReveals);
+      }
+      return out;
+    });
+  }
+
+  /**
+   * Fog-of-war-safe server-side Response/Combat card gate for `msg.py react`.
+   * Inspects ONLY non-locked AI hands internally and returns ONLY side names that hold at least
+   * one trigger-matching card — never card names, IDs, or counts, and NEVER inspects the human hand.
+   */
+  private java.util.Map<String, Object> checkReactionEligibility(java.util.Map<String, Object> body) {
+    String trigger = normalizeKey(str(body, "trigger"));
+    if (isBlank(trigger)) {
+      throw new HttpException(400, "Provide 'trigger' (move, charles_transfer, piracy, naval_move, "
+          + "naval_intercept, naval_avoid, naval_combat, naval_combat_post, assault, assault_post, "
+          + "field_battle_step1, field_battle_combat, field_battle_post, event, papal_bull_cranmer, "
+          + "debate_german, halleys_comet)");
+    }
+    String actorSide = resolveSideName(str(body, "actor"));
+    boolean hasLeader = bool(body, "hasLeader", false);
+    boolean isMandatory = bool(body, "isMandatory", false);
+    boolean isNonPapalHome = bool(body, "isNonPapalHome", false);
+    boolean includeAttacker = bool(body, "includeAttacker", false);
+    boolean includeHalleys = bool(body, "includeHalleys", false);
+
+    Set<String> combatSides = new LinkedHashSet<>();
+    for (String s : readIdList(body, "combatSides", "combatSide")) {
+      String r = resolveSideName(s);
+      if (r != null) combatSides.add(r);
+    }
+    Set<String> onlySides = new LinkedHashSet<>();
+    for (String s : readIdList(body, "sides", "side")) {
+      String r = resolveSideName(s);
+      if (r != null) onlySides.add(r);
+    }
+
+    String seated = getSeatedSide();
+    List<String> eligibleSides = new ArrayList<>();
+    boolean humanSkipped = false;
+
+    for (Map m : getAllMaps()) {
+      if (!(m instanceof PlayerHand)) continue;
+      String handSide = resolveSideName(m.getMapName());
+      if (handSide == null) {
+        List<String> owners = getPrivateMapOwners(m);
+        if (!owners.isEmpty()) handSide = resolveSideName(owners.get(0));
+      }
+      if (handSide == null) continue;
+      if (isHumanLockedPrivateMap(m) || (lockHumanHand && seated != null && seated.equalsIgnoreCase(handSide))) {
+        humanSkipped = true;
+        continue;
+      }
+      if (!onlySides.isEmpty() && !containsIgnoreCase(onlySides, handSide)) continue;
+
+      boolean isActor = (actorSide != null && actorSide.equalsIgnoreCase(handSide));
+      boolean inCombat = combatSides.isEmpty() || containsIgnoreCase(combatSides, handSide);
+
+      boolean matched = false;
+      for (GamePiece p : collectHandPieces(m)) {
+        if (pieceMatchesReactionTrigger(p, handSide, trigger, isActor, hasLeader,
+            isMandatory, isNonPapalHome, includeAttacker, inCombat, includeHalleys)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        eligibleSides.add(handSide);
+      }
+    }
+
+    java.util.Map<String, Object> out = new LinkedHashMap<>();
+    out.put("ok", true);
+    out.put("trigger", trigger);
+    out.put("eligibleSides", eligibleSides);
+    out.put("humanSkipped", humanSkipped);
+    return out;
+  }
+
+  private boolean pieceMatchesReactionTrigger(
+      GamePiece p, String side, String trigger, boolean isActor, boolean hasLeader,
+      boolean isMandatory, boolean isNonPapalHome, boolean includeAttacker,
+      boolean inCombat, boolean includeHalleys) {
+    int num = extractCardNumber(p);
+    String normTitle = normalizeKey(safeName(p, true));
+
+    boolean isJanissaries = (num == 1) || "janissaries".equals(normTitle);
+    boolean isHereIStand = (num == 7) || "here i stand".equals(normTitle);
+    boolean isArquebusiers = (num == 24) || "arquebusiers".equals(normTitle);
+    boolean isFieldArt = (num == 25) || "field artillery".equals(normTitle);
+    boolean isMercBribed = (num == 26) || "mercenaries bribed".equals(normTitle);
+    boolean isMercRestless = (num == 27) || "mercenaries grow restless".equals(normTitle);
+    boolean isSiegeMining = (num == 28) || "siege mining".equals(normTitle);
+    boolean isSurprise = (num == 29) || "surprise attack".equals(normTitle);
+    boolean isTercios = (num == 30) || "tercios".equals(normTitle);
+    boolean isFoulWeather = (num == 31) || "foul weather".equals(normTitle);
+    boolean isGout = (num == 32) || "gout".equals(normTitle);
+    boolean isLandsknechts = (num == 33) || "landsknechts".equals(normTitle);
+    boolean isProfRowers = (num == 34) || "professional rowers".equals(normTitle);
+    boolean isSiegeArt = (num == 35) || "siege artillery".equals(normTitle);
+    boolean isSwissMercs = (num == 36) || "swiss mercenaries".equals(normTitle);
+    boolean isWartburg = (num == 37) || "the wartburg".equals(normTitle);
+    boolean isHalleys = (num == 38) || "halley's comet".equals(normTitle) || "halleys comet".equals(normTitle);
+    boolean isCromwell = (num == 115) || "thomas cromwell".equals(normTitle);
+
+    if (includeHalleys && !isActor && isHalleys) return true;
+
+    switch (trigger) {
+      case "move":
+        if (isActor) return false;
+        if (isFoulWeather) return true;
+        if (hasLeader && isGout) return true;
+        if (isLandsknechts || isSwissMercs) return true;
+        return false;
+      case "charles_transfer":
+        return !isActor && isGout;
+      case "piracy":
+      case "naval_move":
+      case "naval_transport":
+        return !isActor && isFoulWeather;
+      case "naval_intercept":
+      case "naval_avoid":
+        return isProfRowers;
+      case "naval_combat":
+        return inCombat && isArquebusiers;
+      case "naval_combat_post":
+        if (isProfRowers) return true;
+        if (inCombat && "Ottoman".equalsIgnoreCase(side) && isJanissaries) return true;
+        return false;
+      case "assault":
+        if (isActor) {
+          return includeAttacker && (isSiegeMining || isLandsknechts || isSwissMercs);
+        }
+        if (isFoulWeather || isLandsknechts || isSwissMercs) return true;
+        if (hasLeader && isGout) return true;
+        if (inCombat && isMercRestless) return true;
+        return false;
+      case "assault_post":
+        return isSiegeArt;
+      case "field_battle_step1":
+        return isLandsknechts || isSwissMercs;
+      case "field_battle_combat":
+        if (!inCombat) return false;
+        if (isActor && !includeAttacker) return false;
+        return isArquebusiers || isFieldArt || isMercBribed || isSurprise || isTercios;
+      case "field_battle_post":
+        return inCombat && "Ottoman".equalsIgnoreCase(side) && isJanissaries;
+      case "event":
+        if (isActor || isMandatory || isNonPapalHome) return false;
+        return "Protestant".equalsIgnoreCase(side) && isWartburg;
+      case "papal_bull_cranmer":
+        if (isActor) return false;
+        if ("Protestant".equalsIgnoreCase(side) && isWartburg) return true;
+        if ("England".equalsIgnoreCase(side) && isCromwell) return true;
+        return false;
+      case "debate_german":
+        return "Protestant".equalsIgnoreCase(side) && isHereIStand;
+      case "halleys_comet":
+        return !isActor && isHalleys;
+      default:
+        throw new HttpException(400, "Unknown reaction trigger '" + trigger + "'");
+    }
   }
 
   private java.util.Map<String, Object> undoAction(java.util.Map<String, Object> body) {
@@ -1608,6 +2028,7 @@ public final class BridgeService {
       } catch (Exception ignored) {}
     }
 
+    rebindDrawPilesToLiveDecks();
     patchModuleMapQuirks();
     repaintAllMaps();
 
@@ -1656,6 +2077,10 @@ public final class BridgeService {
           case "shuffle": r = shuffleDeck(step); break;
           case "senddeck":
           case "send_deck": r = sendDeck(step); break;
+          case "purgediplomacy":
+          case "purge_diplomacy": r = purgeDiplomacyCards(step); break;
+          case "transferrandom":
+          case "transfer_random": r = transferRandomHandCards(step); break;
           case "undo": r = undoAction(step); break;
           case "dice":
           case "roll": r = rollDice(step); break;
@@ -1685,7 +2110,15 @@ public final class BridgeService {
   private java.util.Map<String, Object> serializeMap(
       Map map, ViewerContext viewer, String locationFilter, String zoneFilter,
       String searchFilter, boolean includeCommands) {
-    String normLoc = isBlank(locationFilter) ? null : normalizeKey(locationFilter);
+    Set<String> normLocs = null;
+    if (!isBlank(locationFilter)) {
+      normLocs = new LinkedHashSet<>();
+      for (String part : locationFilter.split(",")) {
+        String nk = normalizeKey(part);
+        if (!nk.isEmpty()) normLocs.add(nk);
+      }
+      if (normLocs.isEmpty()) normLocs = null;
+    }
     String normZone = isBlank(zoneFilter) ? null : normalizeKey(zoneFilter);
     String normSearch = isBlank(searchFilter) ? null : normalizeKey(searchFilter);
 
@@ -1699,7 +2132,7 @@ public final class BridgeService {
       String zn = strProp(p, "CurrentZone");
       String nm = safeName(p, unmask);
 
-      if (normLoc != null && (loc == null || !normalizeKey(loc).equals(normLoc))) continue;
+      if (normLocs != null && (loc == null || !normLocs.contains(normalizeKey(loc)))) continue;
       if (normZone != null && (zn == null || !normalizeKey(zn).equals(normZone))) continue;
       if (normSearch != null) {
         String hay = normalizeKey(nm + " " + (loc != null ? loc : "") + " " + (zn != null ? zn : ""));
@@ -1714,16 +2147,160 @@ public final class BridgeService {
 
     java.util.Map<String, Object> out = new LinkedHashMap<>();
     out.put("pieceCount", piecesOut.size());
+    if ("Map".equals(map.getMapName())) {
+      java.util.Map<String, Object> spacesSummary = buildSpacesSummary(byLocation);
+      if (!spacesSummary.isEmpty()) {
+        out.put("spaces", spacesSummary);
+      }
+    }
     out.put("byLocation", byLocation);
     out.put("pieces", piecesOut);
     return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private java.util.Map<String, Object> buildSpacesSummary(
+      java.util.Map<String, List<java.util.Map<String, Object>>> byLocation) {
+    java.util.Map<String, Object> spaces = new LinkedHashMap<>();
+    for (java.util.Map.Entry<String, List<java.util.Map<String, Object>>> entry : byLocation.entrySet()) {
+      String loc = entry.getKey();
+      java.util.Map<String, Object> keyState = null;
+      java.util.Map<String, Object> baseState = null;
+      String keyId = null;
+      String baseId = null;
+      boolean extraUnrest = false;
+
+      for (java.util.Map<String, Object> pm : entry.getValue()) {
+        Object ssObj = pm.get("spaceState");
+        if (ssObj instanceof java.util.Map) {
+          java.util.Map<String, Object> ss = (java.util.Map<String, Object>) ssObj;
+          if (Boolean.TRUE.equals(ss.get("isKey"))) {
+            keyState = ss;
+            keyId = String.valueOf(pm.get("id"));
+          } else {
+            baseState = ss;
+            baseId = String.valueOf(pm.get("id"));
+          }
+        } else {
+          String nm = String.valueOf(pm.getOrDefault("name", "")).toLowerCase(Locale.ROOT);
+          String bn = String.valueOf(pm.getOrDefault("basicName", "")).toLowerCase(Locale.ROOT);
+          if (nm.contains("unrest") || bn.contains("unrest")) {
+            extraUnrest = true;
+          }
+        }
+      }
+      if (keyState == null && baseState == null) continue;
+
+      java.util.Map<String, Object> summary = new LinkedHashMap<>();
+      boolean isKey = (keyState != null) || Boolean.TRUE.equals(baseState.get("isKeyBase"));
+      summary.put("isKey", isKey);
+      if (keyState != null) {
+        summary.put("controller", keyState.get("controller"));
+      } else {
+        summary.put("controller", baseState.get("controller")); // null for unconquered minor/independent key
+      }
+      String rel = "Catholic";
+      if ((keyState != null && "Protestant".equals(keyState.get("religion")))
+          || (baseState != null && "Protestant".equals(baseState.get("religion")))) {
+        rel = "Protestant";
+      }
+      summary.put("religion", rel);
+      boolean unrest = extraUnrest
+          || (keyState != null && Boolean.TRUE.equals(keyState.get("unrest")))
+          || (baseState != null && Boolean.TRUE.equals(baseState.get("unrest")));
+      summary.put("unrest", unrest);
+      if (keyId != null) summary.put("keyMarkerId", keyId);
+      if (baseId != null) summary.put("baseMarkerId", baseId);
+      spaces.put(loc, summary);
+    }
+    return spaces;
+  }
+
+  private static boolean isUnrestProp(Object val) {
+    if (val == null) return false;
+    String s = String.valueOf(val).trim().toLowerCase(Locale.ROOT);
+    return !s.isEmpty() && !"n".equals(s) && !"0".equals(s) && !"false".equals(s) && !"no".equals(s);
+  }
+
+  private static String canonicalPowerName(String raw) {
+    if (raw == null) return null;
+    String k = normalizeKey(raw);
+    switch (k) {
+      case "ottoman": case "ottomans": return "Ottoman";
+      case "hapsburg": case "hapsburgs": case "habsburg": case "habsburgs": return "Hapsburgs";
+      case "england": case "english": return "England";
+      case "france": case "french": return "France";
+      case "papacy": case "papal": return "Papacy";
+      case "protestant": case "protestants": return "Protestant";
+      case "independent": return "Independent";
+      default: return raw.trim();
+    }
+  }
+
+  private static String statusCodeToController(int code) {
+    switch (code % 10) {
+      case 1: return "Ottoman";
+      case 2: return "Hapsburgs";
+      case 3: return "England";
+      case 4: return "France";
+      case 5: return "Papacy";
+      case 6: return "Protestant";
+      case 7: return "Independent";
+      default: return null;
+    }
+  }
+
+  private boolean hasControlFlipCommands(GamePiece p) {
+    for (java.util.Map<String, Object> cm : extractKeyCommands(p)) {
+      String nm = String.valueOf(cm.getOrDefault("name", ""));
+      if ("Hapsburg".equals(nm) || "French".equals(nm) || "Ottoman".equals(nm)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private java.util.Map<String, Object> decodeSpaceState(
+      GamePiece p, String basicName, java.util.Map<String, Object> props) {
+    if (basicName != null && basicName.endsWith(" Key")) {
+      java.util.Map<String, Object> ss = new LinkedHashMap<>();
+      ss.put("isKey", true);
+      Object rawPower = props.get("Power");
+      String powerStr = rawPower != null && !String.valueOf(rawPower).isEmpty()
+          ? String.valueOf(rawPower)
+          : basicName.substring(0, basicName.length() - 4).trim();
+      ss.put("controller", canonicalPowerName(powerStr));
+      boolean prot = "2".equals(String.valueOf(props.get("Religion")))
+          || "Protestant".equalsIgnoreCase(String.valueOf(props.get("Control")));
+      ss.put("religion", prot ? "Protestant" : "Catholic");
+      ss.put("unrest", isUnrestProp(props.get("Unrest")));
+      return ss;
+    }
+    if (props.containsKey("Status")) {
+      String rawStatus = String.valueOf(props.get("Status")).trim();
+      try {
+        int st = Integer.parseInt(rawStatus);
+        boolean regularSpace = hasControlFlipCommands(p);
+        java.util.Map<String, Object> ss = new LinkedHashMap<>();
+        ss.put("isKey", false);
+        ss.put("isKeyBase", !regularSpace);
+        ss.put("controller", regularSpace ? statusCodeToController(st) : null);
+        ss.put("religion", st >= 11 ? "Protestant" : "Catholic");
+        ss.put("unrest", isUnrestProp(props.get("Unrest")));
+        return ss;
+      } catch (NumberFormatException ignored) {
+        return null;
+      }
+    }
+    return null;
   }
 
   private java.util.Map<String, Object> serializePiece(GamePiece rawPiece, boolean includeCommands, boolean unmask) {
     GamePiece p = Decorator.getOutermost(rawPiece);
     java.util.Map<String, Object> m = new LinkedHashMap<>();
     m.put("id", p.getId());
-    m.put("name", safeName(p, unmask));
+    String nameStr = safeName(p, unmask);
+    m.put("name", nameStr);
 
     GamePiece innermost = Decorator.getInnermost(p);
     String basicName = innermost != null ? innermost.getName() : strProp(p, "BasicName");
@@ -1758,6 +2335,22 @@ public final class BridgeService {
     java.util.Map<String, Object> props = extractPieceProperties(p, unmask);
     if (!props.isEmpty()) {
       m.put("properties", props);
+    }
+
+    // Surface readable ShipType when VASSAL reports name="None" for squadrons/corsairs
+    if ((isBlank(nameStr) || "None".equals(nameStr)) && props.get("ShipType") != null) {
+      String shipType = String.valueOf(props.get("ShipType")).trim();
+      if (!shipType.isEmpty()) {
+        m.put("displayName", shipType);
+      }
+    }
+
+    // Attach decoded space control/religion/unrest on Map key & control markers
+    if (map != null && "Map".equals(map.getMapName()) && !props.isEmpty()) {
+      java.util.Map<String, Object> spaceState = decodeSpaceState(p, basicName, props);
+      if (spaceState != null) {
+        m.put("spaceState", spaceState);
+      }
     }
 
     // Attach SVG card text automatically for cards (Home Cards, Main Deck, Diplomacy Deck)
@@ -1966,7 +2559,9 @@ public final class BridgeService {
 
   private List<GamePiece> collectFlatPieces(Map map, boolean includeDecks) {
     List<GamePiece> out = new ArrayList<>();
-    for (GamePiece top : map.getPieces()) {
+    // Use getAllPieces() so GUI visual layer toggles (e.g. "Hide played home cards" or
+    // "Religious Control view") never hide live game pieces from the bridge API.
+    for (GamePiece top : map.getAllPieces()) {
       if (top instanceof Deck) {
         if (includeDecks) {
           Deck d = (Deck) top;
@@ -1984,6 +2579,79 @@ public final class BridgeService {
       }
     }
     return out;
+  }
+
+  private boolean isHandPlaceholderPiece(GamePiece p) {
+    GamePiece inner = Decorator.getInnermost(p);
+    String bn = inner != null ? inner.getName() : strProp(p, "BasicName");
+    if (!isBlank(bn)) return false;
+    String nm = safeName(p, true);
+    if (!isBlank(nm)) return false;
+    return Boolean.TRUE.equals(p.getProperty(Properties.NON_MOVABLE));
+  }
+
+  private List<GamePiece> collectHandPieces(Map handMap) {
+    List<GamePiece> raw = collectFlatPieces(handMap, false);
+    List<GamePiece> out = new ArrayList<>(raw.size());
+    for (GamePiece p : raw) {
+      if (!isHandPlaceholderPiece(p)) {
+        out.add(p);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * VASSAL's Deck.mySetType() only calls DrawPile.setDeck(this) when !GameState.isGameStarted().
+   * Loading a .vsav while a game is already running leaves DrawPile.getDeck() pointing at the
+   * orphaned pre-load Deck instance. Resolve the live Deck placed on the DrawPile's map and
+   * rebind the DrawPile + listeners if it drifted.
+   */
+  private Deck resolveLiveDeck(DrawPile dp) {
+    if (dp == null) return null;
+    Deck current = dp.getDeck();
+    Map m = dp.getMap();
+    if (m != null) {
+      String targetName = dp.getConfigureName();
+      if (!isBlank(targetName)) {
+        for (GamePiece top : m.getAllPieces()) {
+          if (top instanceof Deck) {
+            Deck candidate = (Deck) top;
+            if (targetName.equals(candidate.getDeckName())) {
+              if (candidate != current) {
+                if (current != null) {
+                  current.removeListeners();
+                }
+                dp.setDeck(candidate);
+                candidate.addListeners();
+              }
+              return candidate;
+            }
+          }
+        }
+      }
+    }
+    return current;
+  }
+
+  private void rebindDrawPilesToLiveDecks() {
+    for (Map m : getAllMaps()) {
+      for (GamePiece top : m.getAllPieces()) {
+        if (!(top instanceof Deck)) continue;
+        Deck liveDeck = (Deck) top;
+        String dn = liveDeck.getDeckName();
+        if (isBlank(dn)) continue;
+        DrawPile dp = DrawPile.findDrawPile(dn);
+        if (dp != null && dp.getDeck() != liveDeck) {
+          Deck oldDeck = dp.getDeck();
+          if (oldDeck != null) {
+            oldDeck.removeListeners();
+          }
+          dp.setDeck(liveDeck);
+          liveDeck.addListeners();
+        }
+      }
+    }
   }
 
   private java.util.Map<String, Object> readGlobalProperties(boolean includeAll) {
@@ -2335,8 +3003,8 @@ public final class BridgeService {
     try {
       DrawPile mainPile = findDrawPileRequired("Cards");
       DrawPile varPile = findDrawPileRequired("Variable");
-      Deck mainDeck = mainPile.getDeck();
-      Deck varDeck = varPile.getDeck();
+      Deck mainDeck = resolveLiveDeck(mainPile);
+      Deck varDeck = resolveLiveDeck(varPile);
       if (mainDeck == null || varDeck == null || mainDeck.getMap() == null || varDeck.getMap() == null) return;
 
       if (turn == 6 && !henryDead) {
@@ -2402,7 +3070,7 @@ public final class BridgeService {
     String deckName = str(spec, "deck");
     if (!isBlank(deckName)) {
       DrawPile dp = findDrawPileRequired(deckName);
-      Deck deck = dp.getDeck();
+      Deck deck = resolveLiveDeck(dp);
       if (deck == null || deck.getMap() == null) {
         throw new HttpException(404, "Deck '" + deckName + "' is not placed on a map");
       }

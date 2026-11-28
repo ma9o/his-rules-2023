@@ -1,0 +1,256 @@
+{
+  "edition": "Here I Stand (500th Anniversary Edition, VASSAL 3.5.0)",
+  "debaters": [
+    {"name": "Loyola", "religion": "Catholic", "zone": "All", "value": 4, "entryTurn": 6, "bonus": "Found Jesuit University for only 2 CP", "debateEffect": null},
+    {"name": "Canisius", "religion": "Catholic", "zone": "All", "value": 3, "entryTurn": 6, "bonus": "+1 die for Cntr Ref within 2 spaces of Regensburg", "debateEffect": null},
+    {"name": "Eck", "religion": "Catholic", "zone": "All", "value": 3, "entryTurn": 1, "bonus": "+1 die in debate attacks", "debateEffect": {"attackDice": 1}},
+    {"name": "Faber", "religion": "Catholic", "zone": "All", "value": 3, "entryTurn": 6, "bonus": "+2 dice for Cntr Ref against an electorate", "debateEffect": null},
+    {"name": "Gardiner", "religion": "Catholic", "zone": "All", "value": 3, "entryTurn": 7, "bonus": "+1 die in debate in English zone if attacker", "debateEffect": {"attackDiceZone": "English", "attackDice": 1}},
+    {"name": "Pole", "religion": "Catholic", "zone": "All", "value": 3, "entryTurn": 5, "bonus": "+1 die for Papacy if present at Council of Trent", "debateEffect": {"councilOfTrentDice": 1}},
+    {"name": "Aleander", "religion": "Catholic", "zone": "All", "value": 2, "entryTurn": 1, "bonus": "If concludes debate, winner flips an extra space", "debateEffect": {"winnerBonusFlip": 1}},
+    {"name": "Campeggio", "religion": "Catholic", "zone": "All", "value": 2, "entryTurn": 1, "bonus": "Roll die after debate loss; if 5 or 6 result is ignored", "debateEffect": {"ignoreLossOn56": true}},
+    {"name": "Caraffa", "religion": "Catholic", "zone": "All", "value": 2, "entryTurn": 5, "bonus": "Target 3 spaces in any zone with burn books", "debateEffect": null},
+    {"name": "Contarini", "religion": "Catholic", "zone": "All", "value": 2, "entryTurn": 2, "bonus": "+1 die for Cntr Ref within 2 spaces of Charles V", "debateEffect": null},
+    {"name": "Cajetan", "religion": "Catholic", "zone": "All", "value": 1, "entryTurn": 1, "bonus": "Target 3 spaces with burn books", "debateEffect": null},
+    {"name": "Tetzel", "religion": "Catholic", "zone": "All", "value": 1, "entryTurn": 1, "bonus": "+1 CP to St. Peter's with burn books (per space attempted)", "debateEffect": null},
+
+    {"name": "Luther", "religion": "Lutheran", "zone": "German", "value": 4, "entryTurn": 1, "bonus": "Bonus CP for translation in German zone", "debateEffect": null},
+    {"name": "Melanchthon", "religion": "Lutheran", "zone": "German", "value": 3, "entryTurn": 1, "bonus": "Bonus CP for translation in German zone", "debateEffect": null},
+    {"name": "Zwingli", "religion": "Lutheran", "zone": "German", "value": 3, "entryTurn": 2, "bonus": "+1 die for Ref within 2 spaces of Zurich", "debateEffect": null},
+    {"name": "Bucer", "religion": "Lutheran", "zone": "German", "value": 2, "entryTurn": 1, "bonus": "+1 die for Ref within 2 spaces of Strasburg", "debateEffect": null},
+    {"name": "Bullinger", "religion": "Lutheran", "zone": "German", "value": 2, "entryTurn": 3, "bonus": "Insert in 2nd round of debate in any zone", "debateEffect": {"insertRound2": true}},
+    {"name": "Oekolampadius", "religion": "Lutheran", "zone": "German", "value": 2, "entryTurn": 2, "bonus": "+1 die for Ref within 2 spaces of Basel", "debateEffect": null},
+    {"name": "Carlstadt", "religion": "Lutheran", "zone": "German", "value": 1, "entryTurn": 1, "bonus": "Target 3 German spaces w/ treatise; unrest if fails", "debateEffect": null},
+
+    {"name": "Calvin", "religion": "Calvinist", "zone": "French", "value": 4, "entryTurn": 4, "bonus": "Target 3 French-speaking spaces with a treatise", "debateEffect": null},
+    {"name": "Cop", "religion": "Calvinist", "zone": "French", "value": 2, "entryTurn": 4, "bonus": "+1 die for Ref within 2 spaces of Paris", "debateEffect": null},
+    {"name": "Farel", "religion": "Calvinist", "zone": "French", "value": 2, "entryTurn": 4, "bonus": "+1 die for Ref within 2 spaces of Geneva", "debateEffect": null},
+    {"name": "Olivetan", "religion": "Calvinist", "zone": "French", "value": 1, "entryTurn": 4, "bonus": "Bonus CP for translation in French zone", "debateEffect": null},
+
+    {"name": "Cranmer", "religion": "Anglican", "zone": "English", "value": 3, "entryTurn": 4, "entryNote": "After Henry VIII marries Anne Boleyn", "bonus": "+1 die for Ref within 2 spaces of London", "debateEffect": null},
+    {"name": "Knox", "religion": "Anglican", "zone": "English", "value": 3, "entryTurn": 6, "bonus": "+1 die for Ref in England or Scotland", "debateEffect": null},
+    {"name": "Coverdale", "religion": "Anglican", "zone": "English", "value": 2, "entryTurn": 4, "entryNote": "After Henry VIII marries Anne Boleyn", "bonus": "Bonus CP for translation in English zone", "debateEffect": null},
+    {"name": "Tyndale", "religion": "Anglican", "zone": "English", "value": 2, "entryTurn": 2, "bonus": "Bonus CP for translation in English zone", "debateEffect": null},
+    {"name": "Latimer", "religion": "Anglican", "zone": "English", "value": 1, "entryTurn": 4, "entryNote": "After Henry VIII marries Anne Boleyn", "bonus": "+1 die for Ref attempts in England", "debateEffect": null},
+    {"name": "Wishart", "religion": "Anglican", "zone": "English", "value": 1, "entryTurn": 6, "bonus": "+1 die for Ref attempts in Scotland", "debateEffect": null}
+  ],
+  "dowCosts": {
+    "Ottoman":    {"Hapsburgs": "2", "England": "2", "France": "2", "Papacy": "2", "Protestant": "2", "Genoa": "1", "Hungary": "N/A", "Scotland": "N/A", "Venice": "1"},
+    "Hapsburgs":  {"Ottoman": "2", "England": "3/1 (1 after divorce)", "France": "3", "Papacy": "4", "Protestant": "Auto War post-SL", "Genoa": "2 (Hapsburg)", "Hungary": "N/A (Natural Ally)", "Scotland": "1", "Venice": "2 (Hapsburg)"},
+    "England":    {"Ottoman": "2", "Hapsburgs": "3/1 (1 after divorce)", "France": "3", "Papacy": "3", "Protestant": "2", "Genoa": "1", "Hungary": "N/A", "Scotland": "1 (England)", "Venice": "N/A"},
+    "France":     {"Ottoman": "2", "Hapsburgs": "3", "England": "3", "Papacy": "3", "Protestant": "2", "Genoa": "1 (France)", "Hungary": "N/A", "Scotland": "2 (Natural Ally)", "Venice": "1 (France)"},
+    "Papacy":     {"Ottoman": "2", "Hapsburgs": "4", "England": "3", "France": "3", "Protestant": "Auto War post-SL", "Genoa": "2 (Papacy)", "Hungary": "N/A", "Scotland": "N/A", "Venice": "2 (Natural Ally)"},
+    "Protestant": {"Ottoman": "2", "Hapsburgs": "Auto War post-SL", "England": "2", "France": "2", "Papacy": "Auto War post-SL", "Genoa": "1", "Hungary": "N/A", "Scotland": "N/A", "Venice": "1"}
+  },
+  "chateauTable": {
+    "requirement": "Francis I is ruler of France and not captured or under siege",
+    "modifiers": [
+      "+2 if Milan is under French control",
+      "+1 if Florence is under French control",
+      "+2 if France controls 3 keys in the Italian language zone",
+      "+1 if this is the Tournament Scenario",
+      "-1 if a French home space is controlled by another power",
+      "-2 if enemy units currently occupy a French home space"
+    ],
+    "rows": [
+      {"roll": "8+", "vp": 1, "cards": "Draw 2, then discard 1"},
+      {"roll": "5-7", "vp": 1, "cards": "Draw 1"},
+      {"roll": "3-4", "vp": 1, "cards": "Draw 1, then discard 1"},
+      {"roll": "2 or less", "vp": 0, "cards": "Draw 2, then discard 1"}
+    ]
+  },
+  "newWorld": {
+    "explorationTable": [
+      {"roll": "10+", "result": "Choose: (1) Pacific Strait & attempt circumnavigation, (2) Amazon River (2 VP), or (3) Any 1 VP discovery"},
+      {"roll": "9", "result": "Mississippi River (1 VP)"},
+      {"roll": "8", "result": "Great Lakes (1 VP)"},
+      {"roll": "7", "result": "St. Lawrence River (1 VP)"},
+      {"roll": "5-6", "result": "No new discovery"},
+      {"roll": "4 or less", "result": "Explorer is lost at sea"}
+    ],
+    "circumnavigationTable": [
+      {"roll": "12", "result": "Circumnavigates (3 VP), bringing home huge cargo of spice! (draw 1 card immediately)"},
+      {"roll": "10-11", "result": "Circumnavigates! (3 VP)"},
+      {"roll": "9", "result": "Speared by islanders"},
+      {"roll": "8", "result": "Captured by Portuguese"},
+      {"roll": "7", "result": "Roasted by cannibals"},
+      {"roll": "6", "result": "Succumbs to scurvy"},
+      {"roll": "5", "result": "Sunk in storm"},
+      {"roll": "4", "result": "Killed by mutineers"},
+      {"roll": "3 or less", "result": "Shipwrecked in strait"}
+    ],
+    "conquestsTable": [
+      {"roll": "11+", "result": "Inca (2 VP)"},
+      {"roll": "10", "result": "Aztec (2 VP)"},
+      {"roll": "9", "result": "Maya (1 VP)"},
+      {"roll": "7-8", "result": "No conquest (marker returned to pool)"},
+      {"roll": "6 or less", "result": "Conquistador/marker killed by native tribe (removed from game)"}
+    ],
+    "richesTable": {
+      "note": "Roll 2d6 per conquest/colony during Card Draw Phase. Add +1 for Colony/Potosi if Plantations marker is active.",
+      "rows": {
+        "2":  {"Inca": "Depleted 1", "Aztec": "Depleted 1", "Maya": "Depleted 1", "Potosi": "Elim", "Colony": "Elim"},
+        "3":  {"Inca": "Depleted 1", "Aztec": "Depleted 1", "Maya": "Depleted 1", "Potosi": "Elim", "Colony": "Elim"},
+        "4":  {"Inca": "Depleted 1", "Aztec": "Depleted 1", "Maya": "Depleted 1", "Potosi": "NE", "Colony": "Elim"},
+        "5":  {"Inca": "Depleted 1", "Aztec": "Depleted 1", "Maya": "Depleted 1", "Potosi": "NE", "Colony": "NE"},
+        "6":  {"Inca": "Card", "Aztec": "NE", "Maya": "Depleted 1", "Potosi": "NE", "Colony": "NE"},
+        "7":  {"Inca": "Galleon", "Aztec": "Galleon", "Maya": "Galleon", "Potosi": "Galleon", "Colony": "NE"},
+        "8":  {"Inca": "Card", "Aztec": "Card", "Maya": "Card", "Potosi": "Card", "Colony": "Galleon"},
+        "9":  {"Inca": "Card", "Aztec": "Card", "Maya": "Card", "Potosi": "Card", "Colony": "Card"},
+        "10": {"Inca": "Card", "Aztec": "Card", "Maya": "Card", "Potosi": "Card", "Colony": "Card"},
+        "11": {"Inca": "Card", "Aztec": "Card", "Maya": "Card", "Potosi": "Card", "Colony": "Card"},
+        "12": {"Inca": "Card", "Aztec": "Card", "Maya": "Card", "Potosi": "Card", "Colony": "Card"}
+      }
+    },
+    "explorers": {
+      "Hapsburgs": {"Magellan": 4, "Orellana": 3, "DeSoto": 2, "Leon": 1, "Cabot": 1, "Narvaez": -1},
+      "England":   {"Chancellor": 1, "Rut": 1, "Cabot": 1, "Willoughby": 0},
+      "France":    {"Cartier": 3, "Verrazano": 2, "Cabot": 1, "Roberval": 0}
+    },
+    "conquistadors": {
+      "Hapsburgs": {"Cortez": 4, "Pizarro": 3, "Montejo": 2, "Cordova": 1, "Coronado": 1},
+      "England":   {"English Conquest": 0},
+      "France":    {"French Conquest": 0}
+    }
+  },
+  "pregnancyChart": {
+    "note": "Place wife marker on modified die roll (+1 for Jane Seymour). If already occupied, move UP 1 line at a time until an unoccupied result is reached.",
+    "rows": [
+      {"roll": "6+", "result": "Healthy Edward VI born (+5 VP). No more rolls this game. Remove Mary I and Elizabeth I from game. Add Edward VI on Turn 6 (or next turn if T6+)."},
+      {"roll": "5", "result": "Sickly Edward VI born (+5 VP); queen dies. Add Edward VI on Turn 6 (or next turn if T6+). Mary I added on first turn Edward rules."},
+      {"roll": "4", "result": "Elizabeth I born (+2 VP if Edward not born). Queen beheaded. Elizabeth I added on first turn Mary I rules."},
+      {"roll": "3", "result": "Wife beheaded immediately. As soon as England passes (Henry alive, uncaptured, not besieged), advance Marital Status and reroll."},
+      {"roll": "2", "result": "Unable to conceive a child."},
+      {"roll": "1", "result": "Marriage unconsummated; divorce follows in 6 months."}
+    ]
+  },
+  "protestantSpacesTrack": [
+    {"spaces": 0, "papacyVP": 15, "protestantVP": 0},
+    {"spaces": 1, "papacyVP": 15, "protestantVP": 0},
+    {"spaces": 2, "papacyVP": 15, "protestantVP": 0},
+    {"spaces": 3, "papacyVP": 15, "protestantVP": 0},
+    {"spaces": 4, "papacyVP": 14, "protestantVP": 1},
+    {"spaces": 5, "papacyVP": 14, "protestantVP": 1},
+    {"spaces": 6, "papacyVP": 14, "protestantVP": 1},
+    {"spaces": 7, "papacyVP": 13, "protestantVP": 2},
+    {"spaces": 8, "papacyVP": 13, "protestantVP": 2},
+    {"spaces": 9, "papacyVP": 13, "protestantVP": 2},
+    {"spaces": 10, "papacyVP": 12, "protestantVP": 3},
+    {"spaces": 11, "papacyVP": 12, "protestantVP": 3},
+    {"spaces": 12, "papacyVP": 12, "protestantVP": 3},
+    {"spaces": 13, "papacyVP": 12, "protestantVP": 3},
+    {"spaces": 14, "papacyVP": 11, "protestantVP": 4},
+    {"spaces": 15, "papacyVP": 11, "protestantVP": 4},
+    {"spaces": 16, "papacyVP": 11, "protestantVP": 4},
+    {"spaces": 17, "papacyVP": 10, "protestantVP": 5},
+    {"spaces": 18, "papacyVP": 10, "protestantVP": 5},
+    {"spaces": 19, "papacyVP": 10, "protestantVP": 5},
+    {"spaces": 20, "papacyVP": 9, "protestantVP": 6},
+    {"spaces": 21, "papacyVP": 9, "protestantVP": 6},
+    {"spaces": 22, "papacyVP": 9, "protestantVP": 6},
+    {"spaces": 23, "papacyVP": 9, "protestantVP": 6},
+    {"spaces": 24, "papacyVP": 8, "protestantVP": 7},
+    {"spaces": 25, "papacyVP": 8, "protestantVP": 7},
+    {"spaces": 26, "papacyVP": 8, "protestantVP": 7},
+    {"spaces": 27, "papacyVP": 7, "protestantVP": 8},
+    {"spaces": 28, "papacyVP": 7, "protestantVP": 8},
+    {"spaces": 29, "papacyVP": 7, "protestantVP": 8},
+    {"spaces": 30, "papacyVP": 6, "protestantVP": 9},
+    {"spaces": 31, "papacyVP": 6, "protestantVP": 9},
+    {"spaces": 32, "papacyVP": 6, "protestantVP": 9},
+    {"spaces": 33, "papacyVP": 6, "protestantVP": 9},
+    {"spaces": 34, "papacyVP": 5, "protestantVP": 10},
+    {"spaces": 35, "papacyVP": 5, "protestantVP": 10},
+    {"spaces": 36, "papacyVP": 5, "protestantVP": 10},
+    {"spaces": 37, "papacyVP": 4, "protestantVP": 11},
+    {"spaces": 38, "papacyVP": 4, "protestantVP": 11},
+    {"spaces": 39, "papacyVP": 4, "protestantVP": 11},
+    {"spaces": 40, "papacyVP": 3, "protestantVP": 12},
+    {"spaces": 41, "papacyVP": 3, "protestantVP": 12},
+    {"spaces": 42, "papacyVP": 3, "protestantVP": 12},
+    {"spaces": 43, "papacyVP": 3, "protestantVP": 12},
+    {"spaces": 44, "papacyVP": 2, "protestantVP": 13},
+    {"spaces": 45, "papacyVP": 2, "protestantVP": 13},
+    {"spaces": 46, "papacyVP": 2, "protestantVP": 13},
+    {"spaces": 47, "papacyVP": 1, "protestantVP": 14},
+    {"spaces": 48, "papacyVP": 1, "protestantVP": 14},
+    {"spaces": 49, "papacyVP": 1, "protestantVP": 14},
+    {"spaces": 50, "papacyVP": 0, "protestantVP": "Auto Win"}
+  ],
+  "powers": {
+    "Ottoman": {
+      "capital": "Istanbul",
+      "keysChart": [
+        {"keys": 1, "cards": 2, "vp": 2}, {"keys": 2, "cards": 2, "vp": 4}, {"keys": 3, "cards": 3, "vp": 6},
+        {"keys": 4, "cards": 3, "vp": 8}, {"keys": 5, "cards": 4, "vp": 10}, {"keys": 6, "cards": 4, "vp": 12},
+        {"keys": 7, "cards": 5, "vp": 14}, {"keys": 8, "cards": 5, "vp": 16}, {"keys": 9, "cards": 6, "vp": 18},
+        {"keys": 10, "cards": 6, "vp": 20}, {"keys": 11, "cards": 6, "vp": "Auto Win"}
+      ],
+      "rulers": [
+        {"name": "Suleiman", "admin": 2, "cardBonus": 0, "battle": 2, "command": 12}
+      ]
+    },
+    "Hapsburgs": {
+      "capital": ["Vienna", "Valladolid"],
+      "keysChart": [
+        {"keys": 1, "cards": 1, "vp": 2}, {"keys": 2, "cards": 2, "vp": 3}, {"keys": 3, "cards": 2, "vp": 4},
+        {"keys": 4, "cards": 3, "vp": 5}, {"keys": 5, "cards": 3, "vp": 6}, {"keys": 6, "cards": 4, "vp": 7},
+        {"keys": 7, "cards": 4, "vp": 8}, {"keys": 8, "cards": 5, "vp": 9}, {"keys": 9, "cards": 5, "vp": 10},
+        {"keys": 10, "cards": 6, "vp": 11}, {"keys": 11, "cards": 6, "vp": 12}, {"keys": 12, "cards": 7, "vp": 13},
+        {"keys": 13, "cards": 7, "vp": 14}, {"keys": 14, "cards": 7, "vp": "Auto Win"}
+      ],
+      "rulers": [
+        {"name": "Charles V", "admin": 2, "cardBonus": 0, "battle": 2, "command": 10}
+      ]
+    },
+    "England": {
+      "capital": "London",
+      "keysChart": [
+        {"keys": 1, "cards": 1, "vp": 3}, {"keys": 2, "cards": 1, "vp": 5}, {"keys": 3, "cards": 2, "vp": 7},
+        {"keys": 4, "cards": 2, "vp": 9}, {"keys": 5, "cards": 3, "vp": 11}, {"keys": 6, "cards": 3, "vp": 13},
+        {"keys": 7, "cards": 4, "vp": 15}, {"keys": 8, "cards": 4, "vp": 17}, {"keys": 9, "cards": 4, "vp": "Auto Win"}
+      ],
+      "rulers": [
+        {"name": "Henry VIII", "admin": 1, "cardBonus": 1, "battle": 1, "command": 8, "note": "English troops unaligned in Ref/CR"},
+        {"name": "Edward VI", "admin": 1, "cardBonus": 0, "note": "English troops Protestant; Dudley enters"},
+        {"name": "Mary I", "admin": 1, "cardBonus": 0, "note": "English troops Catholic; 50% Papal hijacking in England"},
+        {"name": "Elizabeth I", "admin": 2, "cardBonus": 1, "note": "English troops Protestant; ends Mary hijacking"}
+      ]
+    },
+    "France": {
+      "capital": "Paris",
+      "keysChart": [
+        {"keys": 1, "cards": 1, "vp": 2}, {"keys": 2, "cards": 1, "vp": 4}, {"keys": 3, "cards": 1, "vp": 6},
+        {"keys": 4, "cards": 2, "vp": 8}, {"keys": 5, "cards": 2, "vp": 10}, {"keys": 6, "cards": 3, "vp": 12},
+        {"keys": 7, "cards": 3, "vp": 14}, {"keys": 8, "cards": 4, "vp": 16}, {"keys": 9, "cards": 4, "vp": 18},
+        {"keys": 10, "cards": 5, "vp": 20}, {"keys": 11, "cards": 5, "vp": "Auto Win"}
+      ],
+      "rulers": [
+        {"name": "Francis I", "admin": 1, "cardBonus": 1, "battle": 1, "command": 8},
+        {"name": "Henry II", "admin": 1, "cardBonus": 0, "battle": 1, "command": 8, "note": "Patron of the Arts Event unusable"}
+      ]
+    },
+    "Papacy": {
+      "capital": "Rome",
+      "keysChart": [
+        {"keys": 1, "cards": 2, "vp": 2}, {"keys": 2, "cards": 3, "vp": 4}, {"keys": 3, "cards": 3, "vp": 6},
+        {"keys": 4, "cards": 4, "vp": 8}, {"keys": 5, "cards": 4, "vp": 10}, {"keys": 6, "cards": 4, "vp": 12},
+        {"keys": 7, "cards": 4, "vp": "Auto Win"}
+      ],
+      "rulers": [
+        {"name": "Leo X", "admin": 0, "cardBonus": 0},
+        {"name": "Clement VII", "admin": 1, "cardBonus": 0},
+        {"name": "Paul III", "admin": 1, "cardBonus": 1, "note": "Papacy wins ties in target zone on Counter-Reformations"},
+        {"name": "Julius III", "admin": 0, "cardBonus": 1, "note": "Papacy wins ties in target zone on Counter-Reformations"}
+      ]
+    },
+    "Protestant": {
+      "capital": null,
+      "cardsRule": "5 cards if 4+ electorates under Protestant political control (religion irrelevant); 4 cards otherwise.",
+      "rulers": [
+        {"name": "Luther", "admin": 2, "cardBonus": 0, "note": "Also debater (4) & reformer in Wittenberg"},
+        {"name": "Calvin", "admin": 1, "cardBonus": 0, "note": "Also debater (4) & reformer in Geneva"}
+      ]
+    }
+  }
+}

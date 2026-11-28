@@ -3,6 +3,11 @@
 *.tmp
 __pycache__/
 .his-session.json
+.his-session.json.lock
+.his-gm-queue.json
+.his-gm-queue.json.lock
+.his-log-cursor
+.his-memories/
 saves/
 vassal-bridge/build/
 vassal-bridge/dist/

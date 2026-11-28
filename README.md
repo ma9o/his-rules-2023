@@ -109,8 +109,10 @@ This repository contains a Markdown conversion of the *Here I Stand* 500th Anniv
   - [Game Credits](rules/appendix-credits-and-sheets.md#game-credits)
   - [Victory Record Sheet](rules/appendix-credits-and-sheets.md#victory-record-sheet)
 
-## Player Aids
+## Player Aids & Reference Data
 
+- **[Reference Tables & Debater Bonuses](rules/tables.md)** ([JSON](rules/tables.json)) — Debater abilities, DOW Cost Matrix, Chateau Table, New World Tables, Pregnancy Chart, Protestant Spaces Track, Power Card Key/VP/Ruler charts
+- **[Verified Map Topology](rules/map.md)** ([JSON](rules/map.json)) & **[Verbatim Card Reference](rules/cards.md)** ([JSON](rules/cards.json))
 - **[Comprehensive Strategy Guide](player-aids/README.md)**
   - [Ottoman](player-aids/strategy/ottoman.md)
   - [Hapsburg](player-aids/strategy/hapsburg.md)
