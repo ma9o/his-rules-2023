@@ -28,6 +28,15 @@ public final class MiniHttpServer {
     Response handle(Request req) throws Exception;
   }
 
+  public static final class HttpException extends RuntimeException {
+    public final int status;
+
+    public HttpException(int status, String message) {
+      super(message);
+      this.status = status;
+    }
+  }
+
   public static final class Request {
     public final String method;
     public final String path;
@@ -243,7 +252,7 @@ public final class MiniHttpServer {
       Response resp;
       try {
         resp = handler.handle(req);
-      } catch (BridgeService.HttpException he) {
+      } catch (HttpException he) {
         resp = Response.error(he.status, he.getMessage());
       } catch (IllegalArgumentException iae) {
         resp = Response.error(400, iae.getMessage());

@@ -3,7 +3,7 @@
 VASSAL Chat -> tmux event watcher for multi-agent Here I Stand games.
 
 Long-polls the VASSAL HTTP JSON Bridge (/api/log/wait) and immediately pushes
-new VASSAL chat messages into the appropriate AI tmux panes via `tmux send-keys`
+new VASSAL chat messages into the appropriate AI tmux panes via `bridge_common.deliver_tmux`
 so idle AIs wake up in real time without polling loops or wasted turns.
 
 Only reads public endpoints (/api/health, /api/log/wait) — never touches private hands.
@@ -20,69 +20,39 @@ Usage examples:
 
   # With a JSON config file (hot-reloads automatically if edited)
   ./chat_watcher.py --config /tmp/his-panes.json
-
-Config JSON format (or auto-loaded from `.his-session.json`):
-  {
-    "url": "http://127.0.0.1:18421",
-    "humanPower": "Papacy",
-    "humanName": "ma9o",
-    "panes": {
-      "GM": "his:0.0",
-      "Ottoman": "his:0.1",
-      "Hapsburgs": "his:0.2",
-      "England": "his:0.3",
-      "France": "his:1.0",
-      "Protestant": "his:1.1"
-    }
-  }
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
-import json
 import os
 import re
 import signal
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-CANONICAL_ROLES: Dict[str, str] = {
-    "gm": "GM",
-    "gamemaster": "GM",
-    "game-master": "GM",
-    "orchestrator": "GM",
-    "ottoman": "Ottoman",
-    "ottomans": "Ottoman",
-    "turk": "Ottoman",
-    "turks": "Ottoman",
-    "hapsburg": "Hapsburgs",
-    "hapsburgs": "Hapsburgs",
-    "habsburg": "Hapsburgs",
-    "habsburgs": "Hapsburgs",
-    "england": "England",
-    "english": "England",
-    "france": "France",
-    "french": "France",
-    "papacy": "Papacy",
-    "papal": "Papacy",
-    "pope": "Papacy",
-    "protestant": "Protestant",
-    "protestants": "Protestant",
-}
+from bridge_common import (
+    DEFAULT_URL,
+    BridgeConnectionError,
+    deliver_tmux,
+    flush_gm_queue as common_flush_gm_queue,
+    gm_queue_has_items,
+    gm_queue_path_for,
+    http_get_json,
+    load_session,
+    load_session_optional,
+    normalize_role,
+    parse_pane_spec,
+    sanitize_single_line,
+    verify_tmux_pane,
+)
+
 
 BROADCAST_MENTIONS: Set[str] = {"all", "everyone", "table", "players"}
 
@@ -92,30 +62,7 @@ CHAT_LINE_RE = re.compile(r"^(?:-\s*)?<([^<>]+)>\s*-\s*(.+)$")
 # Matches @Role mentions not preceded by an identifier character
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_-]*)")
 
-# Strip ANSI/control chars before sending to tmux
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+")
 SILENT_CHAT_PREFIX_RE = re.compile(r"^\[(?:act|action|info|log|silent)\b[^\]]*\]", re.IGNORECASE)
-DEFAULT_GM_QUEUE_NAME = ".his-gm-queue.json"
-HARNESS_ENTER_DELAYS: Dict[str, float] = {
-    "codex": 0.60,
-    "claude": 0.20,
-    "agy": 0.15,
-}
-PROMPT_PLACEHOLDER_PREFIXES = ("try ", "ask ", "type ", "send ", "message ", "enter ", "what ")
-
-
-def normalize_role(name: Optional[str]) -> Optional[str]:
-    if not name:
-        return None
-    key = re.sub(r"[^a-z0-9-]+", "", name.strip().lower())
-    return CANONICAL_ROLES.get(key)
-
-
-def sanitize_single_line(text: str) -> str:
-    collapsed = text.replace("\r", " ").replace("\n", " ")
-    cleaned = CONTROL_CHAR_RE.sub("", collapsed)
-    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def parse_chat_line(text: str) -> Optional[Tuple[str, str]]:
@@ -146,7 +93,7 @@ def extract_mentions(message: str) -> Tuple[Set[str], bool]:
 
 @dataclass
 class WatcherConfig:
-    url: str = "http://127.0.0.1:18421"
+    url: str = DEFAULT_URL
     panes: Dict[str, str] = field(default_factory=dict)
     human_power: Optional[str] = None
     human_name: Optional[str] = None
@@ -159,42 +106,6 @@ class WatcherConfig:
     verbose: bool = False
 
 
-def find_default_session_file() -> Optional[str]:
-    """Locate .his-session.json in cwd or next to the repository root."""
-    candidates = [
-        os.path.join(os.getcwd(), ".his-session.json"),
-        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".his-session.json")),
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
-
-
-def parse_pane_spec(spec: str) -> Tuple[str, str]:
-    if "=" not in spec:
-        raise ValueError(f"Invalid --pane '{spec}': expected ROLE=TMUX_TARGET (e.g. France=his:1.0)")
-    raw_role, target = spec.split("=", 1)
-    role = normalize_role(raw_role)
-    if not role:
-        raise ValueError(
-            f"Unknown role '{raw_role}' in --pane '{spec}'. "
-            "Valid roles: GM, Ottoman, Hapsburgs, England, France, Papacy, Protestant."
-        )
-    target = target.strip()
-    if not target:
-        raise ValueError(f"Empty tmux target in --pane '{spec}'")
-    return role, target
-
-
-def load_config_file(path: str) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        raise ValueError(f"Config file {path} must contain a JSON object")
-    return data
-
-
 def apply_config_dict(cfg: WatcherConfig, data: dict) -> None:
     if "url" in data and data["url"]:
         cfg.url = str(data["url"]).rstrip("/")
@@ -204,8 +115,6 @@ def apply_config_dict(cfg: WatcherConfig, data: dict) -> None:
         cfg.human_name = str(data["humanName"]).strip()
     if "gmAllChat" in data:
         cfg.gm_all_chat = bool(data["gmAllChat"])
-    elif "gmMentionsOnly" in data:
-        cfg.gm_all_chat = not bool(data["gmMentionsOnly"])
     if "gmReports" in data:
         cfg.gm_reports = bool(data["gmReports"])
     if "reportDebounceSec" in data:
@@ -221,260 +130,6 @@ def apply_config_dict(cfg: WatcherConfig, data: dict) -> None:
             if target:
                 parsed[role] = str(target).strip()
         cfg.panes = parsed
-
-
-def http_get_json(url: str, timeout_sec: float = 60.0) -> dict:
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        raw = resp.read().decode("utf-8")
-    return json.loads(raw)
-
-
-def verify_tmux_panes(panes: Dict[str, str]) -> None:
-    for role, target in panes.items():
-        proc = subprocess.run(
-            ["tmux", "display-message", "-p", "-t", target, "#{session_name}:#{window_index}.#{pane_index}"],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            log_warn(f"tmux target for {role} ('{target}') not found right now: {proc.stderr.strip()}")
-
-
-def tmux_target_lock_path(target: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target.strip())
-    return os.path.join(tempfile.gettempdir(), f"his-tmux-send-{safe}.lock")
-
-
-@contextmanager
-def tmux_targets_lock(targets: List[str]) -> Iterator[None]:
-    """Acquire exclusive per-target locks in deterministic sorted order (shared with msg.py)."""
-    if fcntl is None:
-        yield
-        return
-    unique_paths = sorted({tmux_target_lock_path(t) for t in targets if t})
-    handles = []
-    try:
-        for lp in unique_paths:
-            f = open(lp, "a+", encoding="utf-8")
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            handles.append(f)
-        yield
-    finally:
-        for f in reversed(handles):
-            try:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-            finally:
-                f.close()
-
-
-def infer_harness_name(pane_cmd: str) -> Optional[str]:
-    cmd = pane_cmd.strip().lower()
-    if not cmd:
-        return None
-    if cmd in ("agy", "antigravity"):
-        return "agy"
-    if cmd == "codex":
-        return "codex"
-    if cmd == "claude" or SEMVER_RE.match(cmd):
-        return "claude"
-    return None
-
-
-def detect_pane_harness(target: str) -> Optional[str]:
-    proc = subprocess.run(
-        ["tmux", "display-message", "-p", "-t", target, "#{pane_current_command}"],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return None
-    return infer_harness_name(proc.stdout.strip())
-
-
-def extract_pane_prompt_draft(target: str) -> Optional[str]:
-    proc = subprocess.run(
-        ["tmux", "capture-pane", "-p", "-t", target],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return None
-    non_empty = [ln.rstrip() for ln in proc.stdout.splitlines() if ln.strip()]
-    tail = non_empty[-10:]
-    prompt_idx = -1
-    prompt_rest = ""
-    for i in range(len(tail) - 1, -1, -1):
-        m = re.match(r"^\s*[>❯›]\s?(.*)$", tail[i])
-        if m:
-            prompt_idx = i
-            prompt_rest = m.group(1).strip()
-            break
-    if prompt_idx == -1 or len(tail[prompt_idx + 1 :]) > 5 or not prompt_rest:
-        return None
-    low = prompt_rest.lower()
-    if any(low.startswith(pref) for pref in PROMPT_PLACEHOLDER_PREFIXES):
-        return None
-    return prompt_rest
-
-
-def gm_queue_path_for(config_path: Optional[str]) -> str:
-    base = os.path.dirname(os.path.abspath(config_path)) if config_path else os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..")
-    )
-    return os.path.join(base, DEFAULT_GM_QUEUE_NAME)
-
-
-def gm_queue_has_items(qpath: str) -> bool:
-    return os.path.isfile(qpath) and os.path.getsize(qpath) > 2
-
-
-@contextmanager
-def file_lock(lock_path: str) -> Iterator[None]:
-    if fcntl is None:
-        yield
-        return
-    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-
-
-def enqueue_gm_message(qpath: str, payload: str) -> int:
-    with file_lock(f"{qpath}.lock"):
-        items: List[dict] = []
-        if os.path.isfile(qpath):
-            try:
-                raw = json.load(open(qpath, "r", encoding="utf-8"))
-                if isinstance(raw, list):
-                    items = raw
-            except Exception:
-                items = []
-        items.append({"ts": time.time(), "payload": payload})
-        fd, tmp = tempfile.mkstemp(prefix=".his-gm-q.", suffix=".tmp", dir=os.path.dirname(qpath))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(items, f, indent=2)
-                f.write("\n")
-            os.replace(tmp, qpath)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        return len(items)
-
-
-def drain_gm_queue(qpath: str) -> List[str]:
-    if not os.path.isfile(qpath):
-        return []
-    with file_lock(f"{qpath}.lock"):
-        if not os.path.isfile(qpath):
-            return []
-        try:
-            raw = json.load(open(qpath, "r", encoding="utf-8"))
-            items = raw if isinstance(raw, list) else []
-        except Exception:
-            items = []
-        try:
-            os.unlink(qpath)
-        except OSError:
-            pass
-        return [str(x.get("payload", "")).strip() for x in items if isinstance(x, dict) and x.get("payload")]
-
-
-def deliver_to_panes(
-    targets: List[Tuple[str, str]],
-    payload: str,
-    enter_delay_sec: Optional[float],
-    dry_run: bool,
-    gm_queue_path: Optional[str] = None,
-    guard_gm_input: bool = True,
-) -> None:
-    """
-    Send a single-line message to one or more tmux panes safely using literal
-    `send-keys -l`, per-harness settle delay (with Codex Enter retry), and GM prompt clobber protection.
-    """
-    if not targets:
-        return
-    clean = sanitize_single_line(payload)
-    if not clean:
-        return
-
-    role_list = ", ".join(f"{r}({t})" for r, t in targets)
-    if dry_run:
-        log_info(f"[DRY-RUN] -> [{role_list}] {clean}")
-        return
-
-    immediate: List[Tuple[str, str]] = []
-    for role, target in targets:
-        if role == "GM" and guard_gm_input and gm_queue_path:
-            if extract_pane_prompt_draft(target):
-                qlen = enqueue_gm_message(gm_queue_path, clean)
-                log_info(f"Deferred -> GM({target}) [human typing; queue={qlen}]")
-                continue
-        immediate.append((role, target))
-
-    if not immediate:
-        return
-
-    with tmux_targets_lock([target for _, target in immediate]):
-        sent_targets: List[Tuple[str, str, float, Optional[str]]] = []
-        for role, target in immediate:
-            harness = detect_pane_harness(target)
-            delay = (
-                max(0.0, float(enter_delay_sec))
-                if enter_delay_sec is not None
-                else HARNESS_ENTER_DELAYS.get(harness or "", 0.15)
-            )
-            proc = subprocess.run(
-                ["tmux", "send-keys", "-t", target, "-l", "--", clean],
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0:
-                log_warn(f"Failed sending text to {role} ({target}): {proc.stderr.strip()}")
-            else:
-                sent_targets.append((role, target, delay, harness))
-
-        if not sent_targets:
-            return
-
-        max_delay = max(d for _, _, d, _ in sent_targets)
-        if max_delay > 0:
-            time.sleep(max_delay)
-
-        codex_targets: List[Tuple[str, str]] = []
-        for role, target, _delay, harness in sent_targets:
-            proc = subprocess.run(
-                ["tmux", "send-keys", "-t", target, "Enter"],
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0:
-                log_warn(f"Failed sending Enter to {role} ({target}): {proc.stderr.strip()}")
-            elif harness == "codex":
-                codex_targets.append((role, target))
-
-        if codex_targets:
-            time.sleep(0.45)
-            probe = clean[:24].lower()
-            tail_probe = clean[-20:].lower()
-            for role, target in codex_targets:
-                draft = extract_pane_prompt_draft(target)
-                if draft and (probe in draft.lower() or tail_probe in draft.lower()):
-                    subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
-                    log_info(f"Retried Enter for Codex pane {role}({target})")
-                    time.sleep(0.1)
-
-        time.sleep(0.05)
-
-    imm_list = ", ".join(f"{r}({t})" for r, t in immediate)
-    log_info(f"Delivered -> [{imm_list}] {clean}")
 
 
 def resolve_sender(raw_sender: str, cfg: WatcherConfig) -> Tuple[Optional[str], bool, str]:
@@ -494,7 +149,6 @@ def resolve_sender(raw_sender: str, cfg: WatcherConfig) -> Tuple[Optional[str], 
         is_human = (cfg.human_power == role) and (role not in cfg.panes)
         return role, is_human, role
 
-    # Unrecognized nickname in VASSAL Chatter -> treat as the human player
     if cfg.human_power:
         return cfg.human_power, True, f"{cfg.human_power} / {raw_sender}"
     return None, True, raw_sender
@@ -561,7 +215,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Watch VASSAL Chatter via /api/log/wait and push chat messages to AI tmux panes."
     )
-    p.add_argument("--url", default=None, help="VASSAL bridge base URL (default: http://127.0.0.1:18421)")
+    p.add_argument("--url", default=None, help=f"VASSAL bridge base URL (default: {DEFAULT_URL})")
     p.add_argument("--config", default=None, help="Path to JSON pane-map config file (auto-reloaded on change)")
     p.add_argument(
         "--pane",
@@ -604,7 +258,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--enter-delay",
         type=float,
         default=None,
-        help="Seconds between literal text input and Enter in tmux (default: 0.12).",
+        help="Seconds between literal text input and Enter in tmux (default: auto per harness — codex 0.60s, claude 0.20s, agy 0.15s).",
     )
     p.add_argument("--dry-run", action="store_true", help="Print routed deliveries without calling tmux.")
     p.add_argument("--verbose", action="store_true", help="Log ignored non-chat lines and poll diagnostics.")
@@ -618,7 +272,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     cfg = WatcherConfig()
     config_path: Optional[str] = args.config
     if not config_path and not args.pane:
-        config_path = find_default_session_file()
+        _, config_path = load_session_optional()
     config_mtime: Optional[float] = None
 
     def load_all_config() -> None:
@@ -626,7 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if config_path:
             st = os.stat(config_path)
             config_mtime = st.st_mtime
-            apply_config_dict(cfg, load_config_file(config_path))
+            apply_config_dict(cfg, load_session(config_path))
         if args.url:
             cfg.url = args.url.rstrip("/")
         for spec in args.pane:
@@ -672,13 +326,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
 
     if not cfg.dry_run:
-        verify_tmux_panes(cfg.panes)
+        for role, target in cfg.panes.items():
+            err = verify_tmux_pane(role, target)
+            if err:
+                log_warn(f"tmux target not found right now: {err}")
 
-    # Initial handshake with /api/health to detect seatedSide & starting logSeq
     since: Optional[int] = args.since
     while running:
         try:
-            health = http_get_json(f"{cfg.url}/api/health", timeout_sec=10.0)
+            health = http_get_json(cfg.url, "/api/health", timeout=10.0)
             seated = normalize_role(health.get("seatedSide")) or health.get("seatedSide")
             if not cfg.human_power and seated:
                 cfg.human_power = seated
@@ -702,24 +358,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     last_report_time: float = 0.0
     qpath = gm_queue_path_for(config_path)
 
+    def send_targets(targets: List[Tuple[str, str]], payload: str) -> None:
+        if not targets:
+            return
+        deliveries = [(role, target, payload) for role, target in targets]
+        errs = deliver_tmux(
+            deliveries,
+            enter_delay_sec=cfg.enter_delay_sec,
+            dry_run=cfg.dry_run,
+            gm_queue_path=qpath,
+            guard_gm_input=True,
+            log_fn=log_info,
+        )
+        for e in errs:
+            log_warn(e)
+
     def flush_gm_queue() -> None:
         if "GM" not in cfg.panes or not gm_queue_has_items(qpath):
             return
-        gm_target = cfg.panes["GM"]
-        if extract_pane_prompt_draft(gm_target):
-            return
-        queued = drain_gm_queue(qpath)
-        if not queued:
-            return
-        combined = " | ".join(queued)
-        deliver_to_panes(
-            [("GM", gm_target)],
-            combined,
-            cfg.enter_delay_sec,
-            cfg.dry_run,
-            gm_queue_path=qpath,
-            guard_gm_input=False,
+        _, errs = common_flush_gm_queue(
+            cfg.panes["GM"],
+            qpath,
+            enter_delay_sec=cfg.enter_delay_sec,
+            dry_run=cfg.dry_run,
+            log_fn=log_info,
         )
+        for e in errs:
+            log_warn(e)
 
     def flush_reports(force: bool = False) -> None:
         nonlocal pending_reports
@@ -732,18 +397,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         last_seq = pending_reports[-1][0]
         joined = " | ".join(sanitize_single_line(t) for _, t in pending_reports)
         seq_tag = f"#{first_seq}" if first_seq == last_seq else f"#{first_seq}-{last_seq}"
-        payload = f"[VASSAL LOG {seq_tag}] {joined}"
-        deliver_to_panes(
-            [("GM", cfg.panes["GM"])],
-            payload,
-            cfg.enter_delay_sec,
-            cfg.dry_run,
-            gm_queue_path=qpath,
-        )
+        send_targets([("GM", cfg.panes["GM"])], f"[VASSAL LOG {seq_tag}] {joined}")
         pending_reports = []
 
     while running:
-        # Hot-reload config file if modified
         if config_path:
             try:
                 st = os.stat(config_path)
@@ -756,10 +413,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as e:
                 log_warn(f"Failed reloading config {config_path}: {e}")
 
-        # Drain any GM messages deferred while the human was typing once the GM prompt clears
         flush_gm_queue()
 
-        # Use shorter wait if debounced reports OR deferred GM queue items are waiting to flush
         wait_ms = cfg.wait_timeout_ms
         if gm_queue_has_items(qpath):
             wait_ms = min(wait_ms, 800)
@@ -770,12 +425,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 wait_ms = max(250, min(wait_ms, int(rem * 1000)))
 
-        qs = urllib.parse.urlencode({"since": since, "timeoutMs": wait_ms, "limit": 200})
-        wait_url = f"{cfg.url}/api/log/wait?{qs}"
-
         try:
-            resp = http_get_json(wait_url, timeout_sec=(wait_ms / 1000.0) + 15.0)
-        except urllib.error.URLError as e:
+            resp = http_get_json(
+                cfg.url,
+                "/api/log/wait",
+                params={"since": since, "timeoutMs": wait_ms, "limit": 200},
+                timeout=(wait_ms / 1000.0) + 15.0,
+            )
+        except BridgeConnectionError as e:
             if not running:
                 break
             log_warn(f"Bridge connection error ({e}); retrying in 2s...")
@@ -788,12 +445,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as e:
             if not running:
                 break
-            log_warn(f"Unexpected error polling {wait_url}: {e}; retrying in 2s...")
+            log_warn(f"Unexpected error polling /api/log/wait: {e}; retrying in 2s...")
             time.sleep(2.0)
             continue
 
         latest_seq = int(resp.get("latestSeq", since))
-        # Handle VASSAL restart where logSeq resets below our cursor
         if latest_seq < since:
             log_warn(f"Bridge logSeq reset ({latest_seq} < {since}); re-syncing to {latest_seq}")
             since = latest_seq
@@ -805,7 +461,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush_gm_queue()
             continue
 
-        # Group simultaneous chat deliveries by identical recipient set to avoid back-to-back Enters
         grouped_chats: List[Tuple[Tuple[Tuple[str, str], ...], List[str]]] = []
 
         for entry in entries:
@@ -837,14 +492,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     log_info(f"Skipped report #{seq}: {text}")
 
         for target_tuple, msgs in grouped_chats:
-            combined = " | ".join(msgs)
-            deliver_to_panes(
-                list(target_tuple),
-                combined,
-                cfg.enter_delay_sec,
-                cfg.dry_run,
-                gm_queue_path=qpath,
-            )
+            send_targets(list(target_tuple), " | ".join(msgs))
 
         flush_reports()
         flush_gm_queue()

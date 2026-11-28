@@ -4,6 +4,8 @@
 __pycache__/
 .his-session.json
 .his-session.json.lock
+.his-runtime.json
+.his-runtime.json.lock
 .his-gm-queue.json
 .his-gm-queue.json.lock
 .his-log-cursor

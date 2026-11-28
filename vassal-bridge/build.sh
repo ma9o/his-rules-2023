@@ -30,10 +30,6 @@ find_javac() {
 }
 
 JAVAC="$(find_javac)"
-JAR_BIN="$(dirname "$JAVAC")/jar"
-if [[ ! -x "$JAR_BIN" ]]; then
-  JAR_BIN="jar"
-fi
 
 if [[ ! -f "$VENGINE_JAR" ]]; then
   echo "ERROR: Vengine.jar not found at $VENGINE_JAR (override with VENGINE_JAR=...)" >&2

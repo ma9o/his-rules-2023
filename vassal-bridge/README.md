@@ -55,16 +55,16 @@ Action endpoints automatically return `newLogLines` (chat/dice/report lines prod
 ### Read Endpoints (`GET`)
 
 #### `GET /api/health`
-Bridge status, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `turn`, `lockHumanHand`, `logSeq`.
+Bridge status, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `turn`, `lockHumanHand`, `logSeq`, and public fog-of-war-safe `handCounts` (`{side -> count}`).
 
 #### `GET /api/meta?includeRegions=false`
 Module catalog: all maps (with zones, decks, and optionally all named regions), dice buttons, `GlobalKeyCommand` / `MultiActionButton` names, and spawnable `PieceWindow` palette slots.
 
-#### `GET /api/state?viewer=gm&maps=Map,Religion&includeCommands=false&allProps=false`
-Full filtered game snapshot: `turn`, `globalProperties` (VPs, Protestant spaces, St. Peter's, Bibles, excommunications, discoveries, etc.), `hands` (counts for all powers; card details only for `viewer`'s own hand), `decks`, and `maps` (each grouped flat in `pieces`, by space in `byLocation`, plus a decoded `spaces` control/religion/unrest summary for `Map`).
+#### `GET /api/state?viewer=gm&maps=Map,Religion&includeCommands=false&allProps=false&groupByLocation=false`
+Full filtered game snapshot: `turn`, `globalProperties` (VPs, Protestant spaces, St. Peter's, Bibles, excommunications, discoveries, etc.), `hands` (counts for all powers; card details only for `viewer`'s own hand), `decks`, and `maps` (each with flat `pieces` as the primary list; pass `groupByLocation=true` to also include `byLocation`).
 
-#### `GET /api/map?name=Map&viewer=gm&locations=Basel,Zurich,Metz&zone=&search=&includeCommands=false`
-Inspect a single map (`Map`, `Power Cards`, `Religion`, `Land/Naval Units`, `Cards`, `VP`, `Removed Pieces`) with optional filters (`location` or comma-separated `locations`, `zone`, and `search` are case- and accent-insensitive). On `Map`, space/key markers include decoded `spaceState` (`controller`, `religion`, `unrest`, `isKey`/`isKeyBase`), squadrons/corsairs include readable `displayName` (from `ShipType`), and the response includes a merged `spaces` summary map.
+#### `GET /api/map?name=Map&viewer=gm&locations=Basel,Zurich,Metz&zone=&search=&includeCommands=false&groupByLocation=false`
+Inspect a single map (`Map`, `Power Cards`, `Religion`, `Land/Naval Units`, `Cards`, `VP`, `Removed Pieces`) with optional filters (`location` or comma-separated `locations`, `zone`, and `search` are case- and accent-insensitive). Returns flat `pieces` by default (`groupByLocation=true` adds `byLocation`). Squadrons/corsairs include readable `displayName` (from `ShipType`); HIS space control/religion/unrest decoding is owned by [`his.py`](his.py) / [`board.py`](board.py) + [`../rules/map.json`](../rules/map.json).
 
 #### `GET /api/hand?side=France&viewer=France`
 Inspect a power's private hand, including each card's properties (`CP`, `Home`, `Card`), auto-extracted verbatim `cardText` (from the card's `.svg` inside the `.vmod`), and enabled right-click commands (`Play for CP`, `Play as Event`, `Play as Combat Card`, `Play as Response`, `Play Mandatory Event`, `Give to ...`).
@@ -87,9 +87,9 @@ Read chronological chat, dice, card-play, and game-report lines captured from VA
 Long-poll until at least one new log entry arrives after `since` (ideal for the GM waiting on the human player's move in VASSAL).
 
 > **CLI & tmux Multi-Agent Helpers:**
-> - [`./his.py`](his.py) (`python3 his.py --help`): concise CLI over the bridge + `rules/map.json` + `rules/cards.json` + `rules/tables.json` (`status`, stateful `log`, accent-insensitive `space`, Rule 18.3/18.4 `refo` + `--zone` scan, Rule 13.2/16 `interceptors`, land/LOC `path`, `card`, `table`, `debaters`, `pool`, `piece`, `flip`, `move`, `spawn`, `prop`, `deal`, `transfer-random`, `purge-diplomacy`, `debate`, `winter-check`, `winter-cleanup`, `audit-cards`, `roll`, `chat`, `save`). Respects `--viewer` (defaults to `gm`).
-> - [`./msg.py`](msg.py) (`python3 msg.py --help`): initialize `.his-session.json`, send lock-protected per-harness tmux messages (Codex auto-delay/retry + GM prompt-clobber queue), run direct AI-to-AI baton reactions (`msg.py react`) and 0-card-skipping baton handoffs (`msg.py next`), GM fan-out/fan-in polls (`msg.py poll`), and automate turn-numbered memory saves, start-of-turn grand strategy updates, and context resets (`msg.py memory`, `msg.py strategy`, `msg.py reset`, with loose guidance in [`guides/`](guides/)).
-> - [`./chat_watcher.py`](chat_watcher.py) (`python3 chat_watcher.py --help`): push live VASSAL chat to AI panes with per-harness delays, silent `[ACT]` narration filtering, and automatic `.his-gm-queue.json` draining. See [`../AGENTS.md`](../AGENTS.md).
+> - [`./his.py`](his.py) (`python3 his.py --help`): concise CLI over the bridge + [`board.py`](board.py) + `rules/map.json` + `rules/cards.json` + `rules/tables.json` (`status`, stateful `log`, accent-insensitive `space`, Rule 18.3/18.4 `refo` + `--zone` scan, Rule 13.2/16 `interceptors`, land/LOC `path`, `card`, `table`, `debaters`, `pool`, `piece`, `flip`, `move`, `spawn`, `prop`, `deal`, `transfer-random`, `purge-diplomacy`, `debate`, `winter-check`, `winter-cleanup`, `audit-cards`, `roll`, `chat`, `save`). Respects `--viewer` (defaults to `gm`).
+> - [`./msg.py`](msg.py) (`python3 msg.py --help`): initialize static `.his-session.json` and manage mutable `.his-runtime.json`, send lock-protected per-harness tmux messages via [`bridge_common.py`](bridge_common.py) (Codex auto-delay/retry + GM prompt-clobber queue), run direct AI-to-AI baton reactions (`msg.py react`) and 0-card-skipping baton handoffs (`msg.py next`), GM fan-out/fan-in polls (`msg.py poll`), and automate turn-numbered memory saves, start-of-turn grand strategy updates, and context resets (`msg.py memory`, `msg.py strategy`, `msg.py reset`, with loose guidance in [`guides/`](guides/)).
+> - [`./chat_watcher.py`](chat_watcher.py) (`python3 chat_watcher.py --help`): push live VASSAL chat to AI panes via [`bridge_common.py`](bridge_common.py) with per-harness delays, silent `[ACT]` narration filtering, and automatic `.his-gm-queue.json` draining. See [`../AGENTS.md`](../AGENTS.md).
 
 ---
 

@@ -126,9 +126,6 @@ def parse_card(svg_path: str, svg_bytes: bytes, bf_meta: dict | None) -> dict:
         if b == "D" and num >= 200:
             category = "Diplomacy"
             continue
-        if cp is None and b.isdigit() and int(b) <= 6 and not variant_2p:
-            cp = int(b)
-            continue
         if cp is None and b.isdigit() and int(b) <= 6:
             cp = int(b)
             continue
