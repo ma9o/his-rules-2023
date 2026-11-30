@@ -40,7 +40,7 @@ Usage:
   ./msg.py react --from Hapsburgs --trigger move --origin Brussels --dest Liege --leader --announce "Charles V -> Liege"
   ./msg.py next --from Hapsburgs "Built 1 merc in Vienna."
 
-  # 7. Turn-numbered memories, start-of-turn grand strategy & context reset (/clear, /new, agy /exit+relaunch)
+  # 7. Turn-numbered memories, start-of-turn grand strategy & context reset (claude /clear, codex/agy exit+relaunch)
   ./msg.py strategy --turn 1 --memory-dir .his-memories --summary "Turn 1 cards dealt"
   ./msg.py memory --turn 3 --memory-dir .his-memories --summary "Papacy 18, France 18..."
   ./msg.py reset --turn 4 --memory-dir .his-memories --poll-ready
@@ -52,6 +52,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -63,6 +64,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from bridge_common import (
     ALL_POWERS,
+    repo_root,
     DEFAULT_MEMORY_DIR,
     DEFAULT_SESSION_NAME,
     DEFAULT_URL,
@@ -72,10 +74,12 @@ from bridge_common import (
     file_lock,
     flush_gm_queue,
     get_pane_command,
+    get_pane_option,
     gm_queue_has_items,
     gm_queue_path_for,
     http_request_status,
     infer_harness_name,
+    is_tui_ready,
     load_session,
     normalize_panes,
     normalize_role,
@@ -642,6 +646,77 @@ def tag_tmux_panes(panes: Dict[str, str]) -> List[str]:
     return errors
 
 
+def detect_panes_harnesses(panes: Dict[str, str], existing: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    harnesses: Dict[str, str] = {}
+    if isinstance(existing, dict):
+        for k, v in existing.items():
+            r = normalize_role(str(k))
+            if r and isinstance(v, str) and v.strip().lower() in ("claude", "codex", "agy"):
+                harnesses[r] = v.strip().lower()
+    for role, target in panes.items():
+        if role == "GM":
+            continue
+        detected = infer_harness_name(get_pane_command(target))
+        if detected:
+            harnesses[role] = detected
+    return harnesses
+
+
+def resolve_saved_harness(
+    role: str,
+    target: str,
+    session: dict,
+    override: Optional[str] = None,
+) -> Optional[str]:
+    if override:
+        ov = override.strip().lower()
+        if ov in ("claude", "codex", "agy"):
+            return ov
+    raw_map = session.get("harnesses")
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            if normalize_role(str(k)) == role and isinstance(v, str):
+                cand = v.strip().lower()
+                if cand in ("claude", "codex", "agy"):
+                    return cand
+    label = get_pane_option(target, "@his_label")
+    m = re.search(r"\((claude|codex|agy)\)\s*$", label, re.IGNORECASE)
+    if m:
+        return m.group(1).lower()
+    return None
+
+
+def _relaunch_cmd_for_harness(harness: str, root_dir: str, args: argparse.Namespace) -> Optional[str]:
+    quoted_root = shlex.quote(root_dir)
+    if harness == "codex":
+        return f"cd {quoted_root} && {args.codex_cmd}"
+    if harness == "agy":
+        return f"cd {quoted_root} && {args.agy_cmd}"
+    if harness == "claude":
+        return f"cd {quoted_root} && {args.claude_cmd}"
+    return None
+
+
+def _exit_codex_pane_safely(target: str) -> None:
+    """
+    Exit Codex CLI back to its parent shell WITHOUT ever sending Ctrl-D (which would
+    close the tmux pane once zsh is active). Re-checks pane_current_command before
+    every keystroke.
+    """
+    if get_pane_command(target).lower() in SHELL_COMMANDS:
+        return
+    subprocess.run(["tmux", "send-keys", "-t", target, "C-u"], capture_output=True, text=True)
+    time.sleep(0.15)
+    if get_pane_command(target).lower() in SHELL_COMMANDS:
+        return
+    subprocess.run(["tmux", "send-keys", "-t", target, "C-c"], capture_output=True, text=True)
+    time.sleep(0.40)
+    if get_pane_command(target).lower() in SHELL_COMMANDS:
+        return
+    subprocess.run(["tmux", "send-keys", "-t", target, "C-c"], capture_output=True, text=True)
+    time.sleep(0.50)
+
+
 def expand_recipients(
     to_args: List[str],
     panes: Dict[str, str],
@@ -729,6 +804,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "savesDir": saves_dir,
         "memoryDir": memory_dir,
         "panes": panes,
+        "harnesses": detect_panes_harnesses(panes),
     }
     if args.human_name:
         session["humanName"] = args.human_name.strip()
@@ -766,6 +842,10 @@ def cmd_tag(args: argparse.Namespace) -> int:
         print(f"ERROR: No panes registered in {path}.", file=sys.stderr)
         return 2
     errors = tag_tmux_panes(panes)
+    updated_harnesses = detect_panes_harnesses(panes, session.get("harnesses"))
+    if updated_harnesses != (session.get("harnesses") or {}):
+        session["harnesses"] = updated_harnesses
+        atomic_write_json(path, session, prefix=".his-session.")
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -1052,13 +1132,15 @@ def cmd_reset(args: argparse.Namespace) -> int:
     session = load_session(path)
     runtime = load_runtime(path, session)
     panes = normalize_panes(session)
-    human_power = normalize_role(session.get("humanPower")) or "Human"
+    raw_human = normalize_role(session.get("humanPower"))
+    human_clause = f"Human plays {raw_human}" if raw_human else "6-AI game — no human player"
     mem_dir = effective_memory_dir(session, runtime, args.memory_dir)
     enter_delay = args.enter_delay
+    root_dir = repo_root()
 
     to_list = args.powers if args.powers else ["all"]
     recipients, err = expand_recipients(
-        to_list, panes, from_role="GM", human_power=normalize_role(session.get("humanPower")), include_human_in_all=False
+        to_list, panes, from_role="GM", human_power=raw_human, include_human_in_all=False
     )
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
@@ -1070,79 +1152,188 @@ def cmd_reset(args: argparse.Namespace) -> int:
             fresh_rt["memoryDir"] = mem_dir
             save_runtime_atomic(path, fresh_rt)
 
-    plan: List[Tuple[str, str, str, str]] = []
+    plan: List[Tuple[str, str, str, str, Optional[str]]] = []
     for role in recipients:
         target = panes[role]
         raw_cmd = get_pane_command(target)
-        harness = infer_harness_name(raw_cmd) or ("shell" if raw_cmd.lower() in SHELL_COMMANDS else "unknown")
-        plan.append((role, target, raw_cmd, harness))
+        live_harness = infer_harness_name(raw_cmd)
+        if live_harness:
+            state = live_harness
+            target_harness: Optional[str] = args.harness.strip().lower() if args.harness else live_harness
+        elif raw_cmd.lower() in SHELL_COMMANDS:
+            state = "shell"
+            target_harness = resolve_saved_harness(role, target, session, args.harness)
+        else:
+            state = "unknown"
+            target_harness = resolve_saved_harness(role, target, session, args.harness)
+        plan.append((role, target, raw_cmd, state, target_harness))
 
     print("Reset plan:")
-    for role, target, raw_cmd, harness in plan:
-        print(f"  {role:<11} ({target}) cmd={raw_cmd or '?'} -> harness={harness}")
+    for role, target, raw_cmd, state, target_harness in plan:
+        print(f"  {role:<11} ({target}) cmd={raw_cmd or '?'} -> state={state}, target={target_harness or '?'}")
 
     clear_deliveries: List[Tuple[str, str, str]] = []
-    agy_panes: List[Tuple[str, str]] = []
-    for role, target, raw_cmd, harness in plan:
-        if harness == "claude":
+    # (role, target, expected_harness, cmd_str, needs_shell_wait)
+    relaunch_panes: List[Tuple[str, str, str, str, bool]] = []
+    codex_exit_panes: List[Tuple[str, str]] = []
+    failed_roles: set[str] = set()
+
+    for role, target, raw_cmd, state, target_harness in plan:
+        if state == "claude" and target_harness == "claude":
             clear_deliveries.append((role, target, "/clear"))
-        elif harness == "codex":
-            clear_deliveries.append((role, target, "/new"))
-        elif harness == "agy":
+        elif state == "codex":
+            # Avoid `/new` in Codex CLI (newer versions auto-spawn git worktrees).
+            # Exit cleanly to shell (never C-d!) and relaunch directly in repo_root without worktrees.
+            launch_h = target_harness or "codex"
+            cmd_str = _relaunch_cmd_for_harness(launch_h, root_dir, args)
+            if not cmd_str:
+                print(f"ERROR: Unsupported harness '{launch_h}' for {role} ({target}).", file=sys.stderr)
+                failed_roles.add(role)
+                continue
+            codex_exit_panes.append((role, target))
+            relaunch_panes.append((role, target, launch_h, cmd_str, True))
+        elif state == "agy":
+            launch_h = target_harness or "agy"
+            cmd_str = _relaunch_cmd_for_harness(launch_h, root_dir, args)
+            if not cmd_str:
+                print(f"ERROR: Unsupported harness '{launch_h}' for {role} ({target}).", file=sys.stderr)
+                failed_roles.add(role)
+                continue
             clear_deliveries.append((role, target, "/exit"))
-            agy_panes.append((role, target))
-        elif harness == "shell":
-            agy_panes.append((role, target))
+            relaunch_panes.append((role, target, launch_h, cmd_str, True))
+        elif state == "shell":
+            if not target_harness:
+                print(
+                    f"ERROR: {role} ({target}) is at shell '{raw_cmd}' with unknown harness. "
+                    f"Pass --harness <claude|codex|agy> or record harnesses in {path}.",
+                    file=sys.stderr,
+                )
+                failed_roles.add(role)
+                continue
+            cmd_str = _relaunch_cmd_for_harness(target_harness, root_dir, args)
+            if not cmd_str:
+                print(f"ERROR: Unsupported harness '{target_harness}' for {role} ({target}).", file=sys.stderr)
+                failed_roles.add(role)
+                continue
+            relaunch_panes.append((role, target, target_harness, cmd_str, False))
         else:
-            print(f"WARN: Unrecognized harness '{raw_cmd}' on {role} ({target}); skipping reset.", file=sys.stderr)
+            print(f"ERROR: Unrecognized pane command '{raw_cmd}' on {role} ({target}); skipping reset.", file=sys.stderr)
+            failed_roles.add(role)
 
     if clear_deliveries:
         errs = deliver_tmux(clear_deliveries, enter_delay_sec=enter_delay, dry_run=args.dry_run)
         for e in errs:
             print(f"WARN: {e}", file=sys.stderr)
 
-    if agy_panes:
+    if codex_exit_panes:
         if args.dry_run:
-            for role, target in agy_panes:
-                print(f"[DRY-RUN] wait-for-shell & relaunch -> {role} ({target}): {args.agy_cmd}")
+            for role, target in codex_exit_panes:
+                print(f"[DRY-RUN] exit codex safely (C-u, guarded C-c x2; never C-d) -> {role} ({target})")
         else:
-            deadline = time.time() + 12.0
-            pending_shell = dict(agy_panes)
+            for _role, target in codex_exit_panes:
+                _exit_codex_pane_safely(target)
+
+    if relaunch_panes:
+        if args.dry_run:
+            for role, target, launch_h, cmd_str, needs_wait in relaunch_panes:
+                prefix = "wait-for-shell & " if needs_wait else ""
+                print(f"[DRY-RUN] {prefix}relaunch ({launch_h}) -> {role} ({target}): {cmd_str}")
+        else:
+            codex_targets = {role: target for role, target in codex_exit_panes}
+            pending_shell = {
+                role: target
+                for role, target, _h, _c, needs_wait in relaunch_panes
+                if needs_wait and get_pane_command(target).lower() not in SHELL_COMMANDS
+            }
+            start_wait = time.time()
+            deadline = start_wait + 15.0
+            retried_at: Dict[str, int] = {}
             while pending_shell and time.time() < deadline:
+                elapsed = time.time() - start_wait
                 for role in list(pending_shell.keys()):
-                    cmd_now = get_pane_command(pending_shell[role]).lower()
+                    target = pending_shell[role]
+                    cmd_now = get_pane_command(target).lower()
                     if cmd_now in SHELL_COMMANDS:
                         del pending_shell[role]
+                        continue
+                    # Gentle guarded retry for stuck codex panes (never C-d!)
+                    if role in codex_targets and elapsed >= 4.0 and retried_at.get(role, 0) < 1:
+                        retried_at[role] = 1
+                        subprocess.run(["tmux", "send-keys", "-t", target, "Escape"], capture_output=True, text=True)
+                        time.sleep(0.15)
+                        _exit_codex_pane_safely(target)
+                    elif role in codex_targets and elapsed >= 9.0 and retried_at.get(role, 0) < 2:
+                        retried_at[role] = 2
+                        _exit_codex_pane_safely(target)
                 if pending_shell:
                     time.sleep(0.4)
-            relaunch_deliveries = [(role, target, args.agy_cmd) for role, target in agy_panes]
-            errs = deliver_tmux(relaunch_deliveries, enter_delay_sec=enter_delay, dry_run=False)
-            for e in errs:
-                print(f"WARN: {e}", file=sys.stderr)
 
-            boot_deadline = time.time() + max(6.0, float(args.boot_wait))
-            pending_boot = dict(agy_panes)
-            while pending_boot and time.time() < boot_deadline:
-                for role in list(pending_boot.keys()):
-                    cmd_now = get_pane_command(pending_boot[role]).lower()
-                    if cmd_now and cmd_now not in SHELL_COMMANDS:
-                        del pending_boot[role]
-                if pending_boot:
-                    time.sleep(0.5)
+            ready_to_launch: List[Tuple[str, str, str, str]] = []
+            for role, target, launch_h, cmd_str, _needs_wait in relaunch_panes:
+                cmd_now = get_pane_command(target).lower()
+                if cmd_now not in SHELL_COMMANDS:
+                    print(
+                        f"ERROR: {role} ({target}) did not return to shell (still '{cmd_now}'); "
+                        "refusing to send shell command into running TUI.",
+                        file=sys.stderr,
+                    )
+                    failed_roles.add(role)
+                    continue
+                ready_to_launch.append((role, target, launch_h, cmd_str))
+
+            if ready_to_launch:
+                relaunch_deliveries = [(role, target, cmd_str) for role, target, _h, cmd_str in ready_to_launch]
+                errs = deliver_tmux(relaunch_deliveries, enter_delay_sec=0.15, dry_run=False)
+                for e in errs:
+                    print(f"WARN: {e}", file=sys.stderr)
+
+                boot_wait = max(12.0, float(args.boot_wait))
+                boot_deadline = time.time() + boot_wait
+                pending_boot = {role: (target, launch_h) for role, target, launch_h, _c in ready_to_launch}
+                while pending_boot and time.time() < boot_deadline:
+                    for role in list(pending_boot.keys()):
+                        target, launch_h = pending_boot[role]
+                        if is_tui_ready(target, launch_h):
+                            del pending_boot[role]
+                    if pending_boot:
+                        time.sleep(0.6)
+
+                for role, (target, launch_h) in pending_boot.items():
+                    cmd_now = get_pane_command(target)
+                    print(
+                        f"ERROR: {role} ({target}) did not finish booting {launch_h} TUI within "
+                        f"{boot_wait:.0f}s (cmd='{cmd_now}'); skipping brief.",
+                        file=sys.stderr,
+                    )
+                    failed_roles.add(role)
+
+                # Brief settle time after TUI prompt renders so bracketed paste is active
+                if len(pending_boot) < len(ready_to_launch):
+                    time.sleep(1.5)
 
     if not args.dry_run:
-        if args.wait > 0:
+        if clear_deliveries and args.wait > 0:
             time.sleep(args.wait)
         tag_errs = tag_tmux_panes(panes)
         for e in tag_errs:
             print(f"WARN: {e}", file=sys.stderr)
+        updated_harnesses = detect_panes_harnesses(panes, session.get("harnesses"))
+        if updated_harnesses != (session.get("harnesses") or {}):
+            session["harnesses"] = updated_harnesses
+            atomic_write_json(path, session, prefix=".his-session.")
 
     if args.no_brief:
+        if failed_roles:
+            print(f"Reset finished with failures: {', '.join(sorted(failed_roles))}.", file=sys.stderr)
+            return 1
         print("Reset complete (--no-brief set; skipped re-briefing).")
         return 0
 
     brief_deliveries: List[Tuple[str, str, str]] = []
-    for role, target, _raw_cmd, _harness in plan:
+    briefed_roles: List[str] = []
+    for role, target, _raw_cmd, _state, _target_h in plan:
+        if role in failed_roles:
+            continue
         guide = STRATEGY_GUIDES.get(role, "player-aids/strategy/")
         if mem_dir:
             if args.turn is not None and args.turn <= 1:
@@ -1157,15 +1348,20 @@ def cmd_reset(args: argparse.Namespace) -> int:
         turn_label = f"Turn {args.turn}" if args.turn is not None else "Fresh context"
         extra = f" {sanitize_single_line(args.note)}" if args.note else ""
         brief = (
-            f"{turn_label} context brief: You play {role} (Human plays {human_power}). "
+            f"{turn_label} context brief: You play {role} ({human_clause}). "
             f"{mem_clause}AGENTS.md, vassal-bridge/README.md, the Rule Book (README.md -> rules/ & rules/tables.md), "
             f"and player-aids/README.md (common pitfalls) plus ALL power strategy guides in player-aids/strategy/ "
             f"(starting with {guide}, plus rivals' guides to anticipate and counter their strategies); "
             f"inspect your live hand (/api/hand?side={role}&viewer={role}) and board state "
             f"(/api/state?viewer={role} or `python3 vassal-bridge/his.py status --viewer {role}`).{extra} "
-            f"Reply `[READY] {role} ready` to GM via msg.py and wait for your cue."
+            f"Reply to GM via `python3 vassal-bridge/msg.py --from {role} --to GM \"[READY] {role} ready\"` and wait for your cue."
         )
         brief_deliveries.append((role, target, f"[GM] {brief}"))
+        briefed_roles.append(role)
+
+    if not brief_deliveries:
+        print("ERROR: No panes were ready to receive a brief.", file=sys.stderr)
+        return 1
 
     if args.poll_ready and not args.dry_run:
         with runtime_lock(path):
@@ -1175,7 +1371,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
                 kind="poll",
                 owner="GM",
                 label=f"Turn {args.turn} ready" if args.turn is not None else "Context reset ready",
-                order=recipients,
+                order=briefed_roles,
                 timeout_sec=DEFAULT_POLL_TIMEOUT_SEC,
                 mask_secret_passes=False,
                 interrupt_on_action=False,
@@ -1187,7 +1383,14 @@ def cmd_reset(args: argparse.Namespace) -> int:
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    print(f"Reset and re-briefed {len(brief_deliveries)} power(s): {', '.join(recipients)}.")
+    if failed_roles:
+        print(
+            f"Reset and re-briefed {len(briefed_roles)} power(s): {', '.join(briefed_roles)} "
+            f"(FAILED: {', '.join(sorted(failed_roles))}).",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Reset and re-briefed {len(briefed_roles)} power(s): {', '.join(briefed_roles)}.")
     return 0
 
 
@@ -1805,7 +2008,7 @@ def build_parser() -> argparse.ArgumentParser:
     # reset
     p_reset = sub.add_parser(
         "reset",
-        help="Wipe/relaunch Power AI panes per harness (/clear, /new, agy /exit+relaunch), re-tag, and re-brief.",
+        help="Wipe/relaunch Power AI panes per harness (claude /clear, codex/agy exit+relaunch), re-tag, and re-brief.",
     )
     p_reset.add_argument("--config", default=None, help=f"Path to session JSON (default: {DEFAULT_SESSION_NAME})")
     p_reset.add_argument("--turn", type=int, default=None, help="Upcoming turn number for the fresh context brief")
@@ -1815,9 +2018,21 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Directory containing <Power>/strategy.md and <Power>/turn-*.md (default: manifest memoryDir or {DEFAULT_MEMORY_DIR})",
     )
     p_reset.add_argument("--powers", action="append", default=[], help="Subset of powers to reset (default: all AI powers)")
+    p_reset.add_argument(
+        "--harness",
+        choices=["claude", "codex", "agy"],
+        default=None,
+        help="Explicit harness override when relaunching shell panes without a saved harness.",
+    )
     p_reset.add_argument("--agy-cmd", default="agy", help="Command used to relaunch agy panes (default: agy)")
-    p_reset.add_argument("--wait", type=float, default=5.0, help="Seconds to wait after reset before sending re-briefs (default: 5)")
-    p_reset.add_argument("--boot-wait", type=float, default=12.0, help="Max seconds to wait for relaunched agy panes to boot")
+    p_reset.add_argument("--codex-cmd", default="codex", help="Command used to relaunch codex panes without worktrees (default: codex)")
+    p_reset.add_argument(
+        "--claude-cmd",
+        default="claude --dangerously-skip-permissions",
+        help="Command used to relaunch claude panes from shell (default: claude --dangerously-skip-permissions)",
+    )
+    p_reset.add_argument("--wait", type=float, default=5.0, help="Seconds to wait after /clear before sending re-briefs (default: 5)")
+    p_reset.add_argument("--boot-wait", type=float, default=25.0, help="Max seconds to wait for relaunched TUIs to render their prompt (default: 25)")
     p_reset.add_argument("--note", default="", help="Optional extra sentence appended to the fresh brief")
     p_reset.add_argument("--no-brief", action="store_true", help="Only reset & re-tag panes without sending re-briefs")
     p_reset.add_argument("--poll-ready", action="store_true", help="Open a poll to collect [READY] replies into one GM wakeup")

@@ -80,7 +80,7 @@ CANONICAL_POWERS: Dict[str, str] = {
 
 SHELL_COMMANDS: Set[str] = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
 HARNESS_ENTER_DELAYS: Dict[str, float] = {
-    "codex": 0.60,
+    "codex": 0.80,
     "claude": 0.20,
     "agy": 0.15,
 }
@@ -92,6 +92,11 @@ PROMPT_PLACEHOLDER_PREFIXES: Tuple[str, ...] = (
     "message ",
     "enter ",
     "what ",
+    "improve ",
+    "explain ",
+    "write ",
+    "find ",
+    "run ",
 )
 
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -386,6 +391,55 @@ def get_pane_command(target: str) -> str:
     return proc.stdout.strip()
 
 
+def get_pane_option(target: str, option: str) -> str:
+    proc = subprocess.run(
+        ["tmux", "show-options", "-p", "-v", "-t", target, option],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def is_tui_ready(target: str, harness: str) -> bool:
+    """
+    Return True once `target` is running `harness` (not a shell) AND its interactive
+    TUI prompt + footer have finished rendering in the pane.
+    """
+    raw_cmd = get_pane_command(target)
+    if not raw_cmd or raw_cmd.lower() in SHELL_COMMANDS:
+        return False
+    detected = infer_harness_name(raw_cmd)
+    if detected and detected != harness:
+        return False
+    proc = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-t", target],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return False
+    lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
+    text_low = proc.stdout.lower()
+    if harness == "codex":
+        has_prompt = any(re.match(r"^\s*›(\s|$)", ln) for ln in lines)
+        has_chrome = any(
+            tok in text_low
+            for tok in ("context left", "100% left", "? for shortcuts", "openai codex", "gpt-", "weekly limit")
+        )
+        return has_prompt and has_chrome
+    if harness == "agy":
+        has_prompt = any(re.match(r"^\s*>(\s|$)", ln) for ln in lines)
+        has_chrome = any(tok in text_low for tok in ("? for shortcuts", "accept-edits", "gemini"))
+        return has_prompt and has_chrome
+    if harness == "claude":
+        has_prompt = any(re.match(r"^\s*❯(\s|$)", ln) for ln in lines)
+        has_chrome = any(tok in text_low for tok in ("bypass permissions", "? for shortcuts", "shift+tab", "claude"))
+        return has_prompt and has_chrome
+    return True
+
+
 def infer_harness_name(pane_cmd: str) -> Optional[str]:
     cmd = pane_cmd.strip().lower()
     if not cmd:
@@ -416,10 +470,40 @@ def resolve_enter_delay(
     return 0.15, harness
 
 
+PROMPT_FOOTER_MARKERS: Tuple[str, ...] = (
+    "← for agents",
+    "? for shortcuts",
+    "weekly limit:",
+    "context left",
+    "bypass permissions",
+    "shift+tab",
+    "ctrl+",
+    "esc to ",
+    "warning ·",
+    "warnings ·",
+    "gpt-",
+    "claude ",
+    "gemini ",
+)
+
+
+def _is_prompt_footer_line(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return True
+    low = s.lower()
+    if any(tok in low for tok in PROMPT_FOOTER_MARKERS):
+        return True
+    if re.match(r"^[─━═\-]{6,}$", s):
+        return True
+    return False
+
+
 def extract_pane_prompt_draft(target: str) -> Optional[str]:
     """
     Inspect the bottom lines of an interactive CLI pane (agy / claude / codex) to detect
-    unsent text currently typed at the prompt. Returns the draft text if non-empty, else None.
+    unsent text currently typed at the prompt (including multi-line wrapped prompts).
+    Returns the combined draft text if non-empty, else None.
     """
     proc = subprocess.run(
         ["tmux", "capture-pane", "-p", "-t", target],
@@ -428,26 +512,36 @@ def extract_pane_prompt_draft(target: str) -> Optional[str]:
     )
     if proc.returncode != 0:
         return None
-    non_empty = [ln.rstrip() for ln in proc.stdout.splitlines() if ln.strip()]
-    tail = non_empty[-10:]
+    raw_lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
+    # Strip trailing empty lines and examine the bottom slice of the pane.
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    tail = raw_lines[-24:]
     prompt_idx = -1
-    prompt_rest = ""
+    first_rest = ""
     for i in range(len(tail) - 1, -1, -1):
         m = re.match(r"^\s*[>❯›]\s?(.*)$", tail[i])
         if m:
             prompt_idx = i
-            prompt_rest = m.group(1).strip()
+            first_rest = m.group(1).strip()
             break
     if prompt_idx == -1:
         return None
-    if len(tail[prompt_idx + 1 :]) > 5:
+    parts: List[str] = [first_rest] if first_rest else []
+    for ln in tail[prompt_idx + 1 :]:
+        if not ln.strip():
+            # Blank line separates wrapped prompt input from status footer in Codex/Claude/agy
+            break
+        if _is_prompt_footer_line(ln):
+            break
+        parts.append(ln.strip())
+    draft = " ".join(p for p in parts if p).strip()
+    if not draft:
         return None
-    if not prompt_rest:
-        return None
-    low = prompt_rest.lower()
+    low = draft.lower()
     if any(low.startswith(pref) for pref in PROMPT_PLACEHOLDER_PREFIXES):
         return None
-    return prompt_rest
+    return draft
 
 
 def gm_queue_has_items(qpath: str) -> bool:
@@ -495,6 +589,47 @@ def drain_gm_queue(qpath: str) -> List[str]:
         return [str(x.get("payload", "")).strip() for x in items if isinstance(x, dict) and x.get("payload")]
 
 
+def _send_text_to_tmux(target: str, clean: str, harness: Optional[str]) -> Optional[str]:
+    """
+    Deliver single-line literal text to a tmux pane.
+    For Codex (or long TUI payloads >120 chars, excluding short slash commands and raw shells),
+    use tmux bracketed paste (`load-buffer` + `paste-buffer -p -d`) so TUI input buffers never
+    drop or truncate rapid keystrokes.
+    """
+    use_paste = (
+        (not clean.startswith("/"))
+        and (harness == "codex" or (harness is not None and len(clean) > 120))
+    )
+    if use_paste:
+        buf_name = f"his_msg_{os.getpid()}_{int(time.time() * 1000) % 1000000}"
+        load_proc = subprocess.run(
+            ["tmux", "load-buffer", "-b", buf_name, "-"],
+            input=clean,
+            capture_output=True,
+            text=True,
+        )
+        if load_proc.returncode != 0:
+            return load_proc.stderr.strip() or "load-buffer failed"
+        paste_proc = subprocess.run(
+            ["tmux", "paste-buffer", "-p", "-d", "-b", buf_name, "-t", target],
+            capture_output=True,
+            text=True,
+        )
+        if paste_proc.returncode != 0:
+            subprocess.run(["tmux", "delete-buffer", "-b", buf_name], capture_output=True, text=True)
+            return paste_proc.stderr.strip() or "paste-buffer failed"
+        return None
+
+    proc = subprocess.run(
+        ["tmux", "send-keys", "-t", target, "-l", "--", clean],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return proc.stderr.strip() or "send-keys failed"
+    return None
+
+
 def _send_locked_deliveries(
     deliveries: List[Tuple[str, str, str]],
     enter_delay_sec: Optional[float],
@@ -506,13 +641,9 @@ def _send_locked_deliveries(
     sent: List[Tuple[str, str, str, float, Optional[str]]] = []
     for label, target, clean in deliveries:
         delay, harness = resolve_enter_delay(target, enter_delay_sec)
-        proc = subprocess.run(
-            ["tmux", "send-keys", "-t", target, "-l", "--", clean],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            errors.append(f"Failed sending text to {label} ({target}): {proc.stderr.strip()}")
+        err = _send_text_to_tmux(target, clean, harness)
+        if err:
+            errors.append(f"Failed sending text to {label} ({target}): {err}")
         else:
             sent.append((label, target, clean, delay, harness))
 
@@ -537,14 +668,22 @@ def _send_locked_deliveries(
                 codex_sent.append((label, target, clean))
 
     if codex_sent:
-        time.sleep(0.45)
-        for label, target, clean in codex_sent:
-            draft = extract_pane_prompt_draft(target)
-            probe = clean[:24].lower()
-            tail_probe = clean[-20:].lower()
-            if draft and (probe in draft.lower() or tail_probe in draft.lower()):
-                subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
-                time.sleep(0.1)
+        for _attempt in range(3):
+            time.sleep(0.60)
+            still_pending: List[Tuple[str, str, str]] = []
+            for label, target, clean in codex_sent:
+                draft = extract_pane_prompt_draft(target)
+                if not draft:
+                    continue
+                dlow = draft.lower()
+                probe = clean[:24].lower()
+                tail_probe = clean[-24:].lower()
+                if probe in dlow or tail_probe in dlow or "[pasted content" in dlow:
+                    subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
+                    still_pending.append((label, target, clean))
+            codex_sent = still_pending
+            if not codex_sent:
+                break
 
     if sent:
         time.sleep(0.05)
