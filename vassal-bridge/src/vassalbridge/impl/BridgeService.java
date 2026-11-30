@@ -148,6 +148,8 @@ public final class BridgeService {
           return MiniHttpServer.Response.ok(getLog(req));
         case "/api/log/wait":
           return MiniHttpServer.Response.ok(waitForLog(req));
+        case "/api/dialogs":
+          return MiniHttpServer.Response.ok(runOnEdt(this::getDialogs));
         default:
           return MiniHttpServer.Response.error(404, "Unknown GET endpoint: " + path);
       }
@@ -192,6 +194,8 @@ public final class BridgeService {
           return MiniHttpServer.Response.ok(runOnEdt(() -> saveGame(body)));
         case "/api/game/load":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> loadGame(body)));
+        case "/api/dialogs/respond":
+          return MiniHttpServer.Response.ok(runOnEdt(() -> respondToDialog(body)));
         case "/api/batch":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> executeBatch(body)));
         case "/api/bridge/reload":
@@ -1815,6 +1819,265 @@ public final class BridgeService {
     out.put("gameStarted", gm.getGameState().isGameStarted());
     out.put("seatedSide", getSeatedSide());
     out.put("turn", readTurnInfo());
+    return out;
+  }
+
+  private void collectDialogWidgets(
+      java.awt.Component comp,
+      List<String> texts,
+      List<javax.swing.AbstractButton> buttons,
+      List<javax.swing.JComboBox<?>> combos,
+      List<javax.swing.text.JTextComponent> inputs) {
+    if (comp == null || !comp.isVisible()) return;
+    if (comp instanceof javax.swing.JLabel) {
+      String t = ((javax.swing.JLabel) comp).getText();
+      if (!PieceSerializer.isBlank(t)) {
+        String plain = t.replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+        if (!plain.isEmpty()) texts.add(plain);
+      }
+    } else if (comp instanceof javax.swing.AbstractButton) {
+      buttons.add((javax.swing.AbstractButton) comp);
+    } else if (comp instanceof javax.swing.JComboBox<?>) {
+      combos.add((javax.swing.JComboBox<?>) comp);
+    } else if (comp instanceof javax.swing.text.JTextComponent) {
+      javax.swing.text.JTextComponent tc = (javax.swing.text.JTextComponent) comp;
+      inputs.add(tc);
+      String t = tc.getText();
+      if (!PieceSerializer.isBlank(t)) texts.add(t.trim());
+    }
+    if (comp instanceof java.awt.Container) {
+      for (java.awt.Component child : ((java.awt.Container) comp).getComponents()) {
+        collectDialogWidgets(child, texts, buttons, combos, inputs);
+      }
+    }
+  }
+
+  private java.util.Map<String, Object> getDialogs() {
+    List<java.util.Map<String, Object>> dialogs = new ArrayList<>();
+    for (java.awt.Window w : java.awt.Window.getWindows()) {
+      if (!(w instanceof javax.swing.JDialog) || !w.isShowing()) continue;
+      javax.swing.JDialog d = (javax.swing.JDialog) w;
+      List<String> texts = new ArrayList<>();
+      List<javax.swing.AbstractButton> buttons = new ArrayList<>();
+      List<javax.swing.JComboBox<?>> combos = new ArrayList<>();
+      List<javax.swing.text.JTextComponent> inputs = new ArrayList<>();
+      collectDialogWidgets(d, texts, buttons, combos, inputs);
+
+      List<String> btnLabels = new ArrayList<>();
+      for (javax.swing.AbstractButton b : buttons) {
+        if (!b.isEnabled()) continue;
+        String lbl = b.getText();
+        if (!PieceSerializer.isBlank(lbl)) btnLabels.add(lbl.trim());
+      }
+      List<java.util.Map<String, Object>> comboInfo = new ArrayList<>();
+      for (javax.swing.JComboBox<?> cb : combos) {
+        java.util.Map<String, Object> ci = new LinkedHashMap<>();
+        List<String> items = new ArrayList<>();
+        for (int i = 0; i < cb.getItemCount(); i++) {
+          Object item = cb.getItemAt(i);
+          items.add(item == null ? "" : String.valueOf(item));
+        }
+        ci.put("items", items);
+        Object sel = cb.getSelectedItem();
+        ci.put("selected", sel == null ? null : String.valueOf(sel));
+        comboInfo.add(ci);
+      }
+
+      java.util.Map<String, Object> info = new LinkedHashMap<>();
+      info.put("title", d.getTitle());
+      info.put("modal", d.isModal());
+      info.put("texts", texts);
+      info.put("buttons", btnLabels);
+      if (!comboInfo.isEmpty()) info.put("combos", comboInfo);
+      info.put("inputCount", inputs.size());
+      dialogs.add(info);
+    }
+    java.util.Map<String, Object> out = new LinkedHashMap<>();
+    out.put("ok", true);
+    out.put("count", dialogs.size());
+    out.put("dialogs", dialogs);
+    return out;
+  }
+
+  private javax.swing.JOptionPane findOptionPane(java.awt.Component comp) {
+    if (comp == null) return null;
+    if (comp instanceof javax.swing.JOptionPane) return (javax.swing.JOptionPane) comp;
+    if (comp instanceof java.awt.Container) {
+      for (java.awt.Component child : ((java.awt.Container) comp).getComponents()) {
+        javax.swing.JOptionPane found = findOptionPane(child);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  private java.util.Map<String, Object> respondToDialog(java.util.Map<String, Object> body) throws Exception {
+    String titleFilter = str(body, "title");
+    String buttonReq = str(body, "button");
+    String selectReq = str(body, "select");
+    String textReq = str(body, "text");
+    boolean dismiss = bool(body, "dismiss", false);
+
+    List<javax.swing.JDialog> modalMatches = new ArrayList<>();
+    List<javax.swing.JDialog> otherMatches = new ArrayList<>();
+    for (java.awt.Window w : java.awt.Window.getWindows()) {
+      if (!(w instanceof javax.swing.JDialog) || !w.isShowing()) continue;
+      javax.swing.JDialog d = (javax.swing.JDialog) w;
+      if (!PieceSerializer.isBlank(titleFilter)) {
+        String dt = d.getTitle() == null ? "" : d.getTitle();
+        if (!dt.toLowerCase(java.util.Locale.ROOT).contains(titleFilter.trim().toLowerCase(java.util.Locale.ROOT))) {
+          continue;
+        }
+      }
+      if (d.isModal()) modalMatches.add(d);
+      else otherMatches.add(d);
+    }
+    List<javax.swing.JDialog> matching = !modalMatches.isEmpty() ? modalMatches : otherMatches;
+    if (matching.isEmpty()) {
+      throw new HttpException(404, "No showing JDialog found" + (PieceSerializer.isBlank(titleFilter) ? "" : " matching title '" + titleFilter + "'"));
+    }
+    javax.swing.JDialog target = matching.get(matching.size() - 1);
+
+    List<String> texts = new ArrayList<>();
+    List<javax.swing.AbstractButton> buttons = new ArrayList<>();
+    List<javax.swing.JComboBox<?>> combos = new ArrayList<>();
+    List<javax.swing.text.JTextComponent> inputs = new ArrayList<>();
+    collectDialogWidgets(target, texts, buttons, combos, inputs);
+
+    Object selectedObj = null;
+    String selectedItem = null;
+    if (!PieceSerializer.isBlank(selectReq)) {
+      String want = selectReq.trim().toLowerCase(java.util.Locale.ROOT);
+      outer:
+      for (javax.swing.JComboBox<?> cb : combos) {
+        for (int i = 0; i < cb.getItemCount(); i++) {
+          Object raw = cb.getItemAt(i);
+          String s = String.valueOf(raw);
+          if (s.trim().equalsIgnoreCase(want)) {
+            cb.setSelectedIndex(i);
+            selectedObj = raw;
+            selectedItem = s;
+            break outer;
+          }
+        }
+      }
+      if (selectedItem == null) {
+        outer2:
+        for (javax.swing.JComboBox<?> cb : combos) {
+          for (int i = 0; i < cb.getItemCount(); i++) {
+            Object raw = cb.getItemAt(i);
+            String s = String.valueOf(raw);
+            if (s.toLowerCase(java.util.Locale.ROOT).contains(want)) {
+              cb.setSelectedIndex(i);
+              selectedObj = raw;
+              selectedItem = s;
+              break outer2;
+            }
+          }
+        }
+      }
+      if (selectedItem == null) {
+        throw new HttpException(400, "No combo option matched select='" + selectReq + "'");
+      }
+    } else if (!combos.isEmpty()) {
+      selectedObj = combos.get(0).getSelectedItem();
+      if (selectedObj != null) selectedItem = String.valueOf(selectedObj);
+    }
+
+    if (textReq != null) {
+      for (javax.swing.text.JTextComponent tc : inputs) {
+        if (tc.isEditable() && tc.isEnabled()) {
+          tc.setText(textReq);
+          break;
+        }
+      }
+    }
+
+    javax.swing.AbstractButton chosenBtn = null;
+    if (!PieceSerializer.isBlank(buttonReq)) {
+      String wantBtn = buttonReq.trim();
+      for (javax.swing.AbstractButton b : buttons) {
+        if (b.isEnabled() && b.getText() != null && b.getText().trim().equalsIgnoreCase(wantBtn)) {
+          chosenBtn = b;
+          break;
+        }
+      }
+      if (chosenBtn == null) {
+        String low = wantBtn.toLowerCase(java.util.Locale.ROOT);
+        for (javax.swing.AbstractButton b : buttons) {
+          if (b.isEnabled() && b.getText() != null && b.getText().toLowerCase(java.util.Locale.ROOT).contains(low)) {
+            chosenBtn = b;
+            break;
+          }
+        }
+      }
+      if (chosenBtn == null) {
+        List<String> avail = new ArrayList<>();
+        for (javax.swing.AbstractButton b : buttons) {
+          if (b.isEnabled() && !PieceSerializer.isBlank(b.getText())) avail.add(b.getText().trim());
+        }
+        throw new HttpException(400, "No button matched '" + buttonReq + "'. Available: " + avail);
+      }
+    }
+
+    final javax.swing.JOptionPane optionPane = findOptionPane(target);
+    java.util.Map<String, Object> out = new LinkedHashMap<>();
+    out.put("ok", true);
+    out.put("title", target.getTitle());
+    if (selectedItem != null) out.put("selected", selectedItem);
+    out.put("isOptionPane", optionPane != null);
+
+    if (chosenBtn != null) {
+      final javax.swing.AbstractButton btnToClick = chosenBtn;
+      final String btnText = btnToClick.getText() == null ? "" : btnToClick.getText().trim();
+      final Object inputVal = textReq != null ? textReq : selectedObj;
+      out.put("clickedButton", btnText);
+      SwingUtilities.invokeLater(() -> {
+        if (optionPane != null) {
+          if (inputVal != null) {
+            optionPane.setInputValue(inputVal);
+          }
+          String low = btnText.toLowerCase(java.util.Locale.ROOT);
+          Object optVal = null;
+          Object[] opts = optionPane.getOptions();
+          if (opts != null) {
+            for (Object o : opts) {
+              if (o != null && String.valueOf(o).trim().equalsIgnoreCase(btnText)) {
+                optVal = o;
+                break;
+              }
+            }
+          }
+          if (optVal == null) {
+            if ("ok".equals(low) || "yes".equals(low)) optVal = javax.swing.JOptionPane.OK_OPTION;
+            else if ("no".equals(low)) optVal = javax.swing.JOptionPane.NO_OPTION;
+            else if ("cancel".equals(low)) optVal = javax.swing.JOptionPane.CANCEL_OPTION;
+          }
+          if (optVal != null) {
+            optionPane.setValue(optVal);
+          } else {
+            btnToClick.doClick(0);
+          }
+        } else {
+          btnToClick.doClick(0);
+        }
+        if (target.isShowing()) {
+          target.setVisible(false);
+          target.dispose();
+        }
+      });
+    } else if (dismiss) {
+      out.put("dismissed", true);
+      SwingUtilities.invokeLater(() -> {
+        if (optionPane != null) {
+          optionPane.setValue(javax.swing.JOptionPane.CLOSED_OPTION);
+        }
+        target.setVisible(false);
+        target.dispose();
+      });
+    } else {
+      throw new HttpException(400, "Provide 'button' (e.g. 'No' or 'OK') or 'dismiss': true");
+    }
     return out;
   }
 
