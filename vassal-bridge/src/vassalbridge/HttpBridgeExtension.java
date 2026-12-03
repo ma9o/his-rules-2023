@@ -44,7 +44,6 @@ import java.util.zip.ZipInputStream;
  */
 public final class HttpBridgeExtension extends AbstractBuildable implements GameComponent {
   public static final String PORT_ATTR = "port";
-  public static final String LOCK_HUMAN_HAND_ATTR = "lockHumanHand";
   public static final int DEFAULT_PORT = 18421;
 
   private static final String IMPL_PREFIX = "impl/";
@@ -52,7 +51,6 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
   private static final String BOOTSTRAP_ENTRY = IMPL_PREFIX + BOOTSTRAP_CLASS.replace('.', '/') + ".class";
 
   private int configuredPort = DEFAULT_PORT;
-  private boolean configuredLockHumanHand = true;
 
   private final Object reloadLock = new Object();
   private final ConcurrentHashMap<String, Object> sharedState = new ConcurrentHashMap<>();
@@ -63,7 +61,6 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
   private volatile File watchedVmdx;
   private volatile long watchedMtime;
   private volatile int boundPort;
-  private volatile boolean effectiveLockHumanHand;
 
   private ServerSocket serverSocket;
   private ExecutorService pool;
@@ -107,7 +104,7 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
 
   @Override
   public String[] getAttributeNames() {
-    return new String[] { PORT_ATTR, LOCK_HUMAN_HAND_ATTR };
+    return new String[] { PORT_ATTR };
   }
 
   @Override
@@ -116,15 +113,12 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
       try {
         configuredPort = Integer.parseInt(String.valueOf(value).trim());
       } catch (NumberFormatException ignored) {}
-    } else if (LOCK_HUMAN_HAND_ATTR.equals(key) && value != null) {
-      configuredLockHumanHand = Boolean.parseBoolean(String.valueOf(value).trim());
     }
   }
 
   @Override
   public String getAttributeValueString(String key) {
     if (PORT_ATTR.equals(key)) return String.valueOf(configuredPort);
-    if (LOCK_HUMAN_HAND_ATTR.equals(key)) return String.valueOf(configuredLockHumanHand);
     return null;
   }
 
@@ -135,7 +129,6 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
     sharedState.put("reloadCount", reloadCount);
 
     int port = resolvePort();
-    effectiveLockHumanHand = resolveLockHumanHand();
 
     try {
       startServer(port);
@@ -148,7 +141,7 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
       File vmdx = discoverVmdxFile(gm);
       Map<String, Object> info = reloadFrom(vmdx, false);
       announce(gm, "* HTTP Bridge v" + info.get("bridgeVersion") + " listening on http://127.0.0.1:" + boundPort +
-        " (lockHumanHand=" + effectiveLockHumanHand + ", hotReloadable=true)");
+        " (hotReloadable=true)");
     } catch (Throwable t) {
       announce(gm, "* HTTP Bridge failed to load implementation: " + t.getMessage());
     }
@@ -273,10 +266,10 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
   private Hooks instantiateImpl(ClassLoader loader) {
     try {
       Class<?> cls = loader.loadClass(BOOTSTRAP_CLASS);
-      Method create = cls.getMethod("create", int.class, boolean.class, Map.class, Function.class);
+      Method create = cls.getMethod("create", int.class, Map.class, Function.class);
       Function<String, Map<String, Object>> reloadFn = this::reload;
       Map<String, Object> map = (Map<String, Object>) create.invoke(
-        null, boundPort, effectiveLockHumanHand, sharedState, reloadFn);
+        null, boundPort, sharedState, reloadFn);
       return new Hooks(map);
     } catch (InvocationTargetException ite) {
       Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
@@ -425,17 +418,5 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
       } catch (NumberFormatException ignored) {}
     }
     return configuredPort;
-  }
-
-  private boolean resolveLockHumanHand() {
-    String env = System.getenv("VASSAL_BRIDGE_LOCK_HUMAN_HAND");
-    if (env != null && !env.trim().isEmpty()) {
-      return Boolean.parseBoolean(env.trim());
-    }
-    String sys = System.getProperty("vassal.bridge.lockHumanHand");
-    if (sys != null && !sys.trim().isEmpty()) {
-      return Boolean.parseBoolean(sys.trim());
-    }
-    return configuredLockHumanHand;
   }
 }

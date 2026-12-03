@@ -17,7 +17,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -97,14 +96,10 @@ public final class HisCardRules {
 
   /**
    * Fog-of-war-safe server-side Response/Combat card gate for `./his react`.
-   * Inspects ONLY non-locked AI hands internally and returns ONLY side names that hold at least
-   * one trigger-matching card — never card names, IDs, or counts, and NEVER inspects the human hand.
+   * Inspects PlayerHand maps internally and returns ONLY side names that hold at least
+   * one trigger-matching card — never card names, IDs, or counts.
    */
-  public static Map<String, Object> checkReactionEligibility(
-      Map<String, Object> body,
-      boolean lockHumanHand,
-      String seatedSide,
-      Predicate<VASSAL.build.module.Map> humanLockedPrivateMap) {
+  public static Map<String, Object> checkReactionEligibility(Map<String, Object> body) {
     String trigger = PieceSerializer.normalizeKey(Json.str(body, "trigger"));
     if (PieceSerializer.isBlank(trigger)) {
       throw new HttpException(400, "Provide 'trigger' (move, charles_transfer, piracy, naval_move, "
@@ -172,17 +167,11 @@ public final class HisCardRules {
     boolean lutherAlive = isLutherAlive();
 
     List<String> eligibleSides = new ArrayList<>();
-    boolean humanSkipped = false;
 
     for (VASSAL.build.module.Map m : DestinationResolver.getAllMaps()) {
       if (!(m instanceof PlayerHand)) continue;
       String handSide = DestinationResolver.resolveHandSide(m);
       if (handSide == null) continue;
-      if (humanLockedPrivateMap.test(m)
-          || (lockHumanHand && seatedSide != null && seatedSide.equalsIgnoreCase(handSide))) {
-        humanSkipped = true;
-        continue;
-      }
       if (!onlySides.isEmpty() && !PieceSerializer.containsIgnoreCase(onlySides, handSide)) continue;
 
       Set<String> mutedCards = excludedCardsBySide.get(handSide.toLowerCase(Locale.ROOT));
@@ -221,7 +210,6 @@ public final class HisCardRules {
     out.put("ok", true);
     out.put("trigger", trigger);
     out.put("eligibleSides", eligibleSides);
-    out.put("humanSkipped", humanSkipped);
     return out;
   }
 

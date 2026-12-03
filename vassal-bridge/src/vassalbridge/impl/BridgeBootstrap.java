@@ -21,11 +21,10 @@ public final class BridgeBootstrap {
 
   public static Map<String, Object> create(
       int port,
-      boolean lockHumanHand,
       Map<String, Object> sharedState,
       Function<String, Map<String, Object>> reloader) {
     ChatLogMonitor logMonitor = new ChatLogMonitor(sharedState);
-    BridgeService service = new BridgeService(logMonitor, port, lockHumanHand, sharedState, reloader);
+    BridgeService service = new BridgeService(logMonitor, port, sharedState, reloader);
     MiniHttpServer http = new MiniHttpServer(service::handle);
 
     Runnable activateOnEdt = () -> {
@@ -62,5 +61,15 @@ public final class BridgeBootstrap {
     hooks.put("wakeWaiters", wakeWaiters);
     hooks.put("onSetup", onSetup);
     return hooks;
+  }
+
+  /** Hot-reload compatibility shim for already-running outer HttpBridgeExtension shells. */
+  @Deprecated
+  public static Map<String, Object> create(
+      int port,
+      boolean ignoredLockHumanHand,
+      Map<String, Object> sharedState,
+      Function<String, Map<String, Object>> reloader) {
+    return create(port, sharedState, reloader);
   }
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <VASSAL.build.module.ModuleExtension anyModule="true" description="Local HTTP JSON API bridge for AI players and Game Master" extensionId="ai1" module="Here I Stand (500th Anniversary Edition)" moduleVersion="3.5.0" nextPieceSlotId="0" vassalVersion="3.8.2" version="1.2.0">
   <VASSAL.build.module.ExtensionElement target="">
-    <vassalbridge.HttpBridgeExtension lockHumanHand="true" port="18421"/>
+    <vassalbridge.HttpBridgeExtension port="18421"/>
   </VASSAL.build.module.ExtensionElement>
 </VASSAL.build.module.ModuleExtension>

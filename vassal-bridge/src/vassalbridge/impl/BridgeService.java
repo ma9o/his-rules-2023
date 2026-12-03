@@ -79,23 +79,20 @@ public final class BridgeService {
   private final int port;
   private final Map<String, Object> sharedState;
   private final Function<String, Map<String, Object>> reloader;
-  private volatile boolean lockHumanHand;
   private boolean impersonatingActor;
   private String realSeatedSideDuringImpersonation;
 
-  public BridgeService(ChatLogMonitor logMonitor, int port, boolean lockHumanHand) {
-    this(logMonitor, port, lockHumanHand, new ConcurrentHashMap<>(), null);
+  public BridgeService(ChatLogMonitor logMonitor, int port) {
+    this(logMonitor, port, new ConcurrentHashMap<>(), null);
   }
 
   public BridgeService(
       ChatLogMonitor logMonitor,
       int port,
-      boolean lockHumanHand,
       Map<String, Object> sharedState,
       Function<String, Map<String, Object>> reloader) {
     this.logMonitor = logMonitor;
     this.port = port;
-    this.lockHumanHand = lockHumanHand;
     this.sharedState = sharedState != null ? sharedState : new ConcurrentHashMap<>();
     this.reloader = reloader;
   }
@@ -167,8 +164,7 @@ public final class BridgeService {
         case "/api/hands/transfer-random":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> transferRandomHandCards(body)));
         case "/api/reactions/eligible":
-          return MiniHttpServer.Response.ok(runOnEdt(() -> HisCardRules.checkReactionEligibility(
-              body, lockHumanHand, getSeatedSide(), this::isHumanLockedPrivateMap)));
+          return MiniHttpServer.Response.ok(runOnEdt(() -> HisCardRules.checkReactionEligibility(body)));
         case "/api/dice/roll":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> rollDice(body)));
         case "/api/buttons/trigger":
@@ -259,11 +255,13 @@ public final class BridgeService {
   private static final class ViewerContext {
     final String raw;
     final String side; // null if public/gm/omni
+    final boolean gm;
     final boolean omni;
 
-    ViewerContext(String raw, String side, boolean omni) {
+    ViewerContext(String raw, String side, boolean gm, boolean omni) {
       this.raw = raw;
       this.side = side;
+      this.gm = gm;
       this.omni = omni;
     }
   }
@@ -271,17 +269,14 @@ public final class BridgeService {
   private ViewerContext resolveViewer(String rawViewer) {
     String v = (rawViewer == null || rawViewer.trim().isEmpty()) ? "public" : rawViewer.trim();
     String lower = v.toLowerCase(Locale.ROOT);
-    if ("public".equals(lower) || "gm".equals(lower) || "observer".equals(lower)) {
-      return new ViewerContext(lower, null, false);
+    if ("public".equals(lower) || "observer".equals(lower)) {
+      return new ViewerContext(lower, null, false, false);
+    }
+    if ("gm".equals(lower)) {
+      return new ViewerContext("gm", null, true, false);
     }
     if ("omni".equals(lower) || "all".equals(lower)) {
-      String seated = getSeatedSide();
-      if (lockHumanHand && seated != null) {
-        throw new HttpException(403,
-          "viewer=omni is blocked while human is seated as '" + seated +
-          "' (set VASSAL_BRIDGE_LOCK_HUMAN_HAND=false to allow)");
-      }
-      return new ViewerContext("omni", null, true);
+      return new ViewerContext("omni", null, true, true);
     }
     String side = DestinationResolver.resolveSideName(v);
     if (side == null) {
@@ -289,17 +284,13 @@ public final class BridgeService {
         "Unknown viewer '" + rawViewer + "'. Expected 'public', 'gm', 'omni', or one of "
         + DestinationResolver.getAllSides());
     }
-    return new ViewerContext(side, side, false);
+    return new ViewerContext(side, side, false, false);
   }
 
   private boolean canViewMap(VASSAL.build.module.Map map, ViewerContext viewer) {
     if (!DestinationResolver.isPrivateMap(map)) return true;
+    if (viewer.omni || viewer.gm) return true;
     List<String> owners = DestinationResolver.getPrivateMapOwners(map);
-    String seated = getSeatedSide();
-    if (lockHumanHand && seated != null && PieceSerializer.containsIgnoreCase(owners, seated)) {
-      return false;
-    }
-    if (viewer.omni) return true;
     if (viewer.side != null && PieceSerializer.containsIgnoreCase(owners, viewer.side)) {
       return true;
     }
@@ -319,13 +310,6 @@ public final class BridgeService {
       return viewer.omni;
     }
     return true;
-  }
-
-  boolean isHumanLockedPrivateMap(VASSAL.build.module.Map map) {
-    if (!lockHumanHand || !DestinationResolver.isPrivateMap(map)) return false;
-    String seated = getSeatedSide();
-    if (seated == null) return false;
-    return PieceSerializer.containsIgnoreCase(DestinationResolver.getPrivateMapOwners(map), seated);
   }
 
   private VASSAL.build.module.Map findAuthorizedScreenshotMap(String mapName, String viewerParam) {
@@ -371,7 +355,6 @@ public final class BridgeService {
     out.put("handCounts", handCounts);
     out.put("turn", readTurnInfo());
     out.put("port", port);
-    out.put("lockHumanHand", lockHumanHand);
     out.put("logSeq", logMonitor.latestSeq());
     return out;
   }
@@ -627,8 +610,7 @@ public final class BridgeService {
     }
     if (!canViewMap(hand, viewer)) {
       throw new HttpException(403,
-        "Viewer '" + viewer.raw + "' cannot read hand for '" + side + "'" +
-        (isHumanLockedPrivateMap(hand) ? " (human hand is locked)" : ""));
+        "Viewer '" + viewer.raw + "' cannot read hand for '" + side + "'");
     }
 
     List<GamePiece> pieces = PieceSerializer.collectHandPieces(hand);
@@ -761,9 +743,6 @@ public final class BridgeService {
       for (String id : ids) {
         GamePiece piece = DestinationResolver.findPieceRequired(id);
         VASSAL.build.module.Map oldMap = piece.getMap();
-        if (isHumanLockedPrivateMap(oldMap)) {
-          throw new HttpException(403, "Cannot move pieces out of locked human hand '" + oldMap.getMapName() + "'");
-        }
         Destination dest = DestinationResolver.resolveDestination(body, oldMap);
         Command c = placePieceCommand(piece, dest, snap, false, report);
 
@@ -773,16 +752,11 @@ public final class BridgeService {
 
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("id", piece.getId());
-        if (!isHumanLockedPrivateMap(dest.map)) {
-          item.put("name", PieceSerializer.safeName(piece, false));
-          item.put("map", dest.map.getMapName());
-          item.put("location", piece.getProperty("LocationName"));
-          item.put("x", piece.getPosition().x);
-          item.put("y", piece.getPosition().y);
-        } else {
-          item.put("map", dest.map.getMapName());
-          item.put("redacted", true);
-        }
+        item.put("name", PieceSerializer.safeName(piece, false));
+        item.put("map", dest.map.getMapName());
+        item.put("location", piece.getProperty("LocationName"));
+        item.put("x", piece.getPosition().x);
+        item.put("y", piece.getPosition().y);
         moved.add(item);
       }
 
@@ -815,9 +789,6 @@ public final class BridgeService {
       for (String id : ids) {
         GamePiece piece = DestinationResolver.findPieceRequired(id);
         VASSAL.build.module.Map oldMap = piece.getMap();
-        if (isHumanLockedPrivateMap(oldMap)) {
-          throw new HttpException(403, "Cannot invoke commands on pieces in locked human hand '" + oldMap.getMapName() + "'");
-        }
 
         KeyCommand matched = PieceSerializer.findMatchingKeyCommand(piece, commandName, keyName);
         if (matched == null) {
@@ -850,7 +821,7 @@ public final class BridgeService {
         item.put("command", matched.getName());
         boolean stillExists = gm.getGameState().getPieceForId(piece.getId()) != null;
         item.put("exists", stillExists);
-        if (stillExists && !isHumanLockedPrivateMap(piece.getMap())) {
+        if (stillExists) {
           item.put("name", PieceSerializer.safeName(piece, DestinationResolver.isPrivateMap(piece.getMap())));
           item.put("map", piece.getMap() != null ? piece.getMap().getMapName() : null);
           item.put("location", piece.getProperty("LocationName"));
@@ -918,9 +889,6 @@ public final class BridgeService {
       for (String id : ids) {
         GamePiece p = DestinationResolver.findPieceRequired(id);
         VASSAL.build.module.Map oldMap = p.getMap();
-        if (isHumanLockedPrivateMap(oldMap)) {
-          throw new HttpException(403, "Cannot delete pieces in locked human hand '" + oldMap.getMapName() + "'");
-        }
         KeyCommand delCmd = PieceSerializer.findMatchingKeyCommand(p, "Delete", null);
         if (delCmd != null && delCmd.getKeyStroke() != null) {
           Command c = p.keyEvent(delCmd.getKeyStroke());
@@ -961,9 +929,6 @@ public final class BridgeService {
       Deck deck = DestinationResolver.resolveLiveDeck(dp);
       if (deck == null) {
         throw new HttpException(404, "DrawPile '" + deckName + "' has no active Deck");
-      }
-      if (isHumanLockedPrivateMap(deck.getMap())) {
-        throw new HttpException(403, "Cannot draw directly from locked human hand deck");
       }
 
       // Destination: supports toMap / map / toSide / region / x / y / toDeck
@@ -1079,9 +1044,6 @@ public final class BridgeService {
       Deck deck = DestinationResolver.resolveLiveDeck(dp);
       if (deck == null) {
         throw new HttpException(404, "DrawPile '" + deckName + "' has no active Deck");
-      }
-      if (isHumanLockedPrivateMap(deck.getMap())) {
-        throw new HttpException(403, "Cannot send pieces out of locked human hand deck");
       }
       String srcNorm = PieceSerializer.normalizeKey(dp.getConfigureName());
       String effectiveTarget = PieceSerializer.isBlank(toDeckName) ? deck.getReshuffleTarget() : toDeckName;
@@ -1208,9 +1170,6 @@ public final class BridgeService {
       PlayerHand fromHand = DestinationResolver.findPlayerHand(fromSide);
       if (fromHand == null) {
         throw new HttpException(404, "No PlayerHand map found for '" + fromSide + "'");
-      }
-      if (isHumanLockedPrivateMap(fromHand)) {
-        throw new HttpException(403, "Cannot transfer random cards from locked human hand '" + fromSide + "'");
       }
 
       Map<String, Object> destSpec = new LinkedHashMap<>();
@@ -1655,9 +1614,9 @@ public final class BridgeService {
 
     return withActorSide(actor, true, () -> {
       VASSAL.build.module.Map targetMap = DestinationResolver.findMapRequired(finalMapName);
-      if (isHumanLockedPrivateMap(targetMap) || !canViewMap(targetMap, viewer)) {
+      if (!canViewMap(targetMap, viewer)) {
         throw new HttpException(403,
-            "Not authorized to sort stacks on private/locked map '" + targetMap.getMapName() + "'");
+            "Not authorized to sort stacks on private map '" + targetMap.getMapName() + "'");
       }
       return stackSorter.sortStacks(targetMap, body);
     });

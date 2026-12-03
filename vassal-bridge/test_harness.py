@@ -278,10 +278,7 @@ class MockBridgeServer:
                 elif parsed.path == "/api/hand":
                     side = qs.get("side", "")
                     viewer = qs.get("viewer", "")
-                    if side == "Hapsburgs":
-                        self._send(403, {"ok": False, "error": "Human hand locked"})
-                        return
-                    if side == "France" and viewer == "France":
+                    if side == "France" and viewer in ("France", "gm"):
                         self._send(200, {"ok": True, "side": "France", "count": len(parent.france_hand), "pieces": parent.france_hand})
                     else:
                         self._send(403, {"ok": False, "error": "Unauthorized hand access"})
@@ -301,7 +298,7 @@ class MockBridgeServer:
                     viewer = qs.get("viewer", "gm")
                     hands = {}
                     for p, cnt in parent.hand_counts.items():
-                        hm = {"count": cnt, "accessible": (p == viewer and p == "France")}
+                        hm = {"count": cnt, "accessible": (p == "France" and viewer in ("France", "gm"))}
                         if hm["accessible"]:
                             hm["pieces"] = parent.france_hand
                         hands[p] = hm
@@ -355,7 +352,7 @@ class MockBridgeServer:
                 if parsed.path == "/api/reactions/eligible":
                     excl = body.get("excludeCardsBySide") or {}
                     sides = [s for s in parent.eligible_sides if "*" not in (excl.get(s) or []) and "foul weather" not in (excl.get(s) or [])]
-                    self._send(200, {"ok": True, "trigger": body.get("trigger"), "eligibleSides": sides, "humanSkipped": True})
+                    self._send(200, {"ok": True, "trigger": body.get("trigger"), "eligibleSides": sides})
                 elif parsed.path == "/api/decks/purge-diplomacy":
                     self._send(200, {"ok": True, "deck": body.get("deck", "Cards"), "purgedCount": 1, "remainingCount": 39})
                 elif parsed.path == "/api/decks/draw":

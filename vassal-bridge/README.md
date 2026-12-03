@@ -33,14 +33,13 @@ To enable it on an already-open game:
 1. Save your current game in VASSAL (`File → Save Game…` as a `.vsav`).
 2. Run `./build.sh --install /path/to/Here_I_Stand_500th_3.5.0.vmod` (or in VASSAL Module Manager, right-click the module → **Add Extension…** and pick `dist/vassal-http-bridge.vmdx`).
 3. Reopen the module and load your `.vsav` seated as your power.
-4. You'll see `* HTTP Bridge v1.2.0 listening on http://127.0.0.1:18421 (lockHumanHand=true, hotReloadable=true)` in VASSAL's chat log.
+4. You'll see `* HTTP Bridge v1.2.0 listening on http://127.0.0.1:18421 (hotReloadable=true)` in VASSAL's chat log.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `VASSAL_BRIDGE_PORT` | `18421` | Loopback port (`127.0.0.1` only). |
-| `VASSAL_BRIDGE_LOCK_HUMAN_HAND` | `true` | When `true` and a human is seated on a power (not Observer), blocks all HTTP reads/mutations of that power's `PlayerHand` and blocks `viewer=omni` (`403`). Set `false` for all-AI spectator games or debugging. |
 | `VASSAL_BRIDGE_VMDX` | *(auto-discovered)* | Optional path to a `.vmdx` archive or compiled `impl/` classes directory to load/watch instead of the installed `_ext/` `.vmdx`. |
 
 ---
@@ -51,10 +50,10 @@ Designed for **1 human + 1 Game Master AI + 5 Power AIs** in a single local VASS
 
 - The human sits as their power in VASSAL's GUI (so VASSAL hides the 5 AI hands from the human).
 - Every read endpoint takes `?viewer=<role>` (default `public`):
-  - `viewer=public` or `viewer=gm`: all public maps, global properties, turn, chat log, hand **counts**, and public discard/removed piles. **Never reveals any private hand or face-down deck.**
+  - `viewer=public` or `viewer=observer`: all public maps, global properties, turn, chat log, hand **counts**, and public discard/removed piles. **Never reveals any private hand or face-down deck.**
+  - `viewer=gm`: all public state plus all private `PlayerHand` maps (for GM bookkeeping, card play, and inspection; face-down draw decks remain opaque).
   - `viewer=<Power>` (`Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`, `Protestant`): public state + **only** that power's `PlayerHand`.
-  - `viewer=omni`: full omniscient state (only permitted when `lockHumanHand=false` or seated as Observer).
-- If `lockHumanHand=true`, querying or mutating pieces inside the human's seated `PlayerHand` returns `403`. The GM can still deal cards *into* the human's hand (`POST /api/buttons/trigger` or `POST /api/decks/draw`), and card identities are redacted from the response.
+  - `viewer=omni`: full omniscient state including face-down decks (blocked by `./his` CLI guardrails).
 - Every action (`POST`) accepts `"actor": "<Power>"` (or `"GM"`). When `"actor"` is a VASSAL side, VASSAL's own chat/dice/card-play reports attribute the action to that power (e.g., `* France plays Cloth Prices Fluctuate for 3 CP.`, `** Ottoman rolls 2 d6: 5,3`) without changing the human's seated side in the UI.
 
 ---
@@ -67,7 +66,7 @@ Action endpoints automatically return `newLogLines` (chat/dice/report lines prod
 ### Read Endpoints (`GET`)
 
 #### `GET /api/health`
-Bridge status, `bridgeVersion`, `hotReloadable`, `reloadCount`, `vmdxPath`, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `turn`, `lockHumanHand`, `logSeq`, and public fog-of-war-safe `handCounts` (`{side -> count}`).
+Bridge status, `bridgeVersion`, `hotReloadable`, `reloadCount`, `vmdxPath`, VASSAL/module versions, `gameStarted`, `seatedSide`, `sides`, `turn`, `logSeq`, and public fog-of-war-safe `handCounts` (`{side -> count}`).
 
 #### `GET /api/meta?includeRegions=false`
 Module catalog: all maps (with zones, decks, and optionally all named regions), dice buttons, `GlobalKeyCommand` / `MultiActionButton` names, and spawnable `PieceWindow` palette slots.
@@ -88,7 +87,7 @@ Full inspection of a single piece, including all properties, `cardText` (for car
 List named regions and zones on a map with `(x, y)` coordinates. Accent/case insensitive (`cordoba` matches `Córdoba`).
 
 #### `GET /api/screenshot?map=Map&region=Vienna&width=1200&height=900&maxSize=1600&viewer=gm`
-Render a crisp PNG directly from VASSAL's map renderer (enforces fog-of-war / `lockHumanHand` — returns `403` on unauthorized private hands).
+Render a crisp PNG directly from VASSAL's map renderer (enforces per-viewer fog-of-war — returns `403` on unauthorized private hands).
 - Omit `region`/`zone`/`x`+`y` to capture the full map scaled to fit `maxSize`.
 - Pass `saveTo=/tmp/vienna.png` to write the PNG to disk and receive JSON metadata (`{ ok, path, width, height, bytes, mapCrop }`) instead of raw PNG bytes.
 
@@ -158,10 +157,10 @@ curl -s -X POST http://127.0.0.1:18421/api/decks/send \
 Fog-of-war-safe server-side cleanup: scans `Cards` (default) for any stray 2-player `(D)` Diplomacy cards (`#201`–`#219`), returns them to `Diplomacy Deck`, and reshuffles `Cards` without revealing card identities. (`POST /api/decks/draw` from `Cards` into a `PlayerHand` also auto-purges any stray `(D)` cards before drawing.)
 
 #### `POST /api/hands/transfer-random` *(v1.1+)*
-Uniformly picks `count` (default `1`) random card(s) from an AI `PlayerHand` (`fromSide`, excluding Home Cards by default and optionally Mandatory Events via `"excludeMandatory": true`) and moves them cleanly to `toSide` (redacted response) or `toDeck` (e.g. `"Discard Pile"`, returning revealed discarded card name & CP). Returns `403` if `fromSide` is the locked human hand.
+Uniformly picks `count` (default `1`) random card(s) from a `PlayerHand` (`fromSide`, excluding Home Cards by default and optionally Mandatory Events via `"excludeMandatory": true`) and moves them cleanly to `toSide` (redacted response) or `toDeck` (e.g. `"Discard Pile"`, returning revealed discarded card name & CP).
 
 #### `POST /api/reactions/eligible` *(v1.1+, internal to `./his react`)*
-Fog-of-war-safe server-side Response/Combat card gate used internally by `./his react`. Checks ONLY non-locked AI hands (never the human hand) for cards matching `trigger` (`move`, `assault`, `assault_post`, `piracy`, `naval_move`, `naval_combat`, `field_battle_step1`, `field_battle_combat`, `event`, `papal_bull_cranmer`, etc.) — respecting live board facts (`hasMercs`, `hasHapsburgRegulars3`, `threatenedSides`, `defenderSides`, `checkMercResponses`, Luther-alive check) and private per-side muted cards (`excludeCardsBySide` from `./his watch`). Returns only `eligibleSides` — never card names, IDs, or counts. LLMs must not call this endpoint directly; use `./his react`.
+Fog-of-war-safe server-side Response/Combat card gate used internally by `./his react`. Checks `PlayerHand` maps internally for cards matching `trigger` (`move`, `assault`, `assault_post`, `piracy`, `naval_move`, `naval_combat`, `field_battle_step1`, `field_battle_combat`, `event`, `papal_bull_cranmer`, etc.) — respecting live board facts (`hasMercs`, `hasHapsburgRegulars3`, `threatenedSides`, `defenderSides`, `checkMercResponses`, Luther-alive check) and private per-side muted cards (`excludeCardsBySide` from `./his watch`). Returns only `eligibleSides` — never card names, IDs, or counts. LLMs must not call this endpoint directly; use `./his react`.
 
 #### `GET /api/dialogs` & `POST /api/dialogs/respond` *(v1.2+)*
 Inspect showing Swing `JDialog` popups (`title`, `modal`, `texts`, `buttons`, `combos`, `inputCount`) and click a button (`{"button":"OK"}`), select a combo item (`{"select":"..."}`), type input (`{"text":"..."}`), or dismiss (`{"dismiss":true}`). Exposed to the GM via `./his dialogs` and monitored automatically by `chat_watcher.py`.

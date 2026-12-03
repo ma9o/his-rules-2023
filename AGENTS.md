@@ -2,7 +2,7 @@
 
 This repository runs a 6-player game of *Here I Stand* (500th Anniversary Edition) in one local VASSAL instance. All agents interact **exclusively through [`./his`](his)** (never raw `curl` against the VASSAL HTTP bridge):
 
-- **1 Human Player** — seated as one major power in VASSAL GUI (`lockHumanHand=true` blocks AI reads/mutations of the human hand).
+- **1 Human Player** — seated as one major power in VASSAL GUI.
 - **1 Game Master (Orchestrator) AI** — drives the high-level game loop from its tmux pane.
 - **5 Power AIs** — each plays one non-human major power (`Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`, `Protestant`) from its own tmux pane.
 
@@ -26,7 +26,7 @@ At start, GM bootstraps the 5 panes via `./his bootstrap` (or `./his init`) and 
   - **Turn 1 (after Card Draw):** run `./his strategy --turn 1 --summary "Turn 1 cards dealt"` (or `--with-strategy` on `bootstrap`).
   - **Turn $N \to N+1$ (2-step flow):** (1) End of Turn $N$: run `./his vp-audit` and `./his memory --turn <N> --summary "..."` (collects `[MEMORY SAVED]`). (2) Run `./his turn-advance --to <N+1>` → `--execute` (auto-checkpoints, advances TurnTracker, adds/shuffles `Turn <N+1>`, purges `(D)` cards, deals Turn $N+1$, and runs `./his reset --turn <N+1> --with-strategy` in one barrier).
 - **Negotiation cap (5 min hard limit):** `./his diplomacy open` enforces a 5-min timer (`--minutes` overrides). `chat_watcher.py` sends a `1:00 left` warning, auto-closes `diplomacyOpen=false` at `0:00`, and wakes GM; AIs also call `./his diplomacy done` for early close.
-- **Visibility & Human interface:** Uses `viewer=gm` automatically; may inspect AI panes (`tmux capture-pane`) or AI notes to diagnose/unstick agents or answer observer questions (never bypassing `lockHumanHand=true`). Talks with AIs via `./his send` / `./his poll`, and with the Human in GM's tmux pane (+ `/done`, `/pass`, `/pause` from VASSAL chat).
+- **Visibility & Human interface:** Uses `viewer=gm` automatically (can inspect any power's hand via `./his hand --side <Power>` or assist plays/transfers, while never revealing AI hands to the Human); may inspect AI panes (`tmux capture-pane`) or AI notes to diagnose/unstick agents or answer observer questions. Talks with AIs via `./his send` / `./his poll`, and with the Human in GM's tmux pane (+ `/done`, `/pass`, `/pause` from VASSAL chat).
 
 ### Power AIs (×5)
 - **Owns one major power:** Plans strategy, conducts diplomacy, chooses card plays, and executes legal moves/actions for its power.
