@@ -28,6 +28,7 @@ DEFAULT_URL = "http://127.0.0.1:18421"
 DEFAULT_SESSION_NAME = ".his-session.json"
 DEFAULT_RUNTIME_NAME = ".his-runtime.json"
 DEFAULT_GM_QUEUE_NAME = ".his-gm-queue.json"
+DEFAULT_PANE_QUEUES_DIR = ".his-pane-queues"
 DEFAULT_CURSOR_NAME = ".his-log-cursor"
 DEFAULT_CURSORS_DIR = ".his-cursors"
 DEFAULT_MEMORY_DIR = ".his-memories"
@@ -46,10 +47,10 @@ GM_ONLY_COMMANDS: Set[str] = {
     "transfer-random",
     "purge-diplomacy",
     "deck",
-    "debate",
     "winter-cleanup",
     "audit-cards",
     "turn",
+    "turn-advance",
     "undo",
     "save",
     "load",
@@ -301,6 +302,28 @@ def runtime_path_for(session_path: Optional[str]) -> str:
 def gm_queue_path_for(session_path: Optional[str]) -> str:
     base = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
     return os.path.join(base, DEFAULT_GM_QUEUE_NAME)
+
+
+def pane_queue_path_for(session_path: Optional[str], role: str) -> str:
+    """Return the deferred-message queue path for `role` (GM uses `.his-gm-queue.json`)."""
+    canon = normalize_role(role) or role
+    if canon == "GM":
+        return gm_queue_path_for(session_path)
+    base = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
+    safe = re.sub(r"[^a-z0-9_-]+", "_", canon.lower())
+    return os.path.join(base, DEFAULT_PANE_QUEUES_DIR, f"{safe}.json")
+
+
+def any_pane_queue_has_items(session_path: Optional[str], roles: Optional[List[str]] = None) -> bool:
+    if gm_queue_has_items(gm_queue_path_for(session_path)):
+        return True
+    check_roles = roles if roles is not None else list(ALL_POWERS)
+    for role in check_roles:
+        if role == "GM":
+            continue
+        if gm_queue_has_items(pane_queue_path_for(session_path, role)):
+            return True
+    return False
 
 
 class BridgeHttpError(RuntimeError):
@@ -605,6 +628,9 @@ def peek_gm_queue(qpath: str) -> List[str]:
 
 
 def enqueue_gm_message(qpath: str, payload: str) -> int:
+    parent = os.path.dirname(os.path.abspath(qpath))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with file_lock(f"{qpath}.lock"):
         items = _read_queue_items(qpath)
         items.append({"ts": time.time(), "payload": payload})
@@ -728,6 +754,20 @@ def _send_locked_deliveries(
     return errors
 
 
+def _is_diplomacy_open_fast(session_path: Optional[str]) -> bool:
+    if not session_path:
+        return False
+    rt_path = runtime_path_for(session_path)
+    if not os.path.isfile(rt_path):
+        return False
+    try:
+        with open(rt_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return bool(isinstance(data, dict) and data.get("diplomacyOpen"))
+    except Exception:
+        return False
+
+
 def deliver_tmux(
     deliveries: List[Tuple[str, str, str]],
     enter_delay_sec: Optional[float] = None,
@@ -735,16 +775,20 @@ def deliver_tmux(
     session_path: Optional[str] = None,
     gm_queue_path: Optional[str] = None,
     guard_gm_input: bool = True,
+    guard_ai_input: Optional[bool] = None,
     quiet_roles: Optional[Set[str]] = None,
     log_fn: Optional[Callable[[str], None]] = print,
 ) -> List[str]:
     """
     deliveries: list of (label, tmux_target, payload).
-    - Holds per-target file locks across GM prompt-draft inspection + literal text + Enter so
+    - Holds per-target file locks across prompt-draft inspection + literal text + Enter so
       concurrent senders never race human-typing detection or interleave keys.
     - Uses per-harness Enter settle delays automatically (codex=0.6s, claude=0.2s, agy=0.15s) and
       verifies/retries Enter once on Codex panes if text remains unsubmitted in the prompt box.
     - Protects the GM pane against clobbering mid-sentence human typing by deferring to `.his-gm-queue.json`.
+    - Also protects AI panes against clobbering mid-sentence human typing during Diplomacy
+      (`guard_ai_input=True`, or auto-enabled whenever `diplomacyOpen=true` in `.his-runtime.json`),
+      deferring to `.his-pane-queues/<role>.json`.
     - Suppresses stdout/log echo for any label in `quiet_roles` (fog-of-war masking).
     """
     quiet = quiet_roles or set()
@@ -765,6 +809,8 @@ def deliver_tmux(
         return []
 
     qpath = gm_queue_path or gm_queue_path_for(session_path)
+    effective_guard_ai = _is_diplomacy_open_fast(session_path) if guard_ai_input is None else bool(guard_ai_input)
+
     with tmux_targets_lock([target for _, target, _ in prepared]):
         immediate: List[Tuple[str, str, str]] = []
         for label, target, clean in prepared:
@@ -779,12 +825,65 @@ def deliver_tmux(
                             f"[human typing detected; queue={qlen}, will auto-deliver on idle]"
                         )
                     continue
+            elif (not is_gm) and effective_guard_ai:
+                draft = extract_pane_prompt_draft(target)
+                if draft:
+                    ai_qpath = pane_queue_path_for(session_path, label)
+                    qlen = enqueue_gm_message(ai_qpath, clean)
+                    if log_fn and label not in quiet:
+                        log_fn(
+                            f"Queued -> {label} ({target}) "
+                            f"[pane prompt busy during Diplomacy; queue={qlen}, will auto-deliver on idle]"
+                        )
+                    continue
             immediate.append((label, target, clean))
 
         if not immediate:
             return []
 
         return _send_locked_deliveries(immediate, enter_delay_sec, quiet, log_fn)
+
+
+def flush_pane_queue(
+    role: str,
+    target: str,
+    qpath: str,
+    enter_delay_sec: Optional[float] = None,
+    dry_run: bool = False,
+    quiet: bool = False,
+    log_fn: Optional[Callable[[str], None]] = print,
+) -> Tuple[int, List[str]]:
+    """
+    Safely flush deferred messages for `role` (`target`) under `tmux_targets_lock([target])`
+    across `extract_pane_prompt_draft` + `drain_gm_queue` + `send-keys`.
+    Returns (count_flushed, errors).
+    """
+    if not target or not gm_queue_has_items(qpath):
+        return 0, []
+
+    if dry_run:
+        items = peek_gm_queue(qpath)
+        if not items:
+            return 0, []
+        combined = sanitize_single_line(" | ".join(items))
+        if combined and log_fn and not quiet:
+            log_fn(f"[DRY-RUN] -> {role} ({target}): {combined}")
+        return len(items), []
+
+    with tmux_targets_lock([target]):
+        if not gm_queue_has_items(qpath):
+            return 0, []
+        if extract_pane_prompt_draft(target):
+            return 0, []
+        queued = drain_gm_queue(qpath)
+        if not queued:
+            return 0, []
+        combined = sanitize_single_line(" | ".join(queued))
+        if not combined:
+            return 0, []
+        quiet_set = {role} if quiet else set()
+        errors = _send_locked_deliveries([(role, target, combined)], enter_delay_sec, quiet_set, log_fn)
+        return len(queued), errors
 
 
 def flush_gm_queue(
@@ -795,37 +894,44 @@ def flush_gm_queue(
     quiet: bool = False,
     log_fn: Optional[Callable[[str], None]] = print,
 ) -> Tuple[int, List[str]]:
-    """
-    Safely flush deferred GM messages under `tmux_targets_lock([gm_target])` across
-    `extract_pane_prompt_draft` + `drain_gm_queue` + `send-keys`.
-    Returns (count_flushed, errors).
-    """
-    if not gm_target or not gm_queue_has_items(qpath):
-        return 0, []
+    return flush_pane_queue(
+        "GM",
+        gm_target,
+        qpath,
+        enter_delay_sec=enter_delay_sec,
+        dry_run=dry_run,
+        quiet=quiet,
+        log_fn=log_fn,
+    )
 
-    if dry_run:
-        items = peek_gm_queue(qpath)
-        if not items:
-            return 0, []
-        combined = sanitize_single_line(" | ".join(items))
-        if combined and log_fn and not quiet:
-            log_fn(f"[DRY-RUN] -> GM ({gm_target}): {combined}")
-        return len(items), []
 
-    with tmux_targets_lock([gm_target]):
+def flush_all_pane_queues(
+    panes: Dict[str, str],
+    session_path: Optional[str],
+    enter_delay_sec: Optional[float] = None,
+    dry_run: bool = False,
+    log_fn: Optional[Callable[[str], None]] = print,
+) -> Tuple[int, List[str]]:
+    """Drain GM and all AI deferred typing-guard queues whose prompts are now clear."""
+    total = 0
+    errors: List[str] = []
+    for role, target in panes.items():
+        if not target:
+            continue
+        qpath = pane_queue_path_for(session_path, role)
         if not gm_queue_has_items(qpath):
-            return 0, []
-        if extract_pane_prompt_draft(gm_target):
-            return 0, []
-        queued = drain_gm_queue(qpath)
-        if not queued:
-            return 0, []
-        combined = sanitize_single_line(" | ".join(queued))
-        if not combined:
-            return 0, []
-        quiet_set = {"GM"} if quiet else set()
-        errors = _send_locked_deliveries([("GM", gm_target, combined)], enter_delay_sec, quiet_set, log_fn)
-        return len(queued), errors
+            continue
+        flushed, errs = flush_pane_queue(
+            role,
+            target,
+            qpath,
+            enter_delay_sec=enter_delay_sec,
+            dry_run=dry_run,
+            log_fn=log_fn,
+        )
+        total += flushed
+        errors.extend(errs)
+    return total, errors
 
 
 # ==================== Role Identity, Guardrails & Per-Viewer Cursors ====================
@@ -1072,7 +1178,128 @@ def load_runtime(session_path: str, session: dict) -> dict:
     rt["diplomacyDone"] = list(ddone) if isinstance(ddone, list) else []
     rt["diplomacyWarned60"] = bool(rt.get("diplomacyWarned60", False))
     rt.setdefault("phase", "action")
+    rt.setdefault("activePower", None)
+    rt.setdefault("activeSince", None)
+    imp = rt.get("impulse")
+    if not isinstance(imp, dict):
+        imp = default_impulse_ledger()
+    else:
+        imp = {
+            "power": imp.get("power"),
+            "card": imp.get("card"),
+            "cpBudget": imp.get("cpBudget"),
+            "cpSpent": int(imp.get("cpSpent") or 0),
+            "refoSpaces": list(imp.get("refoSpaces") or []),
+            "debaterBonusUsed": bool(imp.get("debaterBonusUsed", False)),
+            "siegesStarted": list(imp.get("siegesStarted") or []),
+            "battleLosers": list(imp.get("battleLosers") or []),
+        }
+    rt["impulse"] = imp
     return rt
+
+
+def default_impulse_ledger(power: Optional[str] = None) -> dict:
+    return {
+        "power": power,
+        "card": None,
+        "cpBudget": None,
+        "cpSpent": 0,
+        "refoSpaces": [],
+        "debaterBonusUsed": False,
+        "siegesStarted": [],
+        "battleLosers": [],
+    }
+
+
+def reset_impulse_ledger(runtime: dict, active_power: Optional[str] = None, now: Optional[float] = None) -> None:
+    runtime["impulse"] = default_impulse_ledger(active_power)
+    if active_power is not None:
+        set_active_power(runtime, active_power, now=now)
+
+
+def set_active_power(
+    runtime: dict,
+    power: Optional[str],
+    *,
+    phase: Optional[str] = None,
+    now: Optional[float] = None,
+) -> None:
+    canon = normalize_role(power) if power else None
+    runtime["activePower"] = canon if canon in ALL_POWERS else None
+    runtime["activeSince"] = (time.time() if now is None else now) if runtime["activePower"] else None
+    if phase:
+        runtime["phase"] = phase
+
+
+def record_impulse_card(runtime: dict, power: str, card_title: str, cp_budget: Optional[int]) -> dict:
+    imp = runtime.get("impulse")
+    if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
+        imp = default_impulse_ledger(power)
+    imp["power"] = power
+    imp["card"] = card_title
+    imp["cpBudget"] = int(cp_budget) if cp_budget is not None else None
+    runtime["impulse"] = imp
+    return imp
+
+
+def record_impulse_cp(runtime: dict, power: str, cp_delta: int) -> Tuple[dict, Optional[str]]:
+    imp = runtime.get("impulse")
+    if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
+        imp = default_impulse_ledger(power)
+    imp["power"] = power
+    imp["cpSpent"] = int(imp.get("cpSpent") or 0) + int(cp_delta)
+    runtime["impulse"] = imp
+    warn: Optional[str] = None
+    budget = imp.get("cpBudget")
+    if budget is not None and imp["cpSpent"] > int(budget):
+        warn = (
+            f"CP budget warning: {power} has spent {imp['cpSpent']} CP vs "
+            f"{budget} CP from '{imp.get('card') or 'card'}' (verify event bonuses/CP rules)."
+        )
+    return imp, warn
+
+
+def update_impulse_runtime(
+    session_path: Optional[str],
+    session: dict,
+    mutate_fn: Callable[[dict], Any],
+) -> Any:
+    """Safely load, mutate, and atomically save `.his-runtime.json` if `session_path` is active."""
+    if not session_path:
+        return None
+    try:
+        with runtime_lock(session_path):
+            rt = load_runtime(session_path, session)
+            res = mutate_fn(rt)
+            save_runtime_atomic(session_path, rt)
+            return res
+    except Exception:
+        return None
+
+
+def auto_checkpoint_save(
+    base_url: str,
+    tag: str,
+    session_path: Optional[str] = None,
+    *,
+    saves_subdir: str = "saves",
+) -> Optional[str]:
+    """
+    Save a rolling `.vsav` checkpoint (`saves/auto-<tag>.vsav`) via `/api/game/save`.
+    Best-effort: returns saved file path on success, or None if bridge doesn't support/fails.
+    """
+    try:
+        safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", tag.strip().lower()).strip("-") or "checkpoint"
+        base_dir = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
+        saves_dir = os.path.join(base_dir, saves_subdir)
+        os.makedirs(saves_dir, exist_ok=True)
+        out_path = os.path.join(saves_dir, f"auto-{safe_tag}.vsav")
+        code, resp = http_request_status("POST", base_url, "/api/game/save", payload={"path": out_path}, timeout=20.0)
+        if code == 200 and resp.get("ok"):
+            return str(resp.get("path") or out_path)
+    except Exception:
+        pass
+    return None
 
 
 def save_runtime_atomic(session_path: str, runtime: dict) -> None:

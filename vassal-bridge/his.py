@@ -37,6 +37,7 @@ from bridge_common import (
     DEFAULT_SESSION_NAME,
     DEFAULT_URL,
     MAJOR_POWERS,
+    auto_checkpoint_save,
     cursor_path_for,
     detect_caller_role,
     diplomacy_remaining_seconds,
@@ -45,13 +46,17 @@ from bridge_common import (
     format_duration,
     http_get_json,
     http_post_json,
+    http_request_status,
     load_runtime,
     load_session_optional,
     norm_key,
     normalize_power,
     normalize_role,
+    record_impulse_card,
+    record_impulse_cp,
     repo_root,
     split_csv_args,
+    update_impulse_runtime,
 )
 from board import (
     LEADER_OWNERS,
@@ -62,6 +67,7 @@ from board import (
     compute_move_reactors,
     compute_piracy_info,
     compute_power_forces,
+    compute_sitrep_alerts,
     compute_turn_draw_counts,
     debater_bonus_map,
     decode_spaces,
@@ -79,6 +85,7 @@ from board import (
     space_has_jesuit,
     space_is_fortified,
 )
+from gameplay import register_gameplay_subcommands
 from orchestrator import register_orchestrator_subcommands
 
 
@@ -309,6 +316,14 @@ def _print_status_from_state(state: dict, session: dict, session_path: Optional[
         try:
             rt = load_runtime(session_path, session)
             sb: List[str] = [f"phase={rt.get('phase', 'action')}"]
+            if rt.get("activePower"):
+                act_since = rt.get("activeSince")
+                el = f"({format_duration(time.time() - float(act_since))})" if act_since else ""
+                sb.append(f"Active={rt['activePower']}{el}")
+            imp = rt.get("impulse") or {}
+            if imp.get("card") or imp.get("cpSpent"):
+                bud = imp.get("cpBudget")
+                sb.append(f"CP={imp.get('cpSpent', 0)}/{bud if bud is not None else '?'}")
             if rt.get("diplomacyOpen"):
                 rem = diplomacy_remaining_seconds(rt)
                 sb.append(f"Diplo=OPEN({format_duration(rem)} left)" if (rem is not None and rem > 0) else "Diplo=OPEN")
@@ -456,75 +471,104 @@ def cmd_sitrep(args: argparse.Namespace, base_url: str, viewer: str, session: di
     """
     One-call impulse startup digest:
       1. Compact status (VP, hands, keys, rulers, tracks, flags, decks, wars/allies, session)
-      2. Recent VASSAL log delta since this viewer's last check (advances per-viewer cursor)
-      3. Own private hand (if viewer is a Major Power)
-      4. Own on-map armies, leaders, fleets, sieges, unrest, and force-pool summary
+      2. Actionable Alerts (pass legality, Mandatory/Home cards, sieges, unrest, uncommitted debaters, CP)
+      3. Recent VASSAL log delta since this viewer's last check (advances per-viewer cursor)
+      4. Own private hand (if viewer is a Major Power)
+      5. Own on-map armies, leaders, fleets, sieges, unrest, and force-pool summary (omitted in `--compact`)
     """
-    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards,Land/Naval Units"})
+    compact = bool(getattr(args, "compact", False))
+    target_power = normalize_role(args.power) if args.power else (viewer if viewer in MAJOR_POWERS else None)
+    need_rel = target_power in ("Papacy", "Protestant")
+    maps_arg = "Map,Power Cards" + (",Religion" if need_rel else "") + ("" if compact else ",Land/Naval Units")
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": maps_arg})
+    eff_log_limit = min(args.log_limit, 12) if compact else args.log_limit
     since, latest_seq, entries, _log_raw = _fetch_log_delta(
         base_url,
         viewer,
         sp,
-        limit=args.log_limit,
+        limit=eff_log_limit,
         advance=not args.no_advance,
-        first_run_tail=25,
+        first_run_tail=12 if compact else 25,
     )
 
-    target_power = normalize_role(args.power) if args.power else (viewer if viewer in MAJOR_POWERS else None)
+    rt: Optional[dict] = None
+    if sp and session:
+        try:
+            rt = load_runtime(sp, session)
+        except Exception:
+            rt = None
 
     if args.json:
         out: Dict[str, Any] = {"state": state, "logSince": since, "latestSeq": latest_seq, "logEntries": entries}
         if target_power and target_power in MAJOR_POWERS:
             map_json = load_map_json()
             live_map = (state.get("maps") or {}).get("Map") or {}
+            pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+            rel_map = (state.get("maps") or {}).get("Religion") or {}
             pool_map = (state.get("maps") or {}).get("Land/Naval Units") or {}
             decoded, sea_pieces = decode_spaces(live_map, map_json)
             diplo = DiplomacyState.from_map(live_map)
-            out["forces"] = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_map.get("pieces") or [])
+            forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_map.get("pieces") or [])
+            hand_pieces = ((state.get("hands") or {}).get(target_power) or {}).get("pieces") or []
+            rulers = extract_rulers(pc_map)
+            out["forces"] = forces
+            out["alerts"] = compute_sitrep_alerts(target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map)
         print(json.dumps(out, indent=2))
         return 0
 
     decoded, sea_pieces, diplo = _print_status_from_state(state, session, sp)
 
+    forces: Optional[dict] = None
+    hand_pieces: List[dict] = []
+    if target_power and target_power in MAJOR_POWERS:
+        hdata = (state.get("hands") or {}).get(target_power) or {}
+        if hdata.get("accessible") and "pieces" in hdata:
+            hand_pieces = hdata["pieces"]
+        pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
+        forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_pieces)
+        rulers = extract_rulers((state.get("maps") or {}).get("Power Cards") or {})
+        rel_map = (state.get("maps") or {}).get("Religion") or {}
+        alerts = compute_sitrep_alerts(target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map)
+        if alerts:
+            print("Alerts:    " + " | ".join(alerts))
+
     print(f"\n=== Recent Log (#{since + 1}..#{latest_seq}, {len(entries)} line(s)) ===")
     if not entries:
         print("  (no new entries since last check)")
     else:
-        for e in entries[-args.log_limit:]:
+        for e in entries[-eff_log_limit:]:
             print(f"  #{e.get('seq')}: {e.get('text', '')}")
 
     if target_power and target_power in MAJOR_POWERS:
-        hands = state.get("hands") or {}
-        hdata = hands.get(target_power) or {}
+        hdata = (state.get("hands") or {}).get(target_power) or {}
         if hdata.get("accessible") and "pieces" in hdata:
             print()
-            _print_hand_cards(target_power, hdata["pieces"], brief=bool(args.brief_hand))
+            _print_hand_cards(target_power, hand_pieces, brief=bool(args.brief_hand or compact))
 
-        pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
-        forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_pieces)
-        print(f"\n=== {target_power} Forces ===")
-        if forces["armies"]:
-            for a in forces["armies"]:
-                u_str = ", ".join(f"{v} {k}" for k, v in a["units"].items())
-                ldr_s = f" + {', '.join(a['leaders'])}" if a["leaders"] else ""
-                fort_s = " [fort]" if a["fortified"] else ""
-                ctrl_s = f" (ctrl={a['controller']})" if a["controller"] != target_power else ""
-                print(f"  {a['space']:<16} {u_str or 'leader only'}{ldr_s}{fort_s}{ctrl_s}")
-        else:
-            print("  Armies: (none)")
-        nav_parts = [f"{n['space']}({n['count']})" for n in forces["navalPorts"]] + [
-            f"[{n['seaZone']}]({n['count']})" for n in forces["navalSeas"]
-        ]
-        if nav_parts:
-            print("  Naval:  " + ", ".join(nav_parts))
-        if forces["sieges"]:
-            print("  Sieges: " + ", ".join(forces["sieges"]))
-        if forces["unrestSpaces"]:
-            print("  Unrest: " + ", ".join(forces["unrestSpaces"]))
-        pool_s = forces.get("pool") or {}
-        if pool_s:
-            denoms = ", ".join(f"{v}x{k}" for k, v in pool_s.get("landCounters", {}).items()) or "none"
-            print(f"  Pool:   {pool_s.get('landStrength', 0)} land ({denoms}) | {pool_s.get('squadrons', 0)} ship(s)")
+        if not compact and forces is not None:
+            print(f"\n=== {target_power} Forces ===")
+            if forces["armies"]:
+                for a in forces["armies"]:
+                    u_str = ", ".join(f"{v} {k}" for k, v in a["units"].items())
+                    ldr_s = f" + {', '.join(a['leaders'])}" if a["leaders"] else ""
+                    fort_s = " [fort]" if a["fortified"] else ""
+                    ctrl_s = f" (ctrl={a['controller']})" if a["controller"] != target_power else ""
+                    print(f"  {a['space']:<16} {u_str or 'leader only'}{ldr_s}{fort_s}{ctrl_s}")
+            else:
+                print("  Armies: (none)")
+            nav_parts = [f"{n['space']}({n['count']})" for n in forces["navalPorts"]] + [
+                f"[{n['seaZone']}]({n['count']})" for n in forces["navalSeas"]
+            ]
+            if nav_parts:
+                print("  Naval:  " + ", ".join(nav_parts))
+            if forces["sieges"]:
+                print("  Sieges: " + ", ".join(forces["sieges"]))
+            if forces["unrestSpaces"]:
+                print("  Unrest: " + ", ".join(forces["unrestSpaces"]))
+            pool_s = forces.get("pool") or {}
+            if pool_s:
+                denoms = ", ".join(f"{v}x{k}" for k, v in pool_s.get("landCounters", {}).items()) or "none"
+                print(f"  Pool:   {pool_s.get('landStrength', 0)} land ({denoms}) | {pool_s.get('squadrons', 0)} ship(s)")
 
     return 0
 
@@ -706,7 +750,7 @@ def cmd_space(args: argparse.Namespace, base_url: str, viewer: str, _session: di
     return 0
 
 
-def cmd_refo(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_refo(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
     map_json = load_map_json()
     state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards"})
     live_map = state["maps"]["Map"]
@@ -730,10 +774,10 @@ def cmd_refo(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
         scan_zone = args.zone or args.target_zone or "All"
         tzone = args.target_zone or scan_zone
         rows = []
-        for sp_name, sp in sorted(decoded.items()):
-            if not sp["christian"]:
+        for sp_name, sp_obj in sorted(decoded.items()):
+            if not sp_obj["christian"]:
                 continue
-            if norm_key(scan_zone) != "all" and norm_key(sp["language"]) != norm_key(scan_zone):
+            if norm_key(scan_zone) != "all" and norm_key(sp_obj["language"]) != norm_key(scan_zone):
                 continue
             info = analyze_refo_space(
                 sp_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, tzone
@@ -782,32 +826,150 @@ def cmd_refo(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
     info = analyze_refo_space(
         sp_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, args.target_zone
     )
-    if args.json:
-        print(json.dumps(info, indent=2))
+
+    want_roll = bool(getattr(args, "roll", False) or getattr(args, "apply", False))
+    deb_bonus = getattr(args, "debater_bonus", None)
+    extra_dice = int(getattr(args, "extra_dice", 0) or 0)
+    force = bool(getattr(args, "force", False))
+
+    if not want_roll:
+        if args.json:
+            print(json.dumps(info, indent=2))
+            return 0
+
+        print(f"=== {attempt_name}: {sp_name} [{info['controller']} | {info['religion']} | lang={info['language'] or 'None'}] ===")
+        if info["eligibilityError"]:
+            print(f"Eligibility: INELIGIBLE — {info['eligibilityError']}")
+        elif info["eligibilityReasons"]:
+            print(f"Eligibility: ELIGIBLE ({'; '.join(info['eligibilityReasons'][:4])})")
+        else:
+            print("Eligibility: INELIGIBLE (not adjacent to opposing religion / reformer / Jesuit / shared sea port)")
+
+        prot_total = info["protestantTotalDice"]
+        prot_base = info["protestantBaseDice"]
+        prot_bonus = info["protestantBonusDice"]
+        print(f"Protestant:  {prot_total}d6" + (f" (base {prot_base} + bonus {prot_bonus})" if prot_bonus else ""))
+        for s in info["protestantSources"]:
+            print(f"  {s}")
+        print(f"Papacy:      {info['catholicDice']}d6")
+        for s in info["catholicSources"]:
+            print(f"  {s}")
+        print(f"Ties/Auto:   {info['tieRule']}")
+        print(f"Context:     English ruler={english_ruler} | Papal ruler={papal_ruler} | PrintingPress={printing_press}")
+        if info["ignoredAdjacent"]:
+            print("Ignored adj: " + ", ".join(info["ignoredAdjacent"]))
+        print("Tip:         Run with `--roll --apply` (and `--debater-bonus <Name>` / `--extra-dice N`) to roll & flip in 1 call.")
         return 0
 
-    print(f"=== {attempt_name}: {sp_name} [{info['controller']} | {info['religion']} | lang={info['language'] or 'None'}] ===")
-    if info["eligibilityError"]:
-        print(f"Eligibility: INELIGIBLE — {info['eligibilityError']}")
-    elif info["eligibilityReasons"]:
-        print(f"Eligibility: ELIGIBLE ({'; '.join(info['eligibilityReasons'][:4])})")
-    else:
-        print("Eligibility: INELIGIBLE (not adjacent to opposing religion / reformer / Jesuit / shared sea port)")
+    # Rolling / Applying Reformation or Counter-Reformation attempt
+    att_side = "Papacy" if is_counter else "Protestant"
+    def_side = "Protestant" if is_counter else "Papacy"
+    if not info["eligible"] and not force:
+        err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
+        print(f"BLOCKED: {sp_name} is INELIGIBLE — {err_msg} (pass --force for special event overrides).", file=sys.stderr)
+        return 2
 
-    prot_total = info["protestantTotalDice"]
-    prot_base = info["protestantBaseDice"]
-    prot_bonus = info["protestantBonusDice"]
-    print(f"Protestant:  {prot_total}d6" + (f" (base {prot_base} + bonus {prot_bonus})" if prot_bonus else ""))
-    for s in info["protestantSources"]:
-        print(f"  {s}")
-    print(f"Papacy:      {info['catholicDice']}d6")
-    for s in info["catholicSources"]:
-        print(f"  {s}")
-    print(f"Ties/Auto:   {info['tieRule']}")
-    print(f"Context:     English ruler={english_ruler} | Papal ruler={papal_ruler} | PrintingPress={printing_press}")
-    if info["ignoredAdjacent"]:
-        print("Ignored adj: " + ", ".join(info["ignoredAdjacent"]))
-    print("Reminder:    Add +1d if committing an applicable debater (e.g., Bucer, Tetzel) or 95 Theses / event bonus.")
+    # Check per-impulse guardrails (Rule 18.2 / 18.3: max 1 attempt/space/impulse, max 1 debater bonus/impulse)
+    if sp and session and not force:
+        try:
+            rt = load_runtime(sp, session)
+            imp = rt.get("impulse") or {}
+            if imp.get("power") == att_side:
+                if sp_name in (imp.get("refoSpaces") or []):
+                    print(f"BLOCKED: {sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3; --force to override).", file=sys.stderr)
+                    return 2
+                if deb_bonus and imp.get("debaterBonusUsed"):
+                    print("BLOCKED: A debater bonus was already used this impulse (Rule 18.2 max 1/impulse; --force to override).", file=sys.stderr)
+                    return 2
+        except Exception:
+            pass
+
+    att_dice = (info["catholicDice"] if is_counter else info["protestantTotalDice"]) + extra_dice + (1 if deb_bonus else 0)
+    def_dice = info["protestantTotalDice"] if is_counter else info["catholicDice"]
+
+    # Commit named debater if requested and currently uncommitted
+    committed_deb: Optional[str] = None
+    if deb_bonus:
+        rel_state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Religion"})
+        for p in (rel_state.get("maps", {}).get("Religion") or {}).get("pieces") or []:
+            props = p.get("properties") or {}
+            if "DebateVal" not in props or str(p.get("location") or "") == "offboard":
+                continue
+            dname = str(p.get("basicName") or p.get("name") or "")
+            if norm_key(dname) == norm_key(deb_bonus):
+                comm = str(props.get("Commitment") or p.get("name") or "")
+                if not comm.lower().startswith("comm"):
+                    http_post_json(base_url, "/api/pieces/command", {"pieceId": p["id"], "command": "Commit", "actor": att_side})
+                    committed_deb = dname
+                break
+
+    lbl = f"{'Counter-Refo' if is_counter else 'Reformation'} at {sp_name}"
+    d_att: List[int] = []
+    d_def: List[int] = []
+    if att_dice > 0:
+        r_att = http_post_json(base_url, "/api/dice/roll", {"actor": att_side, "count": att_dice, "label": f"{lbl} — {att_side}"})
+        d_att = parse_dice_results(r_att.get("newLogLines") or [])
+    if def_dice > 0:
+        r_def = http_post_json(base_url, "/api/dice/roll", {"actor": def_side, "count": def_dice, "label": f"{lbl} — {def_side}"})
+        d_def = parse_dice_results(r_def.get("newLogLines") or [])
+
+    hi_att = max(d_att) if d_att else 0
+    hi_def = max(d_def) if d_def else 0
+    att_wins = (def_dice == 0 and att_dice > 0) or (hi_att > hi_def) or (hi_att == hi_def and info["attackerWinsTies"] and att_dice > 0)
+
+    # Record space & debater bonus in impulse ledger
+    def _rec_refo(rt: dict) -> None:
+        imp = rt.get("impulse") or {}
+        if imp.get("power") != att_side:
+            imp["power"] = att_side
+        if sp_name not in imp.setdefault("refoSpaces", []):
+            imp["refoSpaces"].append(sp_name)
+        if deb_bonus:
+            imp["debaterBonusUsed"] = True
+        rt["impulse"] = imp
+
+    update_impulse_runtime(sp, session, _rec_refo)
+
+    applied = False
+    target_rel = "Catholic" if is_counter else "Protestant"
+    if att_wins and bool(getattr(args, "apply", False)):
+        sp_obj = decoded[sp_name]
+        pid = sp_obj.get("keyMarkerId") or sp_obj.get("hexMarkerId")
+        if pid:
+            cmd_flip_name = "Convert to Catholic" if is_counter else "Convert to Protestant"
+            http_post_json(base_url, "/api/pieces/command", {"pieceId": pid, "command": cmd_flip_name, "actor": att_side})
+            applied = True
+
+    result_obj = {
+        "space": sp_name,
+        "counter": is_counter,
+        "attSide": att_side,
+        "defSide": def_side,
+        "attDice": att_dice,
+        "defDice": def_dice,
+        "attRolls": d_att,
+        "defRolls": d_def,
+        "attHigh": hi_att,
+        "defHigh": hi_def,
+        "attackerWinsTies": info["attackerWinsTies"],
+        "attackerWins": att_wins,
+        "committedDebater": committed_deb,
+        "applied": applied,
+    }
+    if args.json:
+        print(json.dumps(result_obj, indent=2))
+        return 0
+
+    print(f"=== {lbl} ({att_side} {att_dice}d6 vs {def_side} {def_dice}d6) ===")
+    if committed_deb:
+        print(f"  Committed {committed_deb} (+1d6 bonus)")
+    print(f"  {att_side:<10}: {d_att} (high={hi_att})")
+    print(f"  {def_side:<10}: {d_def} (high={hi_def})" if def_dice > 0 else f"  {def_side:<10}: 0d6 (automatic win!)")
+    if att_wins:
+        verb = f"CONVERTED to {target_rel}!" if applied else f"SUCCEEDS! Run `./his flip {sp_name} --religion {target_rel}` (or pass `--apply`)."
+        print(f"  Result:     {att_side} WINS ({hi_att} vs {hi_def}) -> {sp_name} {verb}")
+    else:
+        print(f"  Result:     {def_side} HOLDS ({hi_def} vs {hi_att}) -> {sp_name} remains {info['religion']}.")
     return 0
 
 
@@ -1610,7 +1772,20 @@ def cmd_purge_diplomacy(args: argparse.Namespace, base_url: str, _viewer: str, _
     return 0
 
 
-def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, session: dict, _sp: Optional[str]) -> int:
+    caller_role, _ = detect_caller_role(session)
+    human_power = normalize_role(session.get("humanPower"))
+    if caller_role and caller_role != "GM":
+        if caller_role not in ("Papacy", "Protestant"):
+            print(f"ERROR: Only GM, Papacy, or Protestant may invoke `./his debate` (detected role: {caller_role}).", file=sys.stderr)
+            return 2
+        if human_power in ("Papacy", "Protestant"):
+            print(
+                f"PAUSE: Human plays {human_power} — pause and notify GM via `./his send --to GM \"[PAUSE] ...\"` to resolve this Theological Debate.",
+                file=sys.stderr,
+            )
+            return 2
+
     zone_map = {"german": "Lutheran", "lutheran": "Lutheran", "french": "Calvinist", "calvinist": "Calvinist", "english": "Anglican", "anglican": "Anglican"}
     zone_canon_map = {"Lutheran": "German", "Calvinist": "French", "Anglican": "English"}
     prot_rel = zone_map.get(norm_key(args.zone))
@@ -1623,34 +1798,42 @@ def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, _session: d
         print(f"ERROR: --side must be Papacy or Protestant (got '{args.side}').", file=sys.stderr)
         return 2
 
-    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Religion"})
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Religion,Map"})
     bonus_idx = debater_bonus_map()
     debaters: List[dict] = []
-    for p in (state["maps"].get("Religion") or {}).get("pieces") or []:
-        props = p.get("properties") or {}
-        if "DebateVal" not in props:
-            continue
-        loc = str(p.get("location") or "")
-        if loc == "offboard":
-            continue
-        dname = str(p.get("basicName") or p.get("name"))
-        comm = str(props.get("Commitment") or p.get("name") or "")
-        debaters.append({
-            "id": p["id"],
-            "name": dname,
-            "val": int(props.get("DebateVal") or 0),
-            "religion": str(props.get("Religion") or ""),
-            "committed": comm.lower().startswith("comm"),
-            "meta": bonus_idx.get(norm_key(dname)) or {},
-        })
+    seen_ids: Set[str] = set()
+    for map_name in ("Religion", "Map"):
+        for p in (state["maps"].get(map_name) or {}).get("pieces") or []:
+            props = p.get("properties") or {}
+            dname = str(p.get("basicName") or p.get("name") or "")
+            loc = str(p.get("location") or "")
+            # Normal debaters live on Religion; excommunicated Luther may sit on Map Turn Track
+            is_excomm_luther = (map_name == "Map" and norm_key(dname) == "luther" and "turn" in loc.lower())
+            if not is_excomm_luther and ("DebateVal" not in props or loc == "offboard" or map_name != "Religion"):
+                continue
+            if p["id"] in seen_ids:
+                continue
+            seen_ids.add(p["id"])
+            comm = str(props.get("Commitment") or p.get("name") or ("Committed" if is_excomm_luther else ""))
+            val = int(props.get("DebateVal") or (4 if is_excomm_luther else 0))
+            rel = str(props.get("Religion") or ("Lutheran" if is_excomm_luther else ""))
+            debaters.append({
+                "id": p["id"],
+                "name": dname,
+                "val": val,
+                "religion": rel,
+                "committed": comm.lower().startswith("comm") or is_excomm_luther,
+                "excommunicated": is_excomm_luther,
+                "meta": bonus_idx.get(norm_key(dname)) or {},
+            })
 
     excluded = {norm_key(x) for x in split_csv_args(args.exclude)}
     att_rel = "Catholic" if att_side == "Papacy" else prot_rel
     def_rel = prot_rel if att_side == "Papacy" else "Catholic"
 
-    att_pool = [d for d in debaters if d["religion"] == att_rel and not d["committed"] and norm_key(d["name"]) not in excluded]
+    att_pool = [d for d in debaters if d["religion"] == att_rel and not d["committed"] and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
     want_comm = norm_key(args.target).startswith("comm")
-    def_pool = [d for d in debaters if d["religion"] == def_rel and (d["committed"] == want_comm) and norm_key(d["name"]) not in excluded]
+    def_pool = [d for d in debaters if d["religion"] == def_rel and (d["committed"] == want_comm) and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
 
     def pick_debater(pool: List[dict], explicit: Optional[str], role_lbl: str) -> dict:
         if explicit:
@@ -1695,17 +1878,53 @@ def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, _session: d
         notes.append(f"Aleander mandatory +{bonus_flip} extra space flip to winner!")
     if att_eff.get("ignoreLossOn56") or def_eff.get("ignoreLossOn56"):
         notes.append("Campeggio active (roll 1d6 if Papacy loses; 5-6 ignores result!)")
+    if defender.get("excommunicated"):
+        notes.append(f"{defender['name']} is excommunicated (substituted via Here I Stand -> committed dice)")
 
     att_dice = max(1, att_dice)
     def_dice = max(1, def_dice)
     def_side = "Protestant" if att_side == "Papacy" else "Papacy"
 
-    if args.dry_run:
-        print(f"[DRY-RUN] {lang_zone} Debate ({att_side} attacks {args.target}):")
-        print(f"  Attacker: {attacker['name']} (val {attacker['val']}, {'comm' if attacker['committed'] else 'uncomm'}) -> {att_dice}d6")
-        print(f"  Defender: {defender['name']} (val {defender['val']}, {'comm' if defender['committed'] else 'uncomm'}) -> {def_dice}d6")
+    if args.draw or args.dry_run:
+        # Check fog-of-war-safe Here I Stand / Wartburg eligibility for German debates
+        sub_check: Optional[dict] = None
+        if lang_zone == "German" and not args.dry_run:
+            code, resp = http_request_status("POST", base_url, "/api/reactions/eligible", payload={"trigger": "debate_german", "actor": att_side})
+            if code == 200 and resp.get("ok"):
+                sub_check = resp
+        if args.json:
+            print(json.dumps({
+                "stage": "draw",
+                "zone": lang_zone,
+                "attSide": att_side,
+                "defSide": def_side,
+                "attacker": attacker,
+                "defender": defender,
+                "attDice": att_dice,
+                "defDice": def_dice,
+                "notes": notes,
+                "reactionEligible": (sub_check or {}).get("eligibleSides"),
+            }, indent=2))
+            return 0
+        tag = "[DRAW]" if args.draw else "[DRY-RUN]"
+        print(f"{tag} {lang_zone} Debate ({att_side} attacks {args.target}):")
+        print(f"  Attacker ({att_side}): {attacker['name']} (val {attacker['val']}, {'comm' if attacker['committed'] else 'uncomm'}) -> {att_dice}d6")
+        print(f"  Defender ({def_side}): {defender['name']} (val {defender['val']}, {'comm' if defender['committed'] else 'uncomm'}) -> {def_dice}d6")
         if notes:
             print("  Notes:    " + " | ".join(notes))
+        if sub_check is not None:
+            elig = sub_check.get("eligibleSides") or []
+            if "Protestant" in elig and norm_key(defender["name"]) != "luther":
+                print(
+                    "  Window:   Protestant holds an eligible German-debate card (Here I Stand) — "
+                    "prompt via `./his react --trigger debate_german --to Protestant --announce \"...\"` before resolving!"
+                )
+            else:
+                print("  Window:   [ALL CLEAR] No Protestant German-debate substitution card eligible — proceed to `--resolve`!")
+        print(
+            f"  Next:     `./his debate --zone {lang_zone} --side {att_side} --target {args.target} "
+            f"--attacker \"{attacker['name']}\" --defender \"{defender['name']}\" --resolve --apply`"
+        )
         return 0
 
     lbl = f"{lang_zone} Debate: {attacker['name']} ({att_dice}d6) vs {defender['name']} ({def_dice}d6)"
@@ -1720,6 +1939,41 @@ def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, _session: d
         if not deb["committed"]:
             http_post_json(base_url, "/api/pieces/command", {"pieceId": deb["id"], "command": "Commit", "actor": side_owner})
 
+    fate_applied = False
+    winner = None
+    loser_deb = None
+    margin = abs(h_att - h_def)
+    flips = margin + bonus_flip
+    fatal = False
+    if h_att != h_def:
+        winner = att_side if h_att > h_def else def_side
+        loser_deb = defender if h_att > h_def else attacker
+        fatal = margin > loser_deb["val"]
+        if fatal and getattr(args, "apply", False):
+            fate_cmd = "Burned at the Stake!" if winner == "Papacy" else "Disgraced!"
+            http_post_json(base_url, "/api/pieces/command", {"pieceId": loser_deb["id"], "command": fate_cmd, "actor": winner})
+            fate_applied = True
+
+    if args.json:
+        print(json.dumps({
+            "zone": lang_zone,
+            "attacker": attacker["name"],
+            "defender": defender["name"],
+            "attDice": att_dice,
+            "defDice": def_dice,
+            "attRolls": d_att,
+            "defRolls": d_def,
+            "attHits": h_att,
+            "defHits": h_def,
+            "winner": winner,
+            "margin": margin,
+            "flips": flips if winner else 0,
+            "fatal": fatal,
+            "fateApplied": fate_applied,
+            "notes": notes,
+        }, indent=2))
+        return 0
+
     print(f"=== {lbl} ===")
     print(f"  {att_side:<10} {attacker['name']:<14} ({att_dice}d6): {d_att} -> {h_att} hit(s)")
     print(f"  {def_side:<10} {defender['name']:<14} ({def_dice}d6): {d_def} -> {h_def} hit(s)")
@@ -1729,13 +1983,10 @@ def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, _session: d
     if h_att == h_def:
         print("  Result:    TIE! Both debaters committed — proceed to Round 2 (unless this was Round 2).")
     else:
-        winner = att_side if h_att > h_def else def_side
-        loser_deb = defender if h_att > h_def else attacker
-        margin = abs(h_att - h_def)
-        flips = margin + bonus_flip
-        fatal = margin > loser_deb["val"]
+        assert winner is not None and loser_deb is not None
         fate = ("BURNED AT THE STAKE!" if winner == "Papacy" else "DISGRACED!") if fatal else f"survives ({margin} <= {loser_deb['val']})"
-        print(f"  Result:    {winner} WINS by {margin} -> flip {flips} space(s) in {lang_zone} zone! {loser_deb['name']} {fate}")
+        app_s = " [APPLIED in VASSAL]" if fate_applied else (" (pass `--apply` or run `./his command` to burn/disgrace)" if fatal else "")
+        print(f"  Result:    {winner} WINS by {margin} -> flip {flips} space(s) in {lang_zone} zone! {loser_deb['name']} {fate}{app_s}")
     return 0
 
 
@@ -1782,7 +2033,7 @@ def cmd_winter_check(args: argparse.Namespace, base_url: str, viewer: str, _sess
     return 0
 
 
-def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, sp: Optional[str]) -> int:
     map_json = load_map_json()
     state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Land/Naval Units"})
     live_map = state["maps"]["Map"]
@@ -1853,6 +2104,10 @@ def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _se
             print("  Skipped capitals:      " + "; ".join(cap_skips))
         return 0
 
+    if not getattr(args, "no_checkpoint", False):
+        cur_turn = (state.get("turn") or {}).get("turn", "x")
+        auto_checkpoint_save(base_url, f"t{cur_turn}-pre-winter-cleanup", sp)
+
     del_ids = [p["id"] for p in major_allies + piracy_markers]
     if del_ids:
         http_post_json(base_url, "/api/pieces/delete", {"pieceIds": del_ids, "actor": "GM"})
@@ -1912,7 +2167,7 @@ def _match_hand_card(query: str, pieces: List[dict]) -> dict:
     raise ValueError(f"Card '{query}' not found in hand.")
 
 
-def cmd_play(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_play(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
     side = normalize_role(args.actor) if args.actor and args.actor != "GM" else (viewer if viewer in MAJOR_POWERS else None)
     if not side or side not in MAJOR_POWERS:
         print("ERROR: Specify a Major Power via HIS_ROLE or --actor <Power>.", file=sys.stderr)
@@ -1998,10 +2253,18 @@ def cmd_play(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
         return 0
 
     resp = http_post_json(base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": chosen_cmd, "actor": side})
+    if mode == "cp":
+        cp_val = int(info["cp"]) if info["cp"] is not None and str(info["cp"]).isdigit() else None
+        update_impulse_runtime(sp, session, lambda rt: record_impulse_card(rt, side, info["title"], cp_val))
+    elif mode == "event":
+        # Some events also grant CP (e.g. Six Wives = 5 CP); record card title without capping CP
+        update_impulse_runtime(sp, session, lambda rt: record_impulse_card(rt, side, info["title"], None))
     if args.json:
         print(json.dumps(resp, indent=2))
         return 0
     print(f"{side} executed '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, logSeq=#{resp.get('logSeq', '?')})")
+    if mode == "cp" and info["cp"] is not None:
+        print(f"  Impulse CP budget initialized: {info['cp']} CP")
     for ln in resp.get("newLogLines") or []:
         print(f"  {ln}")
     return 0
@@ -2121,7 +2384,7 @@ def cmd_capture_key(args: argparse.Namespace, base_url: str, viewer: str, _sessi
     return 0
 
 
-def cmd_deal_turn(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_deal_turn(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, sp: Optional[str]) -> int:
     map_json = load_map_json()
     tables_json = load_tables_json()
     state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards"})
@@ -2167,6 +2430,10 @@ def cmd_deal_turn(args: argparse.Namespace, base_url: str, viewer: str, _session
     if args.dry_run:
         print("[DRY-RUN] Re-run without --dry-run to purge stray (D) cards and deal.")
         return 0
+
+    if not getattr(args, "no_checkpoint", False):
+        cur_turn = (state.get("turn") or {}).get("turn", "x")
+        auto_checkpoint_save(base_url, f"t{cur_turn}-pre-deal", sp)
 
     actor = normalize_power(args.actor) or args.actor
     purge_resp = http_post_json(base_url, "/api/decks/purge-diplomacy", {"deck": args.deck, "actor": actor})
@@ -2257,8 +2524,10 @@ def cmd_button(args: argparse.Namespace, base_url: str, _viewer: str, _session: 
     return 0
 
 
-def cmd_turn(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_turn(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, sp: Optional[str]) -> int:
     actor = normalize_power(args.actor) or args.actor
+    if args.turn_action == "next" and not getattr(args, "no_checkpoint", False):
+        auto_checkpoint_save(base_url, "pre-turn-next", sp)
     payload: Dict[str, Any] = {"action": args.turn_action, "actor": actor}
     if args.value is not None:
         payload["value"] = str(args.value)
@@ -2410,10 +2679,11 @@ def build_parser() -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[common_sub], **kwargs)
 
     # --- Queries ---
-    p_sit = add_sub("sitrep", help="1-call impulse startup: status + per-role log delta + own hand + own forces/pool.")
+    p_sit = add_sub("sitrep", help="1-call impulse startup: status + alerts + log delta + own hand + own forces/pool.")
     p_sit.add_argument("--power", default=None, help="Power whose forces to summarize (defaults to own role)")
     p_sit.add_argument("--log-limit", type=int, default=40, help="Max recent log lines to print (default: 40)")
     p_sit.add_argument("--brief-hand", action="store_true", help="Omit verbatim card text in hand section")
+    p_sit.add_argument("--compact", action="store_true", help="Compact mode for fast reaction wakeups (brief hand, <=12 log lines, omits forces)")
     p_sit.add_argument("--no-advance", action="store_true", help="Do not advance per-viewer log cursor")
     p_sit.set_defaults(func=cmd_sitrep)
 
@@ -2445,12 +2715,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--verbose", action="store_true", help="Print full blocks even when >15 spaces match")
     p_sp.set_defaults(func=cmd_space)
 
-    p_refo = add_sub("refo", help="Compute Rule 18.3 Reformation (or --counter 18.4) for one space or ranked --zone scan.")
+    p_refo = add_sub("refo", help="Compute (and optionally --roll / --apply) Rule 18.3 Reformation or --counter 18.4.")
     p_refo.add_argument("space", nargs="?", default=None, help="Target space name (omit with --zone for ranked scan)")
     p_refo.add_argument("--zone", default=None, help="Scan & rank eligible spaces in a zone (German, French, English, All)")
     p_refo.add_argument("--counter", action="store_true", help="Compute Counter Reformation (Rule 18.4)")
     p_refo.add_argument("--target-zone", default=None, help="Target language zone of the action/event")
     p_refo.add_argument("--limit", type=int, default=20, help="Max ranked targets in --zone scan (default: 20)")
+    p_refo.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and determine winner")
+    p_refo.add_argument("--apply", action="store_true", help="Roll and automatically flip space religion if attacker wins")
+    p_refo.add_argument("--debater-bonus", default=None, help="Commit named debater for +1d6 (enforces 1 debater bonus/impulse)")
+    p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice (e.g. +1 for 95 Theses / event bonus)")
+    p_refo.add_argument("--force", action="store_true", help="Override eligibility or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
 
     p_int = add_sub("interceptors", help="Compute Rule 13.2 legal interceptors, defenders, or sea-zone piracy dice.")
@@ -2616,6 +2891,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlt.add_argument("--deck", default="Cards", help="Source deck (default: Cards)")
     p_dlt.add_argument("--override", action="append", default=[], help="Override Power:Count (e.g. --override France:5)")
     p_dlt.add_argument("--force", action="store_true", help="Deal even if played Home Cards are still on Power Cards")
+    p_dlt.add_argument("--no-checkpoint", action="store_true", help="Skip rolling auto-checkpoint before dealing")
     p_dlt.add_argument("--dry-run", action="store_true", help="Preview calculation without mutating VASSAL")
     p_dlt.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_dlt.set_defaults(func=cmd_deal_turn)
@@ -2642,15 +2918,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dk.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_dk.set_defaults(func=cmd_deck)
 
-    p_dbt = add_sub("debate", help="[GM] Resolve a Theological Debate round (draw, bonuses, roll, commit).")
+    p_dbt = add_sub("debate", help="Draw (`--draw`) or resolve (`--resolve --apply`) a Theological Debate (GM or AI-vs-AI Papacy/Protestant).")
     p_dbt.add_argument("--zone", required=True, help="Language zone (German, French, English)")
     p_dbt.add_argument("--target", default="uncommitted", choices=["uncommitted", "committed"], help="Defender commitment pool")
     p_dbt.add_argument("--side", default="Papacy", help="Attacking power (Papacy or Protestant)")
     p_dbt.add_argument("--attacker", default=None, help="Named attacker debater (e.g. Eck)")
-    p_dbt.add_argument("--defender", default=None, help="Named defender debater")
+    p_dbt.add_argument("--defender", default=None, help="Named defender debater (e.g. Luther)")
     p_dbt.add_argument("--exclude", action="append", default=[], help="Excluded debater name(s)")
     p_dbt.add_argument("--papal-mod", type=int, default=0, help="Modifier to Papal dice")
     p_dbt.add_argument("--prot-mod", type=int, default=0, help="Modifier to Protestant dice")
+    p_dbt.add_argument("--draw", action="store_true", help="Stage 1: draw debaters & check Here I Stand / Wartburg eligibility without rolling")
+    p_dbt.add_argument("--resolve", action="store_true", help="Stage 2: roll dice and commit debaters (default when --draw omitted)")
+    p_dbt.add_argument("--apply", action="store_true", help="Also execute 'Burned at the Stake!' / 'Disgraced!' if margin > loser value")
     p_dbt.add_argument("--dry-run", action="store_true", help="Preview without rolling or committing")
     p_dbt.set_defaults(func=cmd_debate)
 
@@ -2658,12 +2937,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wc.set_defaults(func=cmd_winter_check)
 
     p_wcl = add_sub("winter-cleanup", help="[GM] Execute Rules 19.5-19.8 Winter cleanup (clear alliances/piracy, +1 capital regulars).")
+    p_wcl.add_argument("--no-checkpoint", action="store_true", help="Skip rolling auto-checkpoint before cleanup")
     p_wcl.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without mutating VASSAL")
     p_wcl.set_defaults(func=cmd_winter_cleanup)
 
     p_trn = add_sub("turn", help="[GM] Advance/retreat/set VASSAL TurnTracker (note: `next` fires End Turn automatically!).")
     p_trn.add_argument("turn_action", choices=["next", "prev", "set"], help="next, prev, or set")
     p_trn.add_argument("--value", default=None, help="Target turn number when using `set`")
+    p_trn.add_argument("--no-checkpoint", action="store_true", help="Skip rolling auto-checkpoint before `turn next`")
     p_trn.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_trn.set_defaults(func=cmd_turn)
 
@@ -2679,6 +2960,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_load.add_argument("name", help="Checkpoint name or explicit path")
     p_load.add_argument("--side", default=None, help="Seated side to assume on load")
     p_load.set_defaults(func=cmd_load)
+
+    # --- High-Level Gameplay & End-of-Turn Verbs (diplo-mark, activate-minor, draw, spaces, reach, spring-targets, march, sail, battle, assault, piracy, track, vp-audit, new-world, turn-advance) ---
+    _gp_parsers: Dict[str, argparse.ArgumentParser] = {}
+
+    class _SubAdapter:
+        def add_parser(self, name: str, **kwargs: Any) -> argparse.ArgumentParser:
+            sp_p = add_sub(name, **kwargs)
+            _gp_parsers[name] = sp_p
+            return sp_p
+
+    def _register_gp(name: str, fn: Any) -> None:
+        _gp_parsers[name].set_defaults(func=fn)
+
+    register_gameplay_subcommands(_SubAdapter(), _register_gp)
 
     # --- Multi-Agent Orchestration (session, init, tag, bootstrap, send, diplomacy, poll, react, watch, next, ...) ---
     register_orchestrator_subcommands(add_sub)

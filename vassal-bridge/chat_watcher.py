@@ -36,9 +36,11 @@ from bridge_common import (
     ALL_POWERS,
     DEFAULT_URL,
     BridgeConnectionError,
+    any_pane_queue_has_items,
     deliver_tmux,
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
+    flush_all_pane_queues,
     flush_gm_queue as common_flush_gm_queue,
     format_duration,
     gm_queue_has_items,
@@ -51,9 +53,11 @@ from bridge_common import (
     load_session_optional,
     normalize_role,
     parse_pane_spec,
+    reset_impulse_ledger,
     runtime_lock,
     sanitize_single_line,
     save_runtime_atomic,
+    set_active_power,
     verify_tmux_pane,
     _is_barrier_expired,
 )
@@ -67,9 +71,12 @@ CHAT_LINE_RE = re.compile(r"^(?:-\s*)?<([^<>]+)>\s*-\s*(.+)$")
 # Matches @Role mentions not preceded by an identifier character
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_-]*)")
 
+# Matches leading addressee block(s) at the start of a baton/directed chat line (e.g. "@France ..." or "@France @England ...")
+LEADING_MENTIONS_RE = re.compile(r"^((?:@[A-Za-z][A-Za-z0-9_-]*[\s,;:/-]*)+)")
+
 SILENT_CHAT_PREFIX_RE = re.compile(r"^\[(?:act|action|info|log|silent)\b[^\]]*\]", re.IGNORECASE)
 
-# Human quick commands in VASSAL Chatter (routed straight to GM without waking idle AIs)
+# Human quick commands in VASSAL Chatter (routed to GM, with optional fast-path baton handoff on /done & /pass)
 HUMAN_QUICK_CMD_RE = re.compile(r"^/(done|pass|pass-impulse|pause)(?:\s+(.*))?$", re.IGNORECASE)
 
 # Unsubmitted message prefixes our own harness sends to AI panes (for dropped-Enter recovery)
@@ -111,6 +118,18 @@ def extract_mentions(message: str) -> Tuple[Set[str], bool]:
     return roles, broadcast
 
 
+def extract_leading_mentions(message: str) -> Tuple[Set[str], bool]:
+    """
+    Extract @mentioned roles appearing ONLY in the leading addressee prefix of a message
+    (e.g., `@France ... (pass to @Papacy next)` -> `({'France'}, False)`).
+    Prevents incidental body mentions inside baton handoffs from waking downstream powers early.
+    """
+    lm = LEADING_MENTIONS_RE.match(message.strip())
+    if not lm:
+        return set(), False
+    return extract_mentions(lm.group(1))
+
+
 @dataclass
 class WatcherConfig:
     url: str = DEFAULT_URL
@@ -125,9 +144,11 @@ class WatcherConfig:
     watchdog_enabled: bool = True
     react_nudge_sec: float = 60.0
     poll_nudge_sec: float = 150.0
+    turn_nudge_sec: float = 150.0
     escalate_after_sec: float = 60.0
     dialog_watch_enabled: bool = True
     dialog_poll_sec: float = 8.0
+    fast_human_done: bool = True
     dry_run: bool = False
     verbose: bool = False
 
@@ -180,18 +201,122 @@ def resolve_sender(raw_sender: str, cfg: WatcherConfig) -> Tuple[Optional[str], 
     return None, True, raw_sender
 
 
+def _fast_handoff_human_turn(
+    cmd_word: str,
+    extra: str,
+    cfg: WatcherConfig,
+    config_path: Optional[str],
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """
+    Fast-path baton handoff when the Human types `/done [summary]` or `/pass [summary]` in VASSAL chat.
+    Returns (next_ai_power_or_None, phase_end_note_or_None, did_handoff).
+    Never runs when `diplomacyOpen=true`, when `--gm` is in `extra`, or when `config_path` is absent.
+    """
+    if not cfg.fast_human_done or not config_path or not os.path.isfile(config_path):
+        return None, None, False
+    if cmd_word not in ("done", "pass") or "--gm" in extra.lower():
+        return None, None, False
+    human_p = normalize_role(cfg.human_power)
+    if not human_p or human_p not in ALL_POWERS:
+        return None, None, False
+
+    passed = (cmd_word == "pass")
+    clean_extra = sanitize_single_line(extra)
+    next_power: Optional[str] = None
+    phase_ended = False
+    phase = "action"
+    skipped: List[str] = []
+
+    try:
+        with runtime_lock(config_path):
+            session = load_session(config_path)
+            rt = load_runtime(config_path, session)
+            if rt.get("diplomacyOpen"):
+                return None, None, False
+            phase = str(rt.get("phase") or "action").strip().lower()
+            if phase not in ("action", "spring", "dow"):
+                return None, None, False
+
+            rt["impulsePassers"] = []
+            reset_impulse_ledger(rt)
+
+            if phase in ("spring", "dow"):
+                order = [p for p in ALL_POWERS if not (phase == "spring" and p == "Protestant")]
+                idx = order.index(human_p) if human_p in order else -1
+                phase_ended = (idx == -1) or (idx + 1 >= len(order))
+                next_power = None if phase_ended else order[idx + 1]
+                set_active_power(rt, None if phase_ended else next_power, phase=phase)
+                if not cfg.dry_run:
+                    save_runtime_atomic(config_path, rt)
+            else:
+                consec = int(rt.get("consecutivePasses", 0) or 0)
+                consec = (consec + 1) if passed else 0
+                hand_counts: Dict[str, int] = {}
+                code, health = http_request_status("GET", cfg.url, "/api/health", timeout=5.0)
+                if code == 200 and isinstance(health.get("handCounts"), dict):
+                    for p in ALL_POWERS:
+                        cnt = health["handCounts"].get(p)
+                        if isinstance(cnt, int):
+                            hand_counts[p] = cnt
+                start_idx = ALL_POWERS.index(human_p)
+                phase_ended = consec >= 6
+                if not phase_ended:
+                    for offset in range(1, 7):
+                        cand = ALL_POWERS[(start_idx + offset) % 6]
+                        if cand == human_p:
+                            next_power = cand
+                            break
+                        if hand_counts.get(cand, 1) == 0:
+                            skipped.append(cand)
+                            consec += 1
+                            if consec >= 6:
+                                phase_ended = True
+                                break
+                            continue
+                        next_power = cand
+                        break
+                rt["consecutivePasses"] = 0 if phase_ended else consec
+                set_active_power(rt, None if phase_ended else next_power, phase="action")
+                if not cfg.dry_run:
+                    save_runtime_atomic(config_path, rt)
+    except Exception:
+        return None, None, False
+
+    if phase_ended:
+        note = f"{phase.upper()} ended" + (" (6 consecutive passes)" if phase == "action" else "")
+        return None, note, True
+
+    if not next_power or next_power == human_p or next_power not in cfg.panes:
+        return None, None, False
+
+    skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
+    cue_tail = (
+        "Your Spring Deployment!" if phase == "spring"
+        else ("Your Declarations of War!" if phase == "dow" else "Your impulse!")
+    )
+    act_txt = clean_extra or ("passed." if passed else f"{human_p} completed {phase}.")
+    chat_msg = f"@{next_power} {act_txt}{skip_note} {cue_tail}"
+    if not cfg.dry_run:
+        try:
+            http_request_status("POST", cfg.url, "/api/chat", payload={"actor": human_p, "message": chat_msg})
+        except Exception:
+            return None, None, False
+    return next_power, skip_note.strip() or None, True
+
+
 def route_chat(
     seq: int,
     raw_sender: str,
     message: str,
     cfg: WatcherConfig,
     recent_engine_lines: Optional[List[str]] = None,
+    config_path: Optional[str] = None,
 ) -> Tuple[List[Tuple[str, str]], str]:
     """Compute (target_panes, formatted_payload) for a parsed VASSAL chat line."""
     sender_role, is_human, sender_label = resolve_sender(raw_sender, cfg)
     stripped = message.strip()
 
-    # 0. Human VASSAL-chat quick commands (/done, /pass, /pass-impulse, /pause) -> GM only!
+    # 0. Human VASSAL-chat quick commands (/done, /pass, /pass-impulse, /pause)
     if is_human:
         qm = HUMAN_QUICK_CMD_RE.match(stripped)
         if qm and "GM" in cfg.panes:
@@ -202,9 +327,20 @@ def route_chat(
             if recent_engine_lines:
                 snippet = " | ".join(sanitize_single_line(x) for x in recent_engine_lines[-8:])
                 log_tail = f" | Recent VASSAL log: {snippet}"
-            formatted = f"[HUMAN /{cmd_word} #{seq}] <{sender_label}> {body}{log_tail}"
+            next_ai, note, did_fast = _fast_handoff_human_turn(cmd_word, extra, cfg, config_path)
+            if did_fast and next_ai:
+                extra_note = f" [{note}]" if note else ""
+                formatted = (
+                    f"[HUMAN /{cmd_word} -> FAST-PASSED @{next_ai}{extra_note} #{seq}] "
+                    f"<{sender_label}> {body}{log_tail} (verify async; baton already passed to {next_ai})"
+                )
+            elif did_fast and note:
+                formatted = f"[HUMAN /{cmd_word} — {note} #{seq}] <{sender_label}> {body}{log_tail}"
+            else:
+                formatted = f"[HUMAN /{cmd_word} #{seq}] <{sender_label}> {body}{log_tail}"
             return [("GM", cfg.panes["GM"])], formatted
 
+    leading_roles, leading_broadcast = extract_leading_mentions(stripped)
     mentioned_roles, has_broadcast = extract_mentions(message)
 
     recipient_roles: List[str] = []
@@ -215,8 +351,13 @@ def route_chat(
         if cfg.gm_all_chat or ("GM" in mentioned_roles):
             recipient_roles.append("GM")
 
-    # 2. Power AI routing
-    if has_broadcast:
+    # 2. Power AI routing (leading @Role baton lines route ONLY to leading addressees so incidental
+    #    body mentions like `(pass to @Papacy next)` never wake downstream AIs early!)
+    if leading_broadcast:
+        targets = ai_power_roles
+    elif leading_roles:
+        targets = [r for r in ai_power_roles if r in leading_roles]
+    elif has_broadcast:
         targets = ai_power_roles
     elif mentioned_roles:
         targets = [r for r in ai_power_roles if r in mentioned_roles]
@@ -265,6 +406,9 @@ class SessionSupervisor:
         self._nudged: Dict[Tuple[str, float, str], float] = {}
         self._escalated: Set[Tuple[str, float, str]] = set()
         self._enter_retried: Dict[Tuple[str, float, str], float] = {}
+        self._turn_nudged: Dict[Tuple[str, float], float] = {}
+        self._turn_escalated: Set[Tuple[str, float]] = set()
+        self._turn_enter_retried: Dict[Tuple[str, float], float] = {}
         self._seen_dialogs: Set[Tuple[str, Tuple[str, ...]]] = set()
         self._last_dialog_check: float = 0.0
 
@@ -282,6 +426,9 @@ class SessionSupervisor:
         for b in (rt.get("barriers") or {}).values():
             if not _is_barrier_expired(b, now):
                 return True
+        act_p = rt.get("activePower")
+        if act_p and act_p != "GM" and act_p in self.cfg.panes:
+            return True
         return False
 
     def tick(self) -> None:
@@ -289,6 +436,7 @@ class SessionSupervisor:
             self.check_diplomacy_timer()
             if self.cfg.watchdog_enabled:
                 self.check_barrier_watchdog()
+                self.check_active_turn_watchdog()
         if self.cfg.dialog_watch_enabled:
             self.check_dialogs()
 
@@ -424,6 +572,82 @@ class SessionSupervisor:
         self._escalated = {k for k in self._escalated if (k[0], k[1]) in active_keys}
         self._enter_retried = {k: v for k, v in self._enter_retried.items() if (k[0], k[1]) in active_keys}
 
+    def check_active_turn_watchdog(self) -> None:
+        """
+        Watch whoever currently holds the active baton (`runtime['activePower']`) when no
+        barrier or Diplomacy timer is active:
+          1. Dropped-Enter auto-recovery after 12s
+          2. Single polite nudge if pane goes idle past `turn_nudge_sec`
+          3. Escalation to GM if still stalled past `turn_nudge_sec + escalate_after_sec`
+        """
+        assert self.config_path is not None
+        now = time.time()
+        try:
+            session = load_session(self.config_path)
+            rt = load_runtime(self.config_path, session)
+        except Exception:
+            return
+
+        if rt.get("diplomacyOpen"):
+            return
+        # Defer to barrier watchdog while a react/poll barrier is active
+        for b in (rt.get("barriers") or {}).values():
+            if not _is_barrier_expired(b, now):
+                return
+
+        role = rt.get("activePower")
+        since = rt.get("activeSince")
+        if not role or role == "GM" or role not in self.cfg.panes or not since:
+            self._turn_nudged.clear()
+            self._turn_escalated.clear()
+            self._turn_enter_retried.clear()
+            return
+
+        since_f = float(since)
+        age = now - since_f
+        target = self.cfg.panes[role]
+        key = (role, since_f)
+        phase = str(rt.get("phase") or "action")
+
+        # 1. Dropped-Enter auto-recovery after 12s
+        if age >= 12.0 and (now - self._turn_enter_retried.get(key, 0.0)) >= 20.0:
+            draft = extract_pane_prompt_draft(target)
+            if draft:
+                dlow = draft.lower()
+                if any(dlow.startswith(pref) for pref in HARNESS_MSG_PREFIXES) or dlow.startswith(f"@{role.lower()}"):
+                    self._turn_enter_retried[key] = now
+                    if not self.cfg.dry_run:
+                        subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
+                    log_info(f"[WATCHDOG] Recovered dropped Enter on active-turn pane {role} ({target}).")
+                    return
+
+        # 2. Polite nudge if idle past turn_nudge_sec
+        if age >= self.cfg.turn_nudge_sec and key not in self._turn_nudged:
+            if is_pane_idle(target):
+                self._turn_nudged[key] = now
+                nudge_msg = (
+                    f"[WATCHDOG] You still hold the active {phase} baton ({format_duration(age)} elapsed) — "
+                    f"please finish your turn and run `./his next` (or `./his send --to GM \"[PAUSE] ...\"`)."
+                )
+                self.send_fn([(role, target)], nudge_msg)
+                log_info(f"[WATCHDOG] Nudged idle active-turn pane {role} ({format_duration(age)} elapsed).")
+
+        # 3. Escalate to GM if still stalled past turn_nudge_sec + escalate_after_sec
+        if age >= (self.cfg.turn_nudge_sec + self.cfg.escalate_after_sec) and key not in self._turn_escalated:
+            self._turn_escalated.add(key)
+            if "GM" in self.cfg.panes:
+                esc_msg = (
+                    f"[WATCHDOG] {role} has held the active {phase} baton for {format_duration(age)} without calling `./his next`. "
+                    f"Inspect pane {target} or intervene."
+                )
+                self.send_fn([("GM", self.cfg.panes["GM"])], esc_msg)
+                log_info(f"[WATCHDOG] Escalated stalled active-turn {role} to GM.")
+
+        # Prune stale keys
+        self._turn_nudged = {k: v for k, v in self._turn_nudged.items() if k == key}
+        self._turn_escalated = {k for k in self._turn_escalated if k == key}
+        self._turn_enter_retried = {k: v for k, v in self._turn_enter_retried.items() if k == key}
+
     def check_dialogs(self) -> None:
         now = time.monotonic()
         if (now - self._last_dialog_check) < self.cfg.dialog_poll_sec:
@@ -484,9 +708,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-watchdog", action="store_true", help="Disable stuck-barrier / dropped-Enter watchdog")
     p.add_argument("--react-nudge-sec", type=float, default=60.0, help="Seconds before nudging an idle AI on a react barrier (default: 60)")
     p.add_argument("--poll-nudge-sec", type=float, default=150.0, help="Seconds before nudging an idle AI on a poll barrier (default: 150)")
+    p.add_argument("--turn-nudge-sec", type=float, default=150.0, help="Seconds before nudging an idle active-turn AI holding the baton (default: 150)")
     p.add_argument("--escalate-after-sec", type=float, default=60.0, help="Seconds after nudge before escalating to GM (default: 60)")
     p.add_argument("--no-dialog-watch", action="store_true", help="Disable /api/dialogs modal popup alerts")
     p.add_argument("--dialog-poll-sec", type=float, default=8.0, help="Seconds between /api/dialogs checks (default: 8)")
+    p.add_argument("--no-fast-human-done", action="store_true", help="Disable fast-path baton handoff on Human VASSAL chat `/done` / `/pass`")
     p.add_argument("--dry-run", action="store_true", help="Print routed deliveries without calling tmux")
     p.add_argument("--verbose", action="store_true", help="Log ignored lines and diagnostics")
     return p
@@ -529,9 +755,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg.watchdog_enabled = not args.no_watchdog
         cfg.react_nudge_sec = max(15.0, float(args.react_nudge_sec))
         cfg.poll_nudge_sec = max(30.0, float(args.poll_nudge_sec))
+        cfg.turn_nudge_sec = max(30.0, float(args.turn_nudge_sec))
         cfg.escalate_after_sec = max(15.0, float(args.escalate_after_sec))
         cfg.dialog_watch_enabled = not args.no_dialog_watch
         cfg.dialog_poll_sec = max(2.0, float(args.dialog_poll_sec))
+        cfg.fast_human_done = not args.no_fast_human_done
         cfg.dry_run = args.dry_run
         cfg.verbose = args.verbose
 
@@ -600,6 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             deliveries,
             enter_delay_sec=cfg.enter_delay_sec,
             dry_run=cfg.dry_run,
+            session_path=config_path,
             gm_queue_path=qpath,
             guard_gm_input=True,
             log_fn=log_info,
@@ -608,11 +837,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             log_warn(e)
 
     def flush_gm_queue() -> None:
-        if "GM" not in cfg.panes or not gm_queue_has_items(qpath):
-            return
-        _, errs = common_flush_gm_queue(
-            cfg.panes["GM"],
-            qpath,
+        _, errs = flush_all_pane_queues(
+            cfg.panes,
+            config_path,
             enter_delay_sec=cfg.enter_delay_sec,
             dry_run=cfg.dry_run,
             log_fn=log_info,
@@ -650,7 +877,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         supervisor.tick()
 
         wait_ms = cfg.wait_timeout_ms
-        if gm_queue_has_items(qpath):
+        if gm_queue_has_items(qpath) or any_pane_queue_has_items(config_path, list(cfg.panes.keys())):
             wait_ms = min(wait_ms, 800)
         if supervisor.has_urgent_timers():
             wait_ms = min(wait_ms, 5_000)
@@ -713,7 +940,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if parsed is not None:
                 raw_sender, message = parsed
                 target_panes, formatted = route_chat(
-                    seq, raw_sender, message, cfg, list(recent_engine_lines)
+                    seq, raw_sender, message, cfg, list(recent_engine_lines), config_path=config_path
                 )
                 if formatted.startswith("[HUMAN /"):
                     recent_engine_lines.clear()

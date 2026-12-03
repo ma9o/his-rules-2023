@@ -26,12 +26,14 @@ from bridge_common import (
     DEFAULT_URL,
     SHELL_COMMANDS,
     atomic_write_json,
+    auto_checkpoint_save,
     deliver_tmux,
     detect_caller_role,
     diplomacy_remaining_seconds,
     effective_memory_dir,
     enforce_role_guardrails,
     find_live_barrier_by_kind,
+    flush_all_pane_queues,
     flush_gm_queue,
     format_barrier_summary,
     format_duration,
@@ -55,11 +57,13 @@ from bridge_common import (
     record_barrier_reply,
     redact_barrier_for_json,
     repo_root,
+    reset_impulse_ledger,
     resolve_session_path,
     runtime_lock,
     runtime_path_for,
     sanitize_single_line,
     save_runtime_atomic,
+    set_active_power,
     split_csv_args,
     verify_tmux_pane,
     _is_barrier_expired,
@@ -595,6 +599,9 @@ def cmd_session_status(args: argparse.Namespace) -> int:
             "panes": session.get("panes") or {},
             "harnesses": session.get("harnesses") or {},
             "phase": runtime.get("phase", "action"),
+            "activePower": runtime.get("activePower"),
+            "activeSince": runtime.get("activeSince"),
+            "impulse": runtime.get("impulse") or {},
             "diplomacyOpen": bool(runtime.get("diplomacyOpen", False)),
             "diplomacyDone": list(runtime.get("diplomacyDone") or []),
             "consecutivePasses": int(runtime.get("consecutivePasses", 0) or 0),
@@ -618,6 +625,15 @@ def cmd_session_status(args: argparse.Namespace) -> int:
     if session.get("humanName"):
         print(f"Human nickname: {session['humanName']}")
     print(f"Phase:          {runtime.get('phase', 'action')} | Consecutive passes: {runtime.get('consecutivePasses', 0)}")
+    if runtime.get("activePower"):
+        el_s = ""
+        if runtime.get("activeSince"):
+            el_s = f" ({format_duration(time.time() - float(runtime['activeSince']))} elapsed)"
+        print(f"Active power:   {runtime['activePower']}{el_s}")
+    imp = runtime.get("impulse") or {}
+    if imp.get("card") or imp.get("cpSpent"):
+        bud = imp.get("cpBudget")
+        print(f"Impulse ledger: {imp.get('power') or '?'} | card={imp.get('card') or '?'} | CP={imp.get('cpSpent', 0)}/{bud if bud is not None else '?'}")
     diplo_open = bool(runtime.get("diplomacyOpen", False))
     rem = diplomacy_remaining_seconds(runtime) if diplo_open else None
     if diplo_open and rem is not None:
@@ -877,6 +893,7 @@ def cmd_diplomacy(args: argparse.Namespace) -> int:
             runtime["diplomacyWarned60"] = False
             if is_open:
                 runtime["phase"] = "diplomacy"
+                set_active_power(runtime, None)
                 if args.seconds is not None:
                     duration = max(0.0, float(args.seconds))
                 else:
@@ -899,6 +916,9 @@ def cmd_diplomacy(args: argparse.Namespace) -> int:
                 runtime.pop("diplomacyDurationSec", None)
                 status = "CLOSED (public VASSAL chat only)"
             save_runtime_atomic(path, runtime)
+        if not is_open and not getattr(args, "no_checkpoint", False):
+            base_url = str(session.get("url") or DEFAULT_URL).rstrip("/")
+            auto_checkpoint_save(base_url, "post-diplomacy", path)
         print(f"Diplomacy Negotiation Segment is now {status} [{runtime_path_for(path)}]")
         return 0
 
@@ -1482,8 +1502,12 @@ def cmd_react(args: argparse.Namespace) -> int:
     prompt_note = sanitize_single_line(" ".join(args.message)) if args.message else ""
     announce = sanitize_single_line(args.announce or "")
     label = sanitize_single_line(args.label or "")
+    route_tokens = split_csv_args(getattr(args, "route", None) or [])
     if not label:
-        label = f"{from_role} {trigger} -> {args.dest}" if args.dest else f"{from_role} {trigger}"
+        if route_tokens:
+            label = f"{from_role} {trigger} -> {'->'.join(route_tokens)}"
+        else:
+            label = f"{from_role} {trigger} -> {args.dest}" if args.dest else f"{from_role} {trigger}"
 
     if announce and not args.dry_run:
         chat_msg = announce if announce.upper().startswith(("[ACT]", "[INFO]", "[LOG]")) else f"[ACT] {announce}"
@@ -1507,7 +1531,7 @@ def cmd_react(args: argparse.Namespace) -> int:
     has_haps_reg3: Optional[bool] = None
     live_map_checked = False
 
-    if args.dest and not args.no_auto_targets:
+    if (args.dest or route_tokens) and not args.no_auto_targets:
         try:
             import board  # type: ignore
 
@@ -1522,36 +1546,69 @@ def cmd_react(args: argparse.Namespace) -> int:
             if code == 200 and live_map.get("ok"):
                 live_map_checked = True
                 sp_idx, sea_idx = board.build_space_lookup(map_json)
-                sp_name, sea_name = board.resolve_space_name(args.dest, sp_idx, sea_idx)
-                if sp_name and trigger in ("move", "assault", "field_battle_step1", "field_battle_combat"):
-                    info = board.compute_move_reactors(live_map, map_json, from_role, sp_name, origin=args.origin)
-                    for p in info.get("allTargetPowers") or []:
-                        if p != from_role and p not in explicit_targets:
-                            explicit_targets.append(p)
-                    for d in info.get("defenders") or []:
-                        if d["power"] != from_role and d["power"] not in defender_sides:
-                            defender_sides.append(d["power"])
-                    if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
-                        defender_sides.append(info["emptyEnemyFortController"])
-                    if info.get("interceptors"):
-                        int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
-                        board_context_bits.append(f"Legal interceptors: {int_desc}")
-                    if info.get("defenders"):
-                        def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
-                        board_context_bits.append(f"Defenders in {sp_name}: {def_desc}")
-                    elif info.get("emptyEnemyFortController"):
-                        board_context_bits.append(f"Empty enemy fort ({info['emptyEnemyFortController']})")
-                    bfacts = board.compute_battle_react_facts(live_map, map_json, from_role, dest=sp_name, origin=args.origin)
-                    has_mercs = bfacts["hasMercs"]
-                    has_haps_reg3 = bfacts["hasHapsburgRegulars3"]
-                elif sea_name and trigger in ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid"):
-                    target_arg = explicit_targets[0] if explicit_targets else None
-                    pinfo = board.compute_piracy_info(live_map, map_json, sea_name, target_power=target_arg)
-                    for p in pinfo.get("nearbyNavalPowers") or []:
-                        if p != from_role and p not in explicit_targets:
-                            explicit_targets.append(p)
-                    if trigger == "piracy":
-                        board_context_bits.append(f"Anti-piracy={pinfo['antiPiracyDice']}d6")
+                if route_tokens and len(route_tokens) >= 2 and trigger in ("move", "assault", "field_battle_step1", "field_battle_combat"):
+                    # Multi-step route check: aggregate interceptors, defenders & battle facts across all legs in ONE barrier
+                    mercs_any = False
+                    haps3_any = False
+                    for i in range(len(route_tokens) - 1):
+                        leg_orig, _ = board.resolve_space_name(route_tokens[i], sp_idx, sea_idx)
+                        leg_dest, _ = board.resolve_space_name(route_tokens[i + 1], sp_idx, sea_idx)
+                        if not leg_dest:
+                            continue
+                        info = board.compute_move_reactors(live_map, map_json, from_role, leg_dest, origin=leg_orig)
+                        for p in info.get("allTargetPowers") or []:
+                            if p != from_role and p not in explicit_targets:
+                                explicit_targets.append(p)
+                        for d in info.get("defenders") or []:
+                            if d["power"] != from_role and d["power"] not in defender_sides:
+                                defender_sides.append(d["power"])
+                        if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
+                            defender_sides.append(info["emptyEnemyFortController"])
+                        if info.get("interceptors"):
+                            int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
+                            board_context_bits.append(f"[{leg_dest}] Interceptors: {int_desc}")
+                        if info.get("defenders"):
+                            def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
+                            board_context_bits.append(f"[{leg_dest}] Defenders: {def_desc}")
+                        elif info.get("emptyEnemyFortController"):
+                            board_context_bits.append(f"[{leg_dest}] Empty enemy fort ({info['emptyEnemyFortController']})")
+                        bfacts = board.compute_battle_react_facts(live_map, map_json, from_role, dest=leg_dest, origin=leg_orig)
+                        mercs_any = mercs_any or bool(bfacts["hasMercs"])
+                        haps3_any = haps3_any or bool(bfacts["hasHapsburgRegulars3"])
+                    has_mercs = mercs_any
+                    has_haps_reg3 = haps3_any
+                else:
+                    dest_arg = args.dest or (route_tokens[-1] if route_tokens else "")
+                    sp_name, sea_name = board.resolve_space_name(dest_arg, sp_idx, sea_idx)
+                    if sp_name and trigger in ("move", "assault", "field_battle_step1", "field_battle_combat"):
+                        info = board.compute_move_reactors(live_map, map_json, from_role, sp_name, origin=args.origin)
+                        for p in info.get("allTargetPowers") or []:
+                            if p != from_role and p not in explicit_targets:
+                                explicit_targets.append(p)
+                        for d in info.get("defenders") or []:
+                            if d["power"] != from_role and d["power"] not in defender_sides:
+                                defender_sides.append(d["power"])
+                        if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
+                            defender_sides.append(info["emptyEnemyFortController"])
+                        if info.get("interceptors"):
+                            int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
+                            board_context_bits.append(f"Legal interceptors: {int_desc}")
+                        if info.get("defenders"):
+                            def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
+                            board_context_bits.append(f"Defenders in {sp_name}: {def_desc}")
+                        elif info.get("emptyEnemyFortController"):
+                            board_context_bits.append(f"Empty enemy fort ({info['emptyEnemyFortController']})")
+                        bfacts = board.compute_battle_react_facts(live_map, map_json, from_role, dest=sp_name, origin=args.origin)
+                        has_mercs = bfacts["hasMercs"]
+                        has_haps_reg3 = bfacts["hasHapsburgRegulars3"]
+                    elif sea_name and trigger in ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid"):
+                        target_arg = explicit_targets[0] if explicit_targets else None
+                        pinfo = board.compute_piracy_info(live_map, map_json, sea_name, target_power=target_arg)
+                        for p in pinfo.get("nearbyNavalPowers") or []:
+                            if p != from_role and p not in explicit_targets:
+                                explicit_targets.append(p)
+                        if trigger == "piracy":
+                            board_context_bits.append(f"Anti-piracy={pinfo['antiPiracyDice']}d6")
         except Exception as e:
             print(f"WARN: Auto-target map check failed ({e}); continuing with explicit targets.", file=sys.stderr)
 
@@ -1740,6 +1797,28 @@ def cmd_next(args: argparse.Namespace) -> int:
     phase = (args.phase or "action").strip().lower()
     summary = sanitize_single_line(" ".join(args.summary)) if args.summary else ""
 
+    # Rule 11 illegal-pass guardrail on Action Phase `--passed` (unless `--force`)
+    if phase == "action" and args.passed and not getattr(args, "force", False):
+        base_url_chk = str(session.get("url") or DEFAULT_URL).rstrip("/")
+        try:
+            import board  # type: ignore
+
+            hcode, hdata = http_request_status("GET", base_url_chk, "/api/hand", params={"side": from_role, "viewer": from_role})
+            if hcode == 200 and hdata.get("ok") and isinstance(hdata.get("pieces"), list):
+                scode, sdata = http_request_status("GET", base_url_chk, "/api/state", params={"viewer": from_role, "maps": "Power Cards"})
+                rulers = board.extract_rulers(((sdata.get("maps") or {}).get("Power Cards") or {})) if (scode == 200 and sdata.get("ok")) else {}
+                chk = board.check_pass_legality(from_role, hdata["pieces"], rulers)
+                if not chk["legal"]:
+                    print(
+                        f"BLOCKED (Rule 11 Illegal Pass): {from_role} cannot pass yet — "
+                        + "; ".join(chk["reasons"])
+                        + ". (Re-run with --force only if permitted by a special event.)",
+                        file=sys.stderr,
+                    )
+                    return 2
+        except Exception:
+            pass
+
     with runtime_lock(path):
         session = load_session(path)
         runtime = load_runtime(path, session)
@@ -1747,9 +1826,10 @@ def cmd_next(args: argparse.Namespace) -> int:
         human_power = normalize_role(session.get("humanPower"))
         base_url = str(session.get("url") or DEFAULT_URL).rstrip("/")
 
-        # Always clear impulse-scoped response passers on baton handoff
+        # Always clear impulse-scoped response passers & impulse ledger on baton handoff
         runtime["impulsePassers"] = []
         runtime["phase"] = phase
+        reset_impulse_ledger(runtime)
 
         if phase in ("spring", "dow"):
             order = [p for p in ALL_POWERS if not (phase == "spring" and p == "Protestant")]
@@ -1758,6 +1838,7 @@ def cmd_next(args: argparse.Namespace) -> int:
             next_power = None if phase_ended else order[idx + 1]
             skipped: List[str] = []
             if not args.dry_run:
+                set_active_power(runtime, None if phase_ended else next_power, phase=phase)
                 save_runtime_atomic(path, runtime)
             if phase_ended:
                 gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'} — {phase.upper()} round complete."
@@ -1811,6 +1892,7 @@ def cmd_next(args: argparse.Namespace) -> int:
 
         if not args.dry_run:
             runtime["consecutivePasses"] = 0 if action_phase_ended else consec_passes
+            set_active_power(runtime, None if action_phase_ended else next_power, phase="action")
             save_runtime_atomic(path, runtime)
 
     skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
@@ -1855,13 +1937,9 @@ def cmd_flush_gm(args: argparse.Namespace) -> int:
     if "GM" not in panes:
         print("ERROR: No GM pane registered.", file=sys.stderr)
         return 2
-    qpath = gm_queue_path_for(path)
-    if not gm_queue_has_items(qpath):
-        print("GM queue is empty.")
-        return 0
-    flushed, errs = flush_gm_queue(
-        panes["GM"],
-        qpath,
+    flushed, errs = flush_all_pane_queues(
+        panes,
+        path,
         enter_delay_sec=args.enter_delay,
         dry_run=args.dry_run,
     )
@@ -1870,12 +1948,13 @@ def cmd_flush_gm(args: argparse.Namespace) -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
     if flushed == 0:
+        qpath = gm_queue_path_for(path)
         if gm_queue_has_items(qpath):
             print("GM prompt busy (human typing detected); keeping queued messages deferred.")
         else:
-            print("GM queue is empty.")
+            print("All pane inbox queues are empty.")
         return 0
-    print(f"Flushed {flushed} queued GM message(s).")
+    print(f"Flushed {flushed} queued message(s).")
     return 0
 
 
@@ -2008,11 +2087,32 @@ def cmd_send(args: argparse.Namespace) -> int:
             )
             return 2
 
-    errors = deliver_tmux(deliveries, enter_delay_sec=enter_delay, dry_run=args.dry_run, session_path=path)
+    errors = deliver_tmux(
+        deliveries,
+        enter_delay_sec=enter_delay,
+        dry_run=args.dry_run,
+        session_path=path,
+        guard_ai_input=diplomacy_open,
+    )
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+
+    # Track active power when GM cues a single AI power to take its impulse / phase turn
+    if not args.dry_run and from_role == "GM" and len(recipient_roles) == 1 and recipient_roles[0] in ALL_POWERS:
+        mlow = message.lower()
+        if any(k in mlow for k in ("your impulse", "your spring deployment", "your declarations of war", "action phase")):
+            cue_phase = "spring" if "spring deployment" in mlow else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
+            try:
+                with runtime_lock(path):
+                    fresh_rt = load_runtime(path, session)
+                    reset_impulse_ledger(fresh_rt, active_power=recipient_roles[0])
+                    fresh_rt["phase"] = cue_phase
+                    save_runtime_atomic(path, fresh_rt)
+            except Exception:
+                pass
+
     if is_power_to_power and rem_sec is not None and rem_sec > 0:
         print(f"Diplomacy timer: {format_duration(rem_sec)} remaining (hard cap).")
     return 0
@@ -2085,6 +2185,7 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_diplo.add_argument("--from", dest="sender", default=None, help="Power reporting `done` (auto-detected via HIS_ROLE)")
     p_diplo.add_argument("--minutes", type=float, default=DEFAULT_DIPLOMACY_MINUTES, help="Hard time limit in minutes (default: 5; 0 = untimed)")
     p_diplo.add_argument("--seconds", type=float, default=None, help="Override hard time limit in seconds")
+    p_diplo.add_argument("--no-checkpoint", action="store_true", help="Skip rolling auto-checkpoint on `diplomacy close`")
     p_diplo.set_defaults(func=_wrap_orch(cmd_diplomacy))
 
     # poll
@@ -2105,6 +2206,7 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_react.add_argument("--trigger", default=None, help=f"Trigger: {', '.join(REACT_TRIGGERS)}")
     p_react.add_argument("--origin", default=None, help="Origin space being moved from")
     p_react.add_argument("--dest", default=None, help="Destination space or sea zone")
+    p_react.add_argument("--route", action="append", default=[], help="Comma-separated multi-step march route (e.g. 'Brussels,Liege,Metz') checked in 1 barrier")
     p_react.add_argument("--to", action="append", default=[], help="Explicit target power(s)")
     p_react.add_argument("--combat-sides", action="append", default=[], help="Powers in combat (for Combat card gating)")
     p_react.add_argument("--leader", action="store_true", help="Moving/assaulting formation includes an army leader (Gout)")
@@ -2139,6 +2241,7 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_next.add_argument("--from", dest="sender", default=None, help="Power finishing its turn (auto-detected via HIS_ROLE)")
     p_next.add_argument("--phase", default="action", choices=["action", "spring", "dow"], help="Phase baton mode (default: action)")
     p_next.add_argument("--passed", action="store_true", help="Mark this Action Phase impulse as a Pass")
+    p_next.add_argument("--force", action="store_true", help="Override Rule 11 illegal-pass guardrail")
     p_next.add_argument("--no-skip-empty", action="store_true", help="Do not auto-skip 0-card AI powers")
     p_next.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_next.add_argument("--dry-run", action="store_true", help="Preview next target without posting chat or messaging GM")

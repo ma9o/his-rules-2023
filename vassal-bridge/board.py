@@ -9,6 +9,7 @@ space decoding, Rule 13.2/13.3 move reactions, piracy dice, and Rule 18.3/18.4 r
 
 from __future__ import annotations
 
+from collections import Counter, deque
 import json
 import math
 import os
@@ -393,6 +394,13 @@ class DiplomacyState:
                 friendly.update(found)
         self._allies_cache[p] = friendly
         return friendly
+
+    def are_allied(self, p1: Optional[str], p2: Optional[str]) -> bool:
+        if not p1 or not p2:
+            return False
+        c1 = normalize_power(p1) or p1
+        c2 = normalize_power(p2) or p2
+        return c2 in self.allies_of(c1)
 
     def enemies_of(self, power: str) -> Set[str]:
         p = normalize_power(power) or power
@@ -1803,3 +1811,1573 @@ def plan_key_capture(
         "notes": notes,
         "actions": actions,
     }
+
+
+# ==================== Leader Ratings & Diplomacy Grid ====================
+
+LEADER_RATINGS: Dict[str, dict] = {
+    "Suleiman": {"battle": 2, "command": 12, "piracy": 0, "type": "army", "owner": "Ottoman"},
+    "Ibrahim": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Ottoman"},
+    "Barbarossa": {"battle": 2, "command": 0, "piracy": 1, "type": "naval", "owner": "Ottoman"},
+    "Dragut": {"battle": 1, "command": 0, "piracy": 2, "type": "naval", "owner": "Ottoman"},
+    "Charles V": {"battle": 2, "command": 10, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
+    "Ferdinand": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
+    "Duke of Alva": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
+    "Andrea Doria": {"battle": 2, "command": 0, "piracy": 0, "type": "naval", "owner": "Hapsburgs"},
+    "Doria": {"battle": 2, "command": 0, "piracy": 0, "type": "naval", "owner": "Hapsburgs"},
+    "Henry VIII": {"battle": 1, "command": 8, "piracy": 0, "type": "army", "owner": "England"},
+    "Brandon": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "England"},
+    "Dudley": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "England"},
+    "Francis I": {"battle": 1, "command": 8, "piracy": 0, "type": "army", "owner": "France"},
+    "Henry II": {"battle": 0, "command": 8, "piracy": 0, "type": "army", "owner": "France"},
+    "Montmorency": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "France"},
+    "Philip of Hesse": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
+    "John Frederick": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
+    "Maurice of Saxony": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
+    "Renegade": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": None},
+}
+_LEADER_RATINGS_NORM: Dict[str, dict] = {norm_key(k): {"name": k, **v} for k, v in LEADER_RATINGS.items()}
+
+
+def get_leader_rating(name: str) -> dict:
+    info = _LEADER_RATINGS_NORM.get(norm_key(name))
+    if info:
+        return dict(info)
+    return {"name": name, "battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": None}
+
+
+def formation_command_cap(leader_names: List[str]) -> int:
+    """Rule 13.1: 4 without an army leader; top 1 or sum of top 2 army leaders' command ratings."""
+    cmds = sorted(
+        (int(get_leader_rating(n)["command"]) for n in leader_names if get_leader_rating(n)["type"] == "army"),
+        reverse=True,
+    )
+    if not cmds:
+        return 4
+    return sum(cmds[:2])
+
+
+# Exact VASSAL region names on Map (`MajorPowerDiplomacy` and `Diplomatic Status`)
+DIPLOMACY_REGIONS: Dict[frozenset, Tuple[str, str]] = {
+    frozenset(("Ottoman", "Hapsburgs")): ("Ottomans and Hapsburgs", "MajorPowerDiplomacy"),
+    frozenset(("Ottoman", "England")): ("Ottomans and England", "MajorPowerDiplomacy"),
+    frozenset(("Ottoman", "France")): ("Ottomans and France", "MajorPowerDiplomacy"),
+    frozenset(("Ottoman", "Papacy")): ("Ottomans and the Papacy", "MajorPowerDiplomacy"),
+    frozenset(("Ottoman", "Protestant")): ("Ottomans and the Protestants", "MajorPowerDiplomacy"),
+    frozenset(("Hapsburgs", "England")): ("Hapsburgs and England", "MajorPowerDiplomacy"),
+    frozenset(("Hapsburgs", "France")): ("Hapsburgs and France", "MajorPowerDiplomacy"),
+    frozenset(("Hapsburgs", "Papacy")): ("Hapsburgs and the Papacy", "MajorPowerDiplomacy"),
+    frozenset(("Hapsburgs", "Protestant")): ("Hapsburgs and the Protestants", "MajorPowerDiplomacy"),
+    frozenset(("England", "France")): ("England and France", "MajorPowerDiplomacy"),
+    frozenset(("England", "Papacy")): ("England and the Papacy", "MajorPowerDiplomacy"),
+    frozenset(("England", "Protestant")): ("England and the Protestants", "MajorPowerDiplomacy"),
+    frozenset(("France", "Papacy")): ("France and the Papacy", "MajorPowerDiplomacy"),
+    frozenset(("France", "Protestant")): ("France and the Protestants", "MajorPowerDiplomacy"),
+    frozenset(("Papacy", "Protestant")): ("Papacy and the Protestants", "MajorPowerDiplomacy"),
+    frozenset(("Ottoman", "Hungary")): ("Ottomans and Hungary", "Diplomatic Status"),
+    frozenset(("Ottoman", "Genoa")): ("Ottomans and Genoa", "Diplomatic Status"),
+    frozenset(("Ottoman", "Venice")): ("Ottomans and Venice", "Diplomatic Status"),
+    frozenset(("Hapsburgs", "Hungary")): ("Hapsburgs and Hungary", "Diplomatic Status"),
+    frozenset(("Hapsburgs", "Genoa")): ("Hapsburgs and Genoa", "Diplomatic Status"),
+    frozenset(("Hapsburgs", "Scotland")): ("Hapsburgs and Scotland", "Diplomatic Status"),
+    frozenset(("Hapsburgs", "Venice")): ("Hapsburgs and Venice", "Diplomatic Status"),
+    frozenset(("England", "Scotland")): ("England and Scotland", "Diplomatic Status"),
+    frozenset(("England", "Genoa")): ("England and Genoa", "Diplomatic Status"),
+    frozenset(("France", "Scotland")): ("France and Scotland", "Diplomatic Status"),
+    frozenset(("France", "Genoa")): ("France and Genoa", "Diplomatic Status"),
+    frozenset(("France", "Venice")): ("France and Venice", "Diplomatic Status"),
+    frozenset(("Papacy", "Genoa")): ("Papacy and Genoa", "Diplomatic Status"),
+    frozenset(("Papacy", "Venice")): ("Papacy and Venice", "Diplomatic Status"),
+    frozenset(("Protestant", "Genoa")): ("Protestants and Genoa", "Diplomatic Status"),
+    frozenset(("Protestant", "Venice")): ("Protestants and Venice", "Diplomatic Status"),
+}
+
+
+def diplomacy_region_name(power_a: str, power_b: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (vassal_region_name, zone_name) for a diplomatic pair, or (None, None)."""
+    a = normalize_power(power_a)
+    b = normalize_power(power_b)
+    if not a or not b or a == b:
+        return None, None
+    entry = DIPLOMACY_REGIONS.get(frozenset((a, b)))
+    return entry if entry else (None, None)
+
+
+def lookup_dow_cost(att_power: str, def_power: str, tables: Optional[dict] = None) -> dict:
+    """Lookup Rule 9.6 DOW cost and intervention / Phony War warnings from rules/tables.json."""
+    a = normalize_power(att_power)
+    b = normalize_power(def_power)
+    tbl = tables if tables is not None else load_tables_json()
+    dow_costs = tbl.get("dowCosts") or {}
+    raw_cost = (dow_costs.get(a or "") or {}).get(b or "") if a and b else None
+    warnings: List[str] = []
+    if b == "Scotland" and a == "England":
+        warnings.append("France may intervene (2 CP/card, or free via Six Wives Event) to activate Scotland.")
+        warnings.append("Phony War risk: -1 VP if no land combat/assault with Scotland before peace.")
+    elif b == "Venice" and a in ("Ottoman", "Hapsburgs", "France"):
+        warnings.append("Papacy may intervene to activate Venice as a Papal ally.")
+        warnings.append("Phony War risk: -1 VP if no land combat/assault with Venice before peace.")
+    elif b == "Genoa":
+        warnings.append("Check Andrea Doria / French-Hapsburg alliance intervention rules (Rule 22.1).")
+    return {
+        "attacker": a or att_power,
+        "defender": b or def_power,
+        "cost": raw_cost or "unknown",
+        "warnings": warnings,
+    }
+
+
+def minor_power_spaces(minor: str, map_json: dict) -> Tuple[List[str], List[str]]:
+    """Return (key_spaces, non_key_spaces) for a minor power (`Venice`, `Scotland`, `Hungary`, `Genoa`)."""
+    canon = normalize_power(minor)
+    if not canon or canon not in MINOR_POWERS:
+        raise ValueError(f"Unknown minor power '{minor}'. Expected one of: {', '.join(sorted(MINOR_POWERS))}.")
+    keys: List[str] = []
+    non_keys: List[str] = []
+    for name, sp in (map_json.get("spaces") or {}).items():
+        if sp.get("home") == canon:
+            if sp.get("key"):
+                keys.append(name)
+            else:
+                non_keys.append(name)
+    return sorted(keys), sorted(non_keys)
+
+
+# ==================== Space Filters, Reach, LOC & Spring Targets ====================
+
+def filter_spaces(
+    decoded: Dict[str, dict],
+    *,
+    home: Optional[str] = None,
+    controller: Optional[str] = None,
+    religion: Optional[str] = None,
+    unrest: Optional[bool] = None,
+    fortified: Optional[bool] = None,
+    key: Optional[bool] = None,
+    electorate: Optional[bool] = None,
+    language: Optional[str] = None,
+    has_units: Optional[str] = None,
+    port: Optional[bool] = None,
+) -> List[dict]:
+    home_c = normalize_power(home) if home else None
+    ctrl_c = normalize_power(controller) if controller else None
+    unit_c = normalize_power(has_units) if has_units else None
+    rel_k = norm_key(religion) if religion else None
+    lang_k = norm_key(language) if language else None
+
+    out: List[dict] = []
+    for sp_name in sorted(decoded.keys()):
+        sp = decoded[sp_name]
+        if home_c and sp["home"] != home_c:
+            continue
+        if ctrl_c and sp["controller"] != ctrl_c:
+            continue
+        if rel_k and norm_key(sp["religion"]) != rel_k:
+            continue
+        if unrest is not None and bool(sp["unrest"]) != unrest:
+            continue
+        if fortified is not None and bool(sp["fortified"]) != fortified:
+            continue
+        if key is not None and bool(sp["key"]) != key:
+            continue
+        if electorate is not None and bool(sp["electorate"]) != electorate:
+            continue
+        if lang_k and norm_key(sp["language"] or "") != lang_k:
+            continue
+        if port is not None and bool(sp["ports"]) != port:
+            continue
+        if unit_c:
+            owners = {u["owner"] for u in sp["landUnits"]} | {l["owner"] for l in sp["leaders"] if l.get("owner")} | {n["owner"] for n in sp["navalUnits"]}
+            if unit_c not in owners:
+                continue
+        out.append(sp)
+    return out
+
+
+def compute_reach(
+    decoded: Dict[str, dict],
+    origin: str,
+    max_steps: int = 3,
+    *,
+    allow_passes: bool = True,
+) -> Dict[int, List[dict]]:
+    """
+    Compute all spaces reachable from `origin` within `max_steps` moves (Dijkstra by CP cost,
+    grouped by hop count and annotated with min CP cost).
+    """
+    if origin not in decoded:
+        raise ValueError(f"Unknown space '{origin}'.")
+    best: Dict[str, Tuple[int, int, List[str]]] = {origin: (0, 0, [origin])}
+    q: deque = deque([(origin, 0, 0, [origin])])
+    while q:
+        cur, steps, cp, path = q.popleft()
+        if steps >= max_steps:
+            continue
+        sp = decoded[cur]
+        neighbors: List[Tuple[str, int]] = [(n, 1) for n in sp["roads"]]
+        if allow_passes:
+            neighbors.extend((n, 2) for n in sp["passes"])
+        for nxt, edge_cp in neighbors:
+            if nxt not in decoded:
+                continue
+            n_steps = steps + 1
+            n_cp = cp + edge_cp
+            prev = best.get(nxt)
+            if prev is None or (n_steps, n_cp) < (prev[0], prev[1]):
+                best[nxt] = (n_steps, n_cp, path + [nxt])
+                q.append((nxt, n_steps, n_cp, path + [nxt]))
+
+    by_steps: Dict[int, List[dict]] = {}
+    for sp_name, (steps, cp, path) in sorted(best.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0])):
+        if steps == 0:
+            continue
+        sp = decoded[sp_name]
+        by_steps.setdefault(steps, []).append({
+            "space": sp_name,
+            "steps": steps,
+            "minCp": cp,
+            "path": path,
+            "controller": sp["controller"],
+            "fortified": sp["fortified"],
+            "key": sp["key"],
+            "unrest": sp["unrest"],
+        })
+    return by_steps
+
+
+def trace_loc(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    map_json: dict,
+    power: str,
+    target_space: str,
+    diplo: DiplomacyState,
+    *,
+    schmalkaldic_active: bool = True,
+) -> dict:
+    """
+    Rule 12.1 Line of Communication check:
+    Trace from `target_space` back to a friendly/allied unrest-free fortified HOME space,
+    through unrest-free friendly/allied spaces with NO enemy units (land, leaders, or ships)
+    and no Electorates prior to Schmalkaldic League. Sea LOC uses friendly/allied naval units
+    in each traversed sea zone via friendly ports.
+    """
+    canon_p = normalize_power(power) or power
+    if target_space not in decoded:
+        return {"hasLoc": False, "path": [], "reason": f"Unknown space '{target_space}'."}
+
+    def is_friendly_power(p: Optional[str]) -> bool:
+        if not p:
+            return False
+        return p == canon_p or diplo.are_allied(canon_p, p)
+
+    def has_enemy_pieces_in_space(sp: dict) -> bool:
+        for u in sp["landUnits"]:
+            if not is_friendly_power(u["owner"]):
+                return True
+        for l in sp["leaders"]:
+            if l.get("owner") and not is_friendly_power(l["owner"]):
+                return True
+        for n in sp["navalUnits"]:
+            if not is_friendly_power(n["owner"]):
+                return True
+        return False
+
+    def is_valid_loc_source(sp: dict) -> bool:
+        if not sp["fortified"] or sp["unrest"]:
+            return False
+        if not is_friendly_power(sp["controller"]):
+            return False
+        if not is_friendly_power(sp["home"]):
+            return False
+        if has_enemy_pieces_in_space(sp):
+            return False
+        return True
+
+    def can_transit_space(sp: dict) -> bool:
+        if sp["unrest"]:
+            return False
+        if not is_friendly_power(sp["controller"]):
+            return False
+        if has_enemy_pieces_in_space(sp):
+            return False
+        if sp["electorate"] and not schmalkaldic_active and canon_p != "Protestant":
+            return False
+        return True
+
+    # Build sea zones with friendly naval units (squadrons or corsairs — Rule 12.1 allows naval units)
+    sea_friendly: Set[str] = set()
+    for sz, plist in sea_pieces.items():
+        for p in plist:
+            disp = piece_display_name(p)
+            if is_naval_piece(p):
+                low = disp.lower()
+                for pname, meta in POWERS.items():
+                    if any(v in low for v in meta["variants"]):
+                        if is_friendly_power(pname):
+                            sea_friendly.add(sz)
+                        break
+
+    sea_zones_meta = map_json.get("seaZones") or {}
+    ports_by_sea: Dict[str, List[str]] = {}
+    for sn, sp in decoded.items():
+        for sz in sp["ports"]:
+            ports_by_sea.setdefault(sz, []).append(sn)
+
+    # BFS starting from neighbors of `target_space` (target_space itself may be enemy-controlled under siege!)
+    visited_spaces: Set[str] = {target_space}
+    visited_seas: Set[str] = set()
+    q: deque = deque()
+
+    t_sp = decoded[target_space]
+    if is_valid_loc_source(t_sp):
+        return {"hasLoc": True, "path": [target_space], "source": target_space}
+
+    for nxt in t_sp["roads"] + t_sp["passes"]:
+        if nxt in decoded and nxt not in visited_spaces and can_transit_space(decoded[nxt]):
+            visited_spaces.add(nxt)
+            q.append(("space", nxt, [target_space, nxt]))
+    if is_friendly_power(t_sp["controller"]) and not t_sp["unrest"] and not has_enemy_pieces_in_space(t_sp):
+        for sz in t_sp["ports"]:
+            if sz in sea_friendly and sz not in visited_seas:
+                visited_seas.add(sz)
+                q.append(("sea", sz, [target_space, f"[{sz}]"]))
+
+    while q:
+        kind, node, path = q.popleft()
+        if kind == "space":
+            sp = decoded[node]
+            if is_valid_loc_source(sp):
+                return {"hasLoc": True, "path": list(reversed(path)), "source": node}
+            for nxt in sp["roads"] + sp["passes"]:
+                if nxt in decoded and nxt not in visited_spaces and can_transit_space(decoded[nxt]):
+                    visited_spaces.add(nxt)
+                    q.append(("space", nxt, path + [nxt]))
+            for sz in sp["ports"]:
+                if sz in sea_friendly and sz not in visited_seas:
+                    visited_seas.add(sz)
+                    q.append(("sea", sz, path + [f"[{sz}]"]))
+        else:
+            for sz2 in (sea_zones_meta.get(node) or {}).get("adjacent") or []:
+                if sz2 in sea_friendly and sz2 not in visited_seas:
+                    visited_seas.add(sz2)
+                    q.append(("sea", sz2, path + [f"[{sz2}]"]))
+            for port_sp in ports_by_sea.get(node) or []:
+                if port_sp not in visited_spaces and can_transit_space(decoded[port_sp]):
+                    visited_spaces.add(port_sp)
+                    q.append(("space", port_sp, path + [port_sp]))
+
+    return {"hasLoc": False, "path": [], "reason": f"No legal Rule 12.1 LOC found from {target_space} to any friendly fortified home space."}
+
+
+def compute_spring_targets(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    map_json: dict,
+    power: str,
+    diplo: DiplomacyState,
+) -> dict:
+    """
+    Rule 10 Spring Deployment legal destinations from friendly controlled capital(s):
+    - Land path: road-only (never over a pass), unrest-free, friendly/allied spaces with no enemy units.
+    - Sea crossing: up to 1 sea zone (max 5 units) between friendly ports, ONLY if NO OTHER major power
+      (even an ally!) has naval units in that sea zone or any bordering port.
+    """
+    canon_p = normalize_power(power) or power
+    caps = list((POWERS.get(canon_p) or {}).get("capitals") or [])
+    if not caps:
+        return {"power": canon_p, "capitals": [], "note": f"{canon_p} has no Spring Deployment capital."}
+
+    def is_friendly(p: Optional[str]) -> bool:
+        return bool(p and (p == canon_p or diplo.are_allied(canon_p, p)))
+
+    def has_enemy_land(sp: dict) -> bool:
+        return any(not is_friendly(u["owner"]) for u in sp["landUnits"]) or any(
+            l.get("owner") and not is_friendly(l["owner"]) for l in sp["leaders"]
+        )
+
+    def can_use_space(sp: dict) -> bool:
+        return is_friendly(sp["controller"]) and (not sp["unrest"]) and (not has_enemy_land(sp))
+
+    # Determine which sea zones are blocked by ANY other major power's ships (in sea zone or bordering port)
+    sea_blockers: Dict[str, Set[str]] = {}
+    ports_by_sea: Dict[str, List[str]] = {}
+    for sn, sp in decoded.items():
+        for sz in sp["ports"]:
+            ports_by_sea.setdefault(sz, []).append(sn)
+            for n in sp["navalUnits"]:
+                if n["owner"] in MAJOR_POWERS and n["owner"] != canon_p:
+                    sea_blockers.setdefault(sz, set()).add(f"{n['owner']}@{sn}")
+    for sz, plist in sea_pieces.items():
+        for p in plist:
+            if not is_naval_piece(p):
+                continue
+            low = piece_display_name(p).lower()
+            for mp in MAJOR_POWERS:
+                if mp != canon_p and any(v in low for v in POWERS[mp]["variants"]):
+                    sea_blockers.setdefault(sz, set()).add(f"{mp}@{sz}")
+                    break
+
+    cap_results = []
+    for cap in caps:
+        if cap not in decoded:
+            continue
+        csp = decoded[cap]
+        if not can_use_space(csp):
+            cap_results.append({
+                "capital": cap,
+                "eligible": False,
+                "reason": f"Capital {cap} is controlled by {csp['controller']} / unrest={csp['unrest']} / contested.",
+                "landTargets": [],
+                "seaTargets": [],
+                "blockedSeas": {},
+            })
+            continue
+
+        # 1. Pure road BFS
+        visited: Dict[str, List[str]] = {cap: [cap]}
+        q: deque = deque([cap])
+        while q:
+            cur = q.popleft()
+            for nxt in decoded[cur]["roads"]:
+                if nxt in decoded and nxt not in visited and can_use_space(decoded[nxt]):
+                    visited[nxt] = visited[cur] + [nxt]
+                    q.append(nxt)
+
+        # 2. One sea crossing from any land-reachable friendly port (then road BFS on the far side!)
+        sea_targets: Dict[str, dict] = {}
+        blocked_seas: Dict[str, List[str]] = {}
+        for port_sp in list(visited.keys()):
+            for sz in decoded[port_sp]["ports"]:
+                blockers = sorted(sea_blockers.get(sz) or set())
+                if blockers:
+                    blocked_seas[sz] = blockers
+                    continue
+                for far_port in ports_by_sea.get(sz) or []:
+                    if far_port in visited or not can_use_space(decoded[far_port]):
+                        continue
+                    # BFS across far-side roads
+                    q2: deque = deque([(far_port, visited[port_sp] + [f"[{sz}]", far_port])])
+                    seen_far: Set[str] = {far_port}
+                    while q2:
+                        fcur, fpath = q2.popleft()
+                        if fcur not in visited and (fcur not in sea_targets or len(fpath) < len(sea_targets[fcur]["path"])):
+                            sea_targets[fcur] = {"space": fcur, "sea": sz, "path": fpath, "maxUnits": 5}
+                        for nxt in decoded[fcur]["roads"]:
+                            if nxt in decoded and nxt not in visited and nxt not in seen_far and can_use_space(decoded[nxt]):
+                                seen_far.add(nxt)
+                                q2.append((nxt, fpath + [nxt]))
+
+        units_here = sum(u["count"] for u in csp["landUnits"] if u["owner"] == canon_p)
+        leaders_here = [l["name"] for l in csp["leaders"] if l.get("owner") == canon_p]
+        cap_results.append({
+            "capital": cap,
+            "eligible": True,
+            "unitsInCapital": units_here,
+            "leadersInCapital": leaders_here,
+            "landTargets": sorted(k for k in visited if k != cap),
+            "seaTargets": [sea_targets[k] for k in sorted(sea_targets.keys())],
+            "blockedSeas": blocked_seas,
+        })
+
+    return {"power": canon_p, "capitals": cap_results}
+
+
+# ==================== March & Sail Planners ====================
+
+UNIT_SPEC_TOKEN_RE = re.compile(r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:uadron)?s?|cor(?:sair)?s?)$", re.IGNORECASE)
+
+
+def parse_unit_spec(raw: str) -> Dict[str, int]:
+    """Parse specs like '4reg,2merc,1cav' or '3 regular, 1 cavalry' into {'regular': 4, 'merc': 2, 'cavalry': 1}."""
+    totals: Dict[str, int] = {}
+    for tok in re.split(r"[,;\s]+", (raw or "").strip()):
+        if not tok:
+            continue
+        m = UNIT_SPEC_TOKEN_RE.match(tok)
+        if not m:
+            raise ValueError(f"Invalid unit spec token '{tok}'. Use e.g. '4reg,2merc,1cav' or '2sq,1cor'.")
+        cnt = int(m.group("count"))
+        kind = normalize_unit_kind(m.group("kind"))
+        if not kind or cnt <= 0:
+            raise ValueError(f"Invalid unit spec token '{tok}'.")
+        totals[kind] = totals.get(kind, 0) + cnt
+    return totals
+
+
+def _select_counters_or_split(
+    origin_pieces: List[dict],
+    pool_pieces: List[dict],
+    power: str,
+    kind: str,
+    want_count: int,
+    origin_region: str,
+    actor: str,
+) -> Tuple[List[str], List[dict], List[str]]:
+    """
+    Pick existing counters of `(power, kind)` in `origin` summing to `want_count`.
+    If no exact subset exists (e.g. a 6-regular counter when marching 4 and leaving 2),
+    generate making-change actions via `pool_pieces` so `want_count` can be moved cleanly!
+    Returns (piece_ids_to_move, pre_move_actions, notes).
+    """
+    matching = [u for u in origin_pieces if u["owner"] == power and normalize_unit_kind(u["kind"]) == kind]
+    total_avail = sum(u["count"] for u in matching)
+    if want_count > total_avail:
+        raise ValueError(f"Requested {want_count} {power} {kind}, but only {total_avail} available in origin.")
+    if want_count == 0:
+        return [], [], []
+
+    items = [{"id": u["id"], "count": u["count"]} for u in matching]
+    exact = _solve_exact_subset(items, want_count)
+    if exact is not None:
+        return [x["id"] for x in exact], [], []
+
+    # Need to break a counter using the force pool so `want_count` and `leave_count` both have exact counters
+    leave_count = total_avail - want_count
+    pool_counters = _pool_power_land_counters(pool_pieces, power)
+    # Build combined candidate pool (existing matching counters + pool counters)
+    combined = [{"id": u["id"], "count": u["count"], "fromPool": False, "cmds": []} for u in matching] + [
+        {"id": c["id"], "count": c["count"], "fromPool": True, "cmds": c.get("cmds") or []} for c in pool_counters
+    ]
+
+    move_pick = _solve_exact_subset(combined, want_count)
+    if move_pick is None:
+        raise ValueError(f"Cannot form exact {want_count} {power} {kind} even with force pool making-change.")
+    used_ids = {x["id"] for x in move_pick}
+    rem_pool = [c for c in combined if c["id"] not in used_ids]
+    leave_pick = _solve_exact_subset(rem_pool, leave_count) if leave_count > 0 else []
+    if leave_pick is None:
+        raise ValueError(
+            f"Cannot split {total_avail} {power} {kind} into {want_count} moving + {leave_count} garrison with current pool counters."
+        )
+
+    keep_on_map_ids = {x["id"] for x in move_pick} | {x["id"] for x in leave_pick}
+    pre_actions: List[dict] = []
+    notes: List[str] = []
+
+    # Return unneeded origin counters to pool (resetting to Regular first if non-regular)
+    for u in matching:
+        if u["id"] not in keep_on_map_ids:
+            if kind != "regular":
+                reg_cmd = _flip_cmd_for_kind(u["count"], "regular")
+                if reg_cmd:
+                    pre_actions.append({"op": "command", "pieceId": u["id"], "command": reg_cmd, "actor": actor})
+            pre_actions.append({"op": "move", "pieceId": u["id"], "map": "Land/Naval Units", "x": 100, "y": 100, "snap": False, "actor": actor})
+            notes.append(f"Split: return {u['count']} {power} {kind} ({u['id']}) -> pool")
+
+    # Pull any needed pool counters onto origin (flipping to target kind)
+    for x in move_pick + leave_pick:
+        if x["fromPool"]:
+            pre_actions.append({"op": "move", "pieceId": x["id"], "map": "Map", "region": origin_region, "actor": actor})
+            if kind != "regular":
+                fcmd = _flip_cmd_for_kind(x["count"], kind, x.get("cmds"))
+                if fcmd:
+                    pre_actions.append({"op": "command", "pieceId": x["id"], "command": fcmd, "actor": actor})
+            notes.append(f"Split: draw {x['count']} {power} {kind} ({x['id']}) from pool")
+
+    return [x["id"] for x in move_pick], pre_actions, notes
+
+
+def plan_march(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    actor: Optional[str] = None,
+) -> dict:
+    """
+    Validate and build atomic move/split actions for a 1-step land march (`origin -> dest`).
+    Checks adjacency (road=1 CP, pass=2 CP), formation command cap, Rule 13.4 fort bounce,
+    Rule 15.3 breaking an active siege, and solo-leader auto-capture.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    src, _ = resolve_space_name(origin, sp_idx)
+    dst, _ = resolve_space_name(dest, sp_idx)
+    if not src:
+        raise ValueError(f"Unknown origin space '{origin}'.")
+    if not dst:
+        raise ValueError(f"Unknown destination space '{dest}'.")
+    if src == dst:
+        raise ValueError("Origin and destination spaces are identical.")
+
+    src_sp = decoded[src]
+    dst_sp = decoded[dst]
+    if dst in src_sp["roads"]:
+        edge_type = "road"
+        cp_cost = 1
+    elif dst in src_sp["passes"]:
+        edge_type = "pass"
+        cp_cost = 2
+    else:
+        raise ValueError(f"{src} and {dst} are not adjacent by road or pass (check `./his path {src} {dst}`).")
+
+    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
+    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p]
+
+    # Pick leaders
+    chosen_leaders: List[dict] = []
+    if move_all and not leader_names:
+        chosen_leaders = [l for l in own_leaders if get_leader_rating(l["name"])["type"] == "army"]
+    elif leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            match = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not match:
+                raise ValueError(f"Leader '{req}' owned by {canon_p} not found in {src}.")
+            if match["id"] not in {x["id"] for x in chosen_leaders}:
+                chosen_leaders.append(match)
+
+    # Pick land units
+    move_ids: List[str] = []
+    pre_actions: List[dict] = []
+    notes: List[str] = []
+    moving_counts: Dict[str, int] = {}
+
+    if move_all and not unit_spec:
+        for u in own_units:
+            move_ids.append(u["id"])
+            k = normalize_unit_kind(u["kind"]) or "regular"
+            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
+    elif unit_spec:
+        spec = parse_unit_spec(unit_spec)
+        for kind, cnt in spec.items():
+            if kind not in ("regular", "merc", "cavalry"):
+                raise ValueError(f"Cannot march naval unit kind '{kind}'; use `./his sail`.")
+            ids, pre, split_notes = _select_counters_or_split(
+                own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor
+            )
+            move_ids.extend(ids)
+            pre_actions.extend(pre)
+            notes.extend(split_notes)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    elif not chosen_leaders:
+        raise ValueError("Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.")
+
+    for l in chosen_leaders:
+        move_ids.append(l["id"])
+
+    moving_total = sum(moving_counts.values())
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    cap = formation_command_cap(leader_name_list)
+
+    warnings: List[str] = []
+    errors: List[str] = []
+
+    if moving_total > cap:
+        warnings.append(
+            f"Formation size {moving_total} exceeds command cap {cap} "
+            f"({'leaders: ' + ', '.join(leader_name_list) if leader_name_list else 'no army leader (max 4)'}) — Rule 13.1!"
+        )
+
+    # Check if leaving an active siege at origin drops besiegers <= enemy garrison (Rule 15.3)
+    src_enemies = sum(u["count"] for u in src_sp["landUnits"] if u["owner"] != canon_p and not diplo.are_allied(canon_p, u["owner"]))
+    src_own_total = sum(u["count"] for u in own_units)
+    leaving_own = src_own_total - moving_total
+    if src_sp["fortified"] and src_sp["controller"] != canon_p and not diplo.are_allied(canon_p, src_sp["controller"]):
+        if (src_enemies > 0 and leaving_own <= src_enemies) or (src_enemies == 0 and leaving_own == 0):
+            warnings.append(
+                f"Leaving {src} with {leaving_own} unit(s) vs {src_enemies} garrison BREAKS the siege (Rule 15.3)!"
+            )
+
+    # Check destination situation
+    dst_enemies = [u for u in dst_sp["landUnits"] if u["owner"] != canon_p and not diplo.are_allied(canon_p, u["owner"])]
+    dst_enemy_total = sum(u["count"] for u in dst_enemies)
+    dst_own_existing = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] == canon_p)
+    dst_is_enemy_ctrl = dst_sp["controller"] != canon_p and not diplo.are_allied(canon_p, dst_sp["controller"])
+
+    if moving_total == 0 and chosen_leaders and dst_enemy_total > 0:
+        warnings.append(
+            f"Solo leader(s) ({', '.join(leader_name_list)}) entering enemy-occupied {dst} would be AUTO-CAPTURED (Rule 13.1)!"
+        )
+
+    outcome = "friendly_move"
+    starts_siege = False
+    if dst_enemy_total > 0:
+        if dst_sp["fortified"] and dst_is_enemy_ctrl:
+            combined_att = moving_total + dst_own_existing
+            if dst_enemy_total <= 4 and combined_att <= dst_enemy_total:
+                warnings.append(
+                    f"Rule 13.4 Fort Bounce risk: {dst} is an enemy fort with {dst_enemy_total} defender(s); "
+                    f"entering with {combined_att} does NOT outnumber them (they may withdraw inside and bounce you out)!"
+                )
+            outcome = "contested_fort"
+            if combined_att > dst_enemy_total:
+                starts_siege = True
+        else:
+            outcome = "field_battle"
+    elif dst_is_enemy_ctrl:
+        if dst_sp["fortified"]:
+            outcome = "siege_empty_fort"
+            starts_siege = True
+        else:
+            outcome = "unfortified_capture"
+
+    move_actions = [
+        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
+        for pid in move_ids
+    ]
+
+    return {
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "edgeType": edge_type,
+        "cpCost": cp_cost,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "commandCap": cap,
+        "outcome": outcome,
+        "startsSiege": starts_siege,
+        "dstEnemyUnits": dst_enemy_total,
+        "dstController": dst_sp["controller"],
+        "dstFortified": dst_sp["fortified"],
+        "warnings": warnings,
+        "errors": errors,
+        "notes": notes,
+        "actions": pre_actions + move_actions,
+    }
+
+
+def plan_sail(
+    live_map: dict,
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    count: Optional[int] = None,
+    unit_type: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    actor: Optional[str] = None,
+) -> dict:
+    """
+    Validate and plan a 1-step naval move (Port <-> Sea Zone or Sea Zone <-> Adjacent Sea Zone).
+    Catches HIS non-adjacent sea pairs (Ionian<->Tyrrhenian, Barbary Coast<->Atlantic, Black Sea<->Aegean).
+    """
+    canon_p = normalize_power(power)
+    if not canon_p:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    sp_idx, sea_idx = build_space_lookup(map_json)
+    src_sp, src_sea = resolve_space_name(origin, sp_idx, sea_idx)
+    dst_sp, dst_sea = resolve_space_name(dest, sp_idx, sea_idx)
+    if not src_sp and not src_sea:
+        raise ValueError(f"Unknown naval origin '{origin}'.")
+    if not dst_sp and not dst_sea:
+        raise ValueError(f"Unknown naval destination '{dest}'.")
+
+    sea_zones_meta = map_json.get("seaZones") or {}
+    # Validate naval adjacency
+    if src_sp and dst_sea:
+        if dst_sea not in decoded[src_sp]["ports"]:
+            raise ValueError(f"Port {src_sp} does not border sea zone {dst_sea} (borders: {decoded[src_sp]['ports']}).")
+    elif src_sea and dst_sp:
+        if src_sea not in decoded[dst_sp]["ports"]:
+            raise ValueError(f"Sea zone {src_sea} does not border port {dst_sp} (borders: {decoded[dst_sp]['ports']}).")
+    elif src_sea and dst_sea:
+        adj_seas = list((sea_zones_meta.get(src_sea) or {}).get("adjacent") or [])
+        if dst_sea not in adj_seas:
+            raise ValueError(
+                f"Sea zones {src_sea} and {dst_sea} are NOT directly adjacent! "
+                f"({src_sea} borders: {', '.join(adj_seas)})."
+            )
+    else:
+        raise ValueError("Naval units cannot sail directly port-to-port without moving through a sea zone.")
+
+    # Gather own naval units & naval leaders in origin
+    avail_ships: List[dict] = []
+    avail_leaders: List[dict] = []
+    if src_sp:
+        for n in decoded[src_sp]["navalUnits"]:
+            if n["owner"] == canon_p:
+                lbl = str(n.get("label") or n.get("name") or "")
+                n_kind = "corsair" if "corsair" in lbl.lower() else "squadron"
+                avail_ships.append({"id": n["id"], "owner": n["owner"], "kind": n_kind, "name": lbl})
+        for l in decoded[src_sp]["leaders"]:
+            if l.get("owner") == canon_p and get_leader_rating(l["name"])["type"] == "naval":
+                avail_leaders.append(l)
+    else:
+        assert src_sea is not None
+        for p in sea_pieces.get(src_sea) or []:
+            disp = piece_display_name(p)
+            low = disp.lower()
+            if is_leader_piece(p):
+                lname, lowner = _resolve_leader_owner(p, disp)
+                if lowner == canon_p and get_leader_rating(lname)["type"] == "naval":
+                    avail_leaders.append({"id": p["id"], "name": lname, "owner": lowner})
+            elif is_naval_piece(p):
+                for pname, meta in POWERS.items():
+                    if any(v in low for v in meta["variants"]):
+                        if pname == canon_p:
+                            kind = "corsair" if "corsair" in low else "squadron"
+                            avail_ships.append({"id": p["id"], "owner": pname, "kind": kind, "name": disp})
+                        break
+
+    want_kind = normalize_unit_kind(unit_type) if unit_type else None
+    filtered_ships = [s for s in avail_ships if (not want_kind or normalize_unit_kind(s["kind"]) == want_kind)]
+
+    chosen_ships: List[dict] = []
+    if move_all and count is None:
+        chosen_ships = list(filtered_ships)
+    elif count is not None:
+        if count > len(filtered_ships):
+            raise ValueError(f"Requested {count} {canon_p} {want_kind or 'naval unit'}(s) in {origin}, only {len(filtered_ships)} available.")
+        chosen_ships = filtered_ships[:count]
+    elif not leader_names:
+        chosen_ships = list(filtered_ships)
+
+    chosen_leaders: List[dict] = []
+    if move_all and not leader_names:
+        chosen_leaders = list(avail_leaders)
+    elif leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            m = next((l for l in avail_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not m:
+                raise ValueError(f"Naval leader '{req}' owned by {canon_p} not found in {origin}.")
+            chosen_leaders.append(m)
+
+    if not chosen_ships and not chosen_leaders:
+        raise ValueError(f"No matching {canon_p} naval units/leaders found in {origin}.")
+
+    warnings: List[str] = []
+    if dst_sea == "Atlantic Ocean":
+        if any(norm_key(l["name"]) in ("andrea doria", "doria") for l in chosen_leaders):
+            warnings.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!")
+
+    move_ids = [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders]
+    if dst_sp:
+        target_spec = {"map": "Map", "region": decoded[dst_sp]["vassalRegion"]}
+    else:
+        assert dst_sea is not None
+        target_spec = {"map": "Map", "zone": dst_sea}
+
+    actions = [{"op": "move", "pieceId": pid, "actor": eff_actor, **target_spec} for pid in move_ids]
+    return {
+        "power": canon_p,
+        "origin": src_sp or src_sea,
+        "dest": dst_sp or dst_sea,
+        "shipsMoved": len(chosen_ships),
+        "shipKinds": dict(Counter(s["kind"] for s in chosen_ships)),
+        "leadersMoved": [l["name"] for l in chosen_leaders],
+        "warnings": warnings,
+        "actions": actions,
+    }
+
+
+# ==================== Combat, Assault & Piracy Calculators ====================
+
+def _collect_side_forces(sp: dict, side_powers: Set[str]) -> dict:
+    regulars = 0
+    mercs = 0
+    cavalry = 0
+    leaders: List[dict] = []
+    for u in sp["landUnits"]:
+        if u["owner"] in side_powers:
+            k = normalize_unit_kind(u["kind"])
+            if k == "merc":
+                mercs += u["count"]
+            elif k == "cavalry":
+                cavalry += u["count"]
+            else:
+                regulars += u["count"]
+    for l in sp["leaders"]:
+        if l.get("owner") in side_powers:
+            lr = get_leader_rating(l["name"])
+            if lr["type"] == "army":
+                leaders.append({"name": l["name"], "battle": lr["battle"], "command": lr["command"], "owner": l["owner"]})
+    best_battle = max((l["battle"] for l in leaders), default=0)
+    cmd_cap = formation_command_cap([l["name"] for l in leaders])
+    return {
+        "regulars": regulars,
+        "mercs": mercs,
+        "cavalry": cavalry,
+        "total": regulars + mercs + cavalry,
+        "nonCavalry": regulars + mercs,
+        "leaders": leaders,
+        "bestBattle": best_battle,
+        "commandCap": cmd_cap,
+    }
+
+
+def compute_field_battle(
+    live_map: dict,
+    map_json: dict,
+    space_name: str,
+    attacker: str,
+    *,
+    origin: Optional[str] = None,
+    att_mod: int = 0,
+    def_mod: int = 0,
+) -> dict:
+    """Compute exact Rule 14 Field Battle dice, formation caps, leader ratings, and legal retreats."""
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    sp_canon, _ = resolve_space_name(space_name, sp_idx)
+    if not sp_canon:
+        raise ValueError(f"Unknown space '{space_name}'.")
+    orig_canon = resolve_space_name(origin, sp_idx)[0] if origin else None
+
+    att_p = normalize_power(attacker)
+    if not att_p:
+        raise ValueError(f"Unknown attacker '{attacker}'.")
+    sp = decoded[sp_canon]
+
+    att_powers = {att_p} | {p for p in POWERS if diplo.are_allied(att_p, p)}
+    present_owners = {u["owner"] for u in sp["landUnits"]} | {l["owner"] for l in sp["leaders"] if l.get("owner")}
+    def_powers = {p for p in present_owners if p not in att_powers}
+
+    att_f = _collect_side_forces(sp, att_powers)
+    def_f = _collect_side_forces(sp, def_powers)
+
+    warnings: List[str] = []
+    if att_f["total"] > att_f["commandCap"]:
+        warnings.append(
+            f"Attacker has {att_f['total']} units in {sp_canon} vs command cap {att_f['commandCap']} — "
+            "Rule 14 attacker caps at formation size (check if only a legal formation entered)!"
+        )
+
+    att_dice = max(1, att_f["total"] + att_f["bestBattle"] + int(att_mod)) if att_f["total"] > 0 else 0
+    def_dice = max(1, def_f["total"] + def_f["bestBattle"] + 1 + int(def_mod)) if def_f["total"] > 0 else 0
+
+    # Legal defender retreat spaces (Rule 14.1: adjacent friendly/allied unrest-free space with NO enemy units, never attacker's origin)
+    def_retreats: List[str] = []
+    primary_def = sorted(def_powers)[0] if def_powers else sp["controller"]
+    for nxt in sp["roads"] + sp["passes"]:
+        if nxt == orig_canon or nxt not in decoded:
+            continue
+        nsp = decoded[nxt]
+        if nsp["unrest"]:
+            continue
+        ctrl_ok = (nsp["controller"] in def_powers) or any(diplo.are_allied(dp, nsp["controller"]) for dp in def_powers)
+        if not ctrl_ok:
+            continue
+        has_att_units = any(u["owner"] in att_powers for u in nsp["landUnits"])
+        if has_att_units:
+            continue
+        def_retreats.append(nxt)
+
+    return {
+        "space": sp_canon,
+        "attacker": att_p,
+        "attPowers": sorted(att_powers & present_owners) or [att_p],
+        "defPowers": sorted(def_powers),
+        "primaryDefender": primary_def,
+        "attForces": att_f,
+        "defForces": def_f,
+        "attDice": att_dice,
+        "defDice": def_dice,
+        "attMod": int(att_mod),
+        "defMod": int(def_mod),
+        "tieWinner": "defender",
+        "attRetreat": [orig_canon] if orig_canon else ["(origin space entered from)"],
+        "defRetreats": sorted(def_retreats),
+        "warnings": warnings,
+    }
+
+
+def compute_assault(
+    live_map: dict,
+    map_json: dict,
+    space_name: str,
+    attacker: str,
+    *,
+    schmalkaldic_active: bool = True,
+    sieges_started_this_impulse: Optional[List[str]] = None,
+    att_mod: int = 0,
+    def_mod: int = 0,
+) -> dict:
+    """
+    Compute Rule 15.1 Siege Assault legality and exact dice:
+    - 2-impulse siege rule check
+    - Rule 12.1 LOC check
+    - Port naval blockade check (excluding corsairs!)
+    - Attacker rolls half non-cavalry dice rounded up vs >=1 defender (full non-cavalry vs empty fort);
+      cavalry roll 0 assault dice!
+    - Defender rolls all units + best leader battle rating + 1 defender die.
+    """
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    sp_canon, _ = resolve_space_name(space_name, sp_idx)
+    if not sp_canon:
+        raise ValueError(f"Unknown space '{space_name}'.")
+    att_p = normalize_power(attacker)
+    if not att_p:
+        raise ValueError(f"Unknown attacker '{attacker}'.")
+
+    sp = decoded[sp_canon]
+    blockers: List[str] = []
+    warnings: List[str] = []
+
+    if not sp["fortified"]:
+        blockers.append(f"{sp_canon} is not a fortified space.")
+
+    started_norm = {norm_key(s) for s in (sieges_started_this_impulse or [])}
+    if norm_key(sp_canon) in started_norm:
+        blockers.append(
+            f"Rule 15.1 two-impulse siege rule: {sp_canon} was put under siege THIS impulse (assault requires a later impulse unless Roxelana/Scots Raid)."
+        )
+
+    loc = trace_loc(decoded, sea_pieces, map_json, att_p, sp_canon, diplo, schmalkaldic_active=schmalkaldic_active)
+    if not loc["hasLoc"]:
+        blockers.append(f"Rule 15.1 LOC failed: {loc['reason']}")
+
+    att_powers = {att_p} | {p for p in POWERS if diplo.are_allied(att_p, p)}
+    present_owners = {u["owner"] for u in sp["landUnits"]} | {l["owner"] for l in sp["leaders"] if l.get("owner")}
+    def_powers = {p for p in present_owners if p not in att_powers}
+    if not def_powers and sp["controller"] not in att_powers:
+        def_powers = {sp["controller"]}
+
+    # Port blockade check (Rule 15.1 — corsairs do NOT count for or against blockades!)
+    port_blockade: dict = {"isPort": bool(sp["ports"]), "blocked": False, "detail": "Not a port."}
+    if sp["ports"]:
+        def_port_sq = sum(
+            1 for n in sp["navalUnits"]
+            if n["owner"] in def_powers and "corsair" not in str(n.get("label") or n.get("name") or "").lower()
+        )
+        att_adj_sq = 0
+        def_adj_sq = 0
+        for sz in sp["ports"]:
+            for p in sea_pieces.get(sz) or []:
+                if not is_squadron_piece(p):
+                    continue
+                low = piece_display_name(p).lower()
+                for pname, meta in POWERS.items():
+                    if any(v in low for v in meta["variants"]):
+                        if pname in att_powers:
+                            att_adj_sq += 1
+                        elif pname in def_powers:
+                            def_adj_sq += 1
+                        break
+        if def_adj_sq > 0:
+            port_blockade = {
+                "isPort": True,
+                "blocked": True,
+                "detail": f"Defender has {def_adj_sq} squadron(s) in adjacent sea zone(s) {sp['ports']}!",
+            }
+            blockers.append(f"Rule 15.1 port blockade failed: {port_blockade['detail']}")
+        elif def_port_sq > 0 and att_adj_sq <= def_port_sq:
+            port_blockade = {
+                "isPort": True,
+                "blocked": True,
+                "detail": f"Defender has {def_port_sq} squadron(s) in port; attacker has {att_adj_sq} in adjacent sea(s) (need strictly more).",
+            }
+            blockers.append(f"Rule 15.1 port blockade failed: {port_blockade['detail']}")
+        else:
+            port_blockade = {
+                "isPort": True,
+                "blocked": False,
+                "detail": f"Port clear/blockaded (def port sq={def_port_sq}, def sea sq={def_adj_sq}, att sea sq={att_adj_sq}).",
+            }
+
+    att_f = _collect_side_forces(sp, att_powers)
+    def_f = _collect_side_forces(sp, def_powers)
+
+    if att_f["total"] <= def_f["total"] and def_f["total"] > 0:
+        blockers.append(f"Attacker ({att_f['total']}) does not outnumber garrison ({def_f['total']}) — cannot assault!")
+    if att_f["cavalry"] > 0:
+        warnings.append(f"{att_f['cavalry']} attacking cavalry roll 0 assault dice (still count for outnumbering & casualties).")
+
+    empty_fort = def_f["total"] == 0
+    if empty_fort:
+        base_att = att_f["nonCavalry"]
+        att_dice = max(1, base_att + att_f["bestBattle"] + int(att_mod)) if att_f["nonCavalry"] > 0 else 0
+        def_dice = 0
+    else:
+        base_att = math.ceil(att_f["nonCavalry"] / 2.0) if att_f["nonCavalry"] > 0 else 0
+        att_dice = max(1, base_att + att_f["bestBattle"] + int(att_mod)) if (base_att > 0 or att_f["bestBattle"] > 0) else 0
+        def_dice = max(1, def_f["total"] + def_f["bestBattle"] + 1 + int(def_mod))
+
+    return {
+        "space": sp_canon,
+        "key": sp["key"],
+        "controller": sp["controller"],
+        "attacker": att_p,
+        "defPowers": sorted(def_powers),
+        "emptyFort": empty_fort,
+        "loc": loc,
+        "portBlockade": port_blockade,
+        "attForces": att_f,
+        "defForces": def_f,
+        "attDice": att_dice,
+        "defDice": def_dice,
+        "blockers": blockers,
+        "warnings": warnings,
+        "legal": len(blockers) == 0,
+    }
+
+
+def compute_piracy_combat(
+    live_map: dict,
+    map_json: dict,
+    sea_zone: str,
+    target_power: str,
+    global_props: Optional[dict] = None,
+) -> dict:
+    """Compute Rule 16.4 Ottoman Piracy dice (anti-piracy vs corsair/leader dice + Piracy VP cap)."""
+    pinfo = compute_piracy_info(live_map, map_json, sea_zone, target_power=target_power)
+    _, sea_pieces = decode_spaces(live_map, map_json)
+    corsairs = 0
+    ott_leaders: List[dict] = []
+    for p in sea_pieces.get(pinfo["seaZone"]) or []:
+        disp = piece_display_name(p)
+        low = disp.lower()
+        if is_leader_piece(p):
+            lname, lowner = _resolve_leader_owner(p, disp)
+            if lowner == "Ottoman":
+                lr = get_leader_rating(lname)
+                ott_leaders.append({"name": lname, "piracy": lr["piracy"], "battle": lr["battle"]})
+        elif "corsair" in low:
+            corsairs += 1
+
+    piracy_bonus = sum(int(l["piracy"]) for l in ott_leaders)
+    piracy_dice = corsairs + piracy_bonus
+    cur_vp = int((global_props or {}).get("PiracyVP") or 0)
+    return {
+        **pinfo,
+        "corsairs": corsairs,
+        "ottomanLeaders": ott_leaders,
+        "piracyDice": piracy_dice,
+        "currentPiracyVP": cur_vp,
+        "vpCapRemaining": max(0, 10 - cur_vp),
+    }
+
+
+# ==================== Pass Legality, VP Audit, New World & Sitrep Alerts ====================
+
+def get_ruler_admin_rating(power: str, rulers: Dict[str, str], tables: Optional[dict] = None) -> Tuple[str, int]:
+    """Return (ruler_name, admin_rating) for `power` from live Power Cards rulers + rules/tables.json."""
+    tbl = tables if tables is not None else load_tables_json()
+    pinfo = (tbl.get("powers") or {}).get(power) or {}
+    rlist = pinfo.get("rulers") or []
+    raw_ruler = rulers.get(power, "")
+    matched = _match_ruler_entry(rlist, raw_ruler)
+    if matched is None and rlist:
+        matched = rlist[0]
+    if matched:
+        return str(matched.get("name") or raw_ruler or power), int(matched.get("admin", 0))
+    return raw_ruler or power, 0
+
+
+def check_pass_legality(
+    power: str,
+    hand_pieces: List[dict],
+    rulers: Dict[str, str],
+    tables: Optional[dict] = None,
+    cards_by_num: Optional[Dict[int, dict]] = None,
+    cards_by_title: Optional[Dict[str, dict]] = None,
+) -> dict:
+    """Rule 11 Pass legality: cannot pass with Home Card, Mandatory Event, or > Admin Rating cards."""
+    if cards_by_num is None or cards_by_title is None:
+        cards = load_cards_json()
+        cards_by_num = {int(c["number"]): c for c in cards if c.get("number") is not None}
+        cards_by_title = {norm_key(c["title"]): c for c in cards if c.get("title")}
+
+    ruler_name, admin_rating = get_ruler_admin_rating(power, rulers, tables)
+    reasons: List[str] = []
+    home_cards: List[str] = []
+    mandatory_cards: List[str] = []
+
+    for p in hand_pieces:
+        props = p.get("properties") or {}
+        title = str(p.get("name") or p.get("basicName") or "?")
+        meta = cards_by_title.get(norm_key(title))
+        if meta is None:
+            img = str(p.get("image") or "")
+            m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
+            if m:
+                meta = cards_by_num.get(int(m.group(1)))
+        cat = str((meta or {}).get("category") or "")
+        if str(props.get("Home") or "") == "1" or cat == "Home":
+            home_cards.append(title)
+        elif cat == "Mandatory" or any("mandatory" in str(c.get("name", "")).lower() for c in (p.get("commands") or [])):
+            mandatory_cards.append(title)
+
+    if home_cards:
+        reasons.append(f"Still holding Home Card ({', '.join(home_cards)})")
+    if mandatory_cards:
+        reasons.append(f"Still holding Mandatory Event ({', '.join(mandatory_cards)})")
+    if len(hand_pieces) > admin_rating:
+        reasons.append(f"Holding {len(hand_pieces)} card(s) > Admin Rating {admin_rating} ({ruler_name})")
+
+    return {
+        "power": power,
+        "ruler": ruler_name,
+        "adminRating": admin_rating,
+        "handCount": len(hand_pieces),
+        "legal": len(reasons) == 0,
+        "reasons": reasons,
+    }
+
+
+def _keys_vp_for_power(power: str, key_count: int, tables: dict) -> int:
+    chart = ((tables.get("powers") or {}).get(power) or {}).get("keysChart") or []
+    best = 0
+    for row in chart:
+        if int(row.get("keys", 0)) <= key_count:
+            best = int(row.get("vp", 0))
+    return best
+
+
+def _prot_track_vp(prot_spaces: int, tables: dict) -> Tuple[int, int]:
+    """Return (papacy_vp, protestant_vp) for `prot_spaces` unrest-free Protestant spaces."""
+    track = tables.get("protestantSpacesTrack") or []
+    best = (15, 0)
+    for row in track:
+        if int(row.get("spaces", 0)) <= prot_spaces:
+            best = (int(row.get("papacyVP", 0)), int(row.get("protestantVP", 0)))
+    return best
+
+
+def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None) -> dict:
+    """
+    Recompute exact per-power VP breakdown from live board state (unrest-free Keys,
+    Electorates, Protestant Spaces, English Protestant Spaces, Tracks, New World, Debaters,
+    Bonus VP markers, Marital Status) and diff against VASSAL's GlobalProperties.
+    Also evaluates immediate Military/Religious auto-wins, 25 VP standard win, and Turn 4+ Domination.
+    """
+    tbl = tables if tables is not None else load_tables_json()
+    maps = state.get("maps") or {}
+    live_map = maps.get("Map") or {}
+    pc_map = maps.get("Power Cards") or {}
+    rel_map = maps.get("Religion") or {}
+    gp = state.get("globalProperties") or {}
+    turn = int(((state.get("turn") or {}).get("turn")) or 1)
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    rulers = extract_rulers(pc_map)
+
+    # 1. Board space counts (excluding Unrest — Rule 12.4!)
+    keys_clean: Counter = Counter()
+    keys_unrest: Counter = Counter()
+    prot_spaces_clean = 0
+    prot_spaces_unrest = 0
+    prot_eng_clean = 0
+    prot_electorates_clean = 0
+
+    for sp in decoded.values():
+        if sp["key"]:
+            if sp["unrest"]:
+                keys_unrest[sp["controller"]] += 1
+            else:
+                keys_clean[sp["controller"]] += 1
+        if sp["christian"] and sp["religion"] == "Protestant":
+            if sp["unrest"]:
+                prot_spaces_unrest += 1
+            else:
+                prot_spaces_clean += 1
+                if sp["home"] == "England":
+                    prot_eng_clean += 1
+                if sp["electorate"] and sp["controller"] == "Protestant":
+                    prot_electorates_clean += 1
+
+    # 2. Bonus VP markers on Power Cards (`<Power> Bonus VP` zones)
+    bonus_vp: Counter = Counter()
+    bonus_items: Dict[str, List[str]] = {p: [] for p in MAJOR_POWERS}
+    bonus_zone_map = {
+        "Ottoman Bonus VP": "Ottoman",
+        "Hapsburg Bonus VP": "Hapsburgs",
+        "English Bonus VP": "England",
+        "French Bonus VP": "France",
+        "Papacy Bonus VP": "Papacy",
+        "Protestant Bonus VP": "Protestant",
+    }
+    for p in pc_map.get("pieces") or []:
+        zn = str(p.get("zone") or "")
+        owner = bonus_zone_map.get(zn)
+        if not owner:
+            continue
+        bn = str(p.get("basicName") or p.get("name") or "").strip()
+        if not bn:
+            continue
+        m_neg = re.search(r"(-\d+)\s*VP", bn, re.IGNORECASE)
+        m_pos = re.search(r"(\d+)\s*VP", bn, re.IGNORECASE)
+        val = 0
+        if m_neg:
+            val = int(m_neg.group(1))
+        elif m_pos:
+            val = int(m_pos.group(1))
+        elif "bible complete" in bn.lower():
+            val = 1
+        elif "phony war" in bn.lower():
+            val = -1
+        elif "war winner 2" in bn.lower():
+            val = 2
+        elif "war winner 1" in bn.lower() or "war winner" in bn.lower():
+            val = 1
+        elif any(k in bn.lower() for k in ("edward", "elizabeth", "thomas more", "servetus", "gonzaga", "st. lawrence", "mississippi", "great lakes", "pacific")):
+            val = 1
+        elif any(k in bn.lower() for k in ("amazon", "aztec", "inca", "maya")):
+            val = 2
+        elif "circumnav" in bn.lower():
+            val = 3
+        bonus_vp[owner] += val
+        bonus_items[owner].append(f"{bn}({val:+d})")
+
+    # 3. Completed Bibles (if not already in Bonus VP zone)
+    bibles_gp_vp = 0
+    for lang in ("German", "English", "French"):
+        if int(gp.get(f"{lang}BibleCP") or 0) >= 10:
+            if not any(f"{lang.lower()} bible" in x.lower() for x in bonus_items["Protestant"]):
+                bibles_gp_vp += 1
+
+    # 4. New World VP from GlobalProperties (if not already counted in Bonus VP zone)
+    nw_vp: Counter = Counter()
+    nw_checks = [
+        ("AmazonDiscovery", 2, "amazon"),
+        ("PacificDiscovery", 1, "pacific"),
+        ("CircumnavDiscovery", 3, "circumnav"),
+        ("MississippiDiscovery", 1, "mississippi"),
+        ("GreatLakesDiscovery", 1, "great lakes"),
+        ("StLawrenceDiscovery", 1, "st. lawrence"),
+        ("AztecsConquered", 2, "aztec"),
+        ("IncaConquered", 2, "inca"),
+        ("MayaConquered", 2, "maya"),
+    ]
+    for prop_name, val, kw in nw_checks:
+        raw = str(gp.get(prop_name) or "none").strip()
+        p_owner = normalize_power(raw)
+        if p_owner and p_owner in MAJOR_POWERS:
+            if not any(kw in x.lower() for x in bonus_items[p_owner]):
+                nw_vp[p_owner] += val
+
+    # 5. Burnt / Disgraced debaters on Religion map
+    burnt_vp = 0
+    disgraced_vp = 0
+    for p in rel_map.get("pieces") or []:
+        loc = str(p.get("location") or "").lower()
+        props = p.get("properties") or {}
+        if "DebateVal" not in props:
+            continue
+        val = int(props.get("DebateVal") or 0)
+        if "burn" in loc:
+            burnt_vp += val
+        elif "disgrac" in loc:
+            disgraced_vp += val
+
+    pap_track_vp, prot_track_vp = _prot_track_vp(prot_spaces_clean, tbl)
+    breakdown: Dict[str, dict] = {}
+    drifts: List[str] = []
+
+    for power in MAJOR_POWERS:
+        parts: Dict[str, int] = {}
+        if power != "Protestant":
+            parts["keys"] = _keys_vp_for_power(power, keys_clean[power], tbl)
+        if power == "Ottoman":
+            parts["piracy"] = int(gp.get("PiracyVP") or 0)
+        elif power == "England":
+            parts["protEng"] = prot_eng_clean // 2
+            if gp.get("EdwardBorn") and not any("edward" in x.lower() for x in bonus_items["England"]):
+                parts["heir"] = 5
+            elif gp.get("ElizabethBorn") and not any("elizabeth" in x.lower() for x in bonus_items["England"]):
+                parts["heir"] = 2
+        elif power == "France":
+            parts["chateaux"] = int(gp.get("ChateauxVP") or 0)
+        elif power == "Papacy":
+            parts["catholicTrack"] = pap_track_vp
+            parts["stPeters"] = int(gp.get("StPetersVP") or 0)
+            if burnt_vp:
+                parts["burntDebaters"] = burnt_vp
+        elif power == "Protestant":
+            parts["protTrack"] = prot_track_vp
+            parts["electorates"] = prot_electorates_clean
+            if bibles_gp_vp:
+                parts["bibles"] = bibles_gp_vp
+            if disgraced_vp:
+                parts["disgracedDebaters"] = disgraced_vp
+
+        if nw_vp[power]:
+            parts["newWorld"] = nw_vp[power]
+        if bonus_vp[power]:
+            parts["bonusMarkers"] = bonus_vp[power]
+
+        computed = sum(parts.values())
+        vassal_val = int(gp.get(POWERS[power]["vpProp"]) or 0)
+        diff = computed - vassal_val
+        if diff != 0:
+            drifts.append(
+                f"{power}: computed={computed} vs VASSAL {POWERS[power]['vpProp']}={vassal_val} (diff={diff:+d})"
+            )
+
+        breakdown[power] = {
+            "computed": computed,
+            "vassal": vassal_val,
+            "diff": diff,
+            "keysClean": keys_clean[power],
+            "keysUnrest": keys_unrest[power],
+            "parts": parts,
+            "bonusItems": bonus_items[power],
+            "ruler": rulers.get(power, ""),
+        }
+
+    # Check victory triggers (Rule 23)
+    victory_alerts: List[str] = []
+    auto_win_keys = {"Ottoman": 11, "Hapsburgs": 14, "England": 9, "France": 11, "Papacy": 7}
+    for p, thresh in auto_win_keys.items():
+        if keys_clean[p] >= thresh:
+            victory_alerts.append(f"IMMEDIATE MILITARY AUTO-WIN: {p} holds {keys_clean[p]}/{thresh} unrest-free Keys!")
+    if prot_spaces_clean >= 50:
+        victory_alerts.append(f"IMMEDIATE RELIGIOUS AUTO-WIN: Protestant holds {prot_spaces_clean}/50 unrest-free spaces!")
+
+    ranked = sorted(MAJOR_POWERS, key=lambda p: (-breakdown[p]["computed"], p))
+    top_p, second_p = ranked[0], ranked[1]
+    lead = breakdown[top_p]["computed"] - breakdown[second_p]["computed"]
+    if breakdown[top_p]["computed"] >= 25:
+        victory_alerts.append(f"STANDARD VICTORY (25+ VP): {top_p} at {breakdown[top_p]['computed']} VP!")
+    if turn >= 4 and lead >= 5:
+        victory_alerts.append(f"DOMINATION VICTORY (Turn {turn} >= 4, +{lead} VP lead): {top_p} ({breakdown[top_p]['computed']}) over {second_p} ({breakdown[second_p]['computed']})!")
+
+    gp_prot = int(gp.get("ProtestantSpaces") or 0)
+    if gp_prot != prot_spaces_clean:
+        drifts.append(f"ProtestantSpaces: unrest-free board count={prot_spaces_clean} (unrest={prot_spaces_unrest}) vs VASSAL={gp_prot}")
+
+    return {
+        "turn": turn,
+        "protSpacesClean": prot_spaces_clean,
+        "protSpacesUnrest": prot_spaces_unrest,
+        "protElectoratesClean": prot_electorates_clean,
+        "breakdown": breakdown,
+        "drifts": drifts,
+        "victoryAlerts": victory_alerts,
+    }
+
+
+def _match_nw_table_row(rows: List[dict], total: int) -> str:
+    for r in rows:
+        spec = str(r.get("roll") or "").strip().lower()
+        if spec.endswith("+"):
+            if total >= int(spec[:-1]):
+                return str(r.get("result") or "")
+        elif "or less" in spec:
+            num = int(spec.split()[0])
+            if total <= num:
+                return str(r.get("result") or "")
+        elif "-" in spec:
+            lo, hi = [int(x.strip()) for x in spec.split("-", 1)]
+            if lo <= total <= hi:
+                return str(r.get("result") or "")
+        elif spec.isdigit() and total == int(spec):
+            return str(r.get("result") or "")
+    return "(no table match)"
+
+
+def compute_new_world_plan(state: dict, tables: Optional[dict] = None) -> dict:
+    """Scan live Map for Phase 7 New World expeditions (`Crossing Atlantic`), colonies, and conquests."""
+    tbl = tables if tables is not None else load_tables_json()
+    nw_tbl = tbl.get("newWorld") or {}
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    gp = state.get("globalProperties") or {}
+
+    explorations: List[dict] = []
+    conquests: List[dict] = []
+    colonies: List[dict] = []
+    modifiers: List[str] = []
+
+    for p in live_map.get("pieces") or []:
+        zn = str(p.get("zone") or "")
+        bn = str(p.get("basicName") or p.get("name") or "")
+        nm = str(p.get("name") or bn)
+        low = f"{bn} {nm}".lower()
+        if zn == "Crossing Atlantic" and norm_key(bn) != "crossing atlantic":
+            owner = None
+            for mp in ("Hapsburgs", "England", "France"):
+                if any(v in low for v in POWERS[mp]["variants"]):
+                    owner = mp
+                    break
+            if "explor" in low or "cabot" in low:
+                uncharted = "uncharted" in low or "-1" in low
+                explorations.append({"power": owner or "?", "name": nm, "basicName": bn, "id": p["id"], "uncharted": uncharted})
+            elif "conquest" in low:
+                conquests.append({"power": owner or "?", "name": nm, "basicName": bn, "id": p["id"]})
+            elif any(k in low for k in ("smallpox", "mercator")):
+                modifiers.append(f"{bn}@{zn}")
+        elif zn == "Colonies" and bn and bn not in ("France", "England", "Hapsburg"):
+            colonies.append({"name": nm, "basicName": bn, "location": p.get("location"), "id": p["id"]})
+        elif zn == "Galleons" and bn:
+            modifiers.append(f"Galleons:{bn}")
+
+    claimed_discoveries = {
+        k: gp.get(k) for k in ("AmazonDiscovery", "PacificDiscovery", "CircumnavDiscovery", "MississippiDiscovery", "GreatLakesDiscovery", "StLawrenceDiscovery")
+        if str(gp.get(k) or "none").lower() != "none"
+    }
+    claimed_conquests = {
+        k: gp.get(k) for k in ("AztecsConquered", "IncaConquered", "MayaConquered")
+        if str(gp.get(k) or "none").lower() != "none"
+    }
+
+    return {
+        "explorations": explorations,
+        "conquests": conquests,
+        "colonies": colonies,
+        "modifiers": modifiers,
+        "claimedDiscoveries": claimed_discoveries,
+        "claimedConquests": claimed_conquests,
+        "tables": nw_tbl,
+    }
+
+
+def compute_sitrep_alerts(
+    power: str,
+    hand_pieces: List[dict],
+    forces: dict,
+    rulers: Dict[str, str],
+    runtime: Optional[dict] = None,
+    religion_map: Optional[dict] = None,
+    tables: Optional[dict] = None,
+) -> List[str]:
+    """Generate compact, high-signal alerts for `./his sitrep`."""
+    alerts: List[str] = []
+    if hand_pieces:
+        pass_chk = check_pass_legality(power, hand_pieces, rulers, tables=tables)
+        if not pass_chk["legal"]:
+            alerts.append("Cannot pass yet: " + "; ".join(pass_chk["reasons"]))
+        else:
+            alerts.append(f"Passing legal ({pass_chk['handCount']} <= Admin {pass_chk['adminRating']})")
+    else:
+        alerts.append("Hand empty (auto-pass in Action Phase)")
+
+    if forces.get("sieges"):
+        alerts.append("Sieges: " + ", ".join(forces["sieges"]))
+    if forces.get("unrestSpaces"):
+        alerts.append("Home Unrest: " + ", ".join(forces["unrestSpaces"]))
+
+    if power in ("Papacy", "Protestant") and religion_map:
+        uncomm = []
+        for p in religion_map.get("pieces") or []:
+            props = p.get("properties") or {}
+            if "DebateVal" not in props or str(p.get("location") or "") == "offboard":
+                continue
+            rel = str(props.get("Religion") or "")
+            is_mine = (power == "Papacy" and rel == "Catholic") or (power == "Protestant" and rel != "Catholic")
+            if is_mine and not str(props.get("Commitment") or p.get("name") or "").lower().startswith("comm"):
+                uncomm.append(f"{p.get('basicName')}({props.get('DebateVal')})")
+        if uncomm:
+            alerts.append(f"Uncommitted debaters ({len(uncomm)}): {', '.join(uncomm[:8])}")
+
+    imp = (runtime or {}).get("impulse") or {}
+    if imp.get("power") == power and (imp.get("card") or imp.get("cpSpent")):
+        bud = imp.get("cpBudget")
+        spent = int(imp.get("cpSpent") or 0)
+        rem_s = f", {bud - spent} left" if bud is not None else ""
+        alerts.append(f"Impulse ledger: card={imp.get('card') or '?'} | CP spent={spent}/{bud if bud is not None else '?'}{rem_s}")
+
+    return alerts
