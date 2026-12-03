@@ -6,10 +6,12 @@ import argparse
 from dataclasses import dataclass
 import os
 import re
+import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from his_cli.domain import (
+    MINOR_POWERS,
     card_meta_index,
     format_validation_lines,
     get_space_lookup,
@@ -494,3 +496,147 @@ def print_validation_lines(val: dict) -> None:
     """Print formatted post-hoc validation lines for a command."""
     for ln in format_validation_lines(val):
         print(ln)
+
+
+# ==================== Role, Phase, Ownership & CP Enforcement Helpers ====================
+
+def is_gm_caller(ctx: CliContext) -> bool:
+    """Return True when the CLI caller is GM (or running unbound outside a Power AI pane)."""
+    return ctx.caller_role is None or ctx.caller_role == "GM"
+
+
+def require_gm_flag(ctx: CliContext, flag_name: str, is_set: bool, *, hint: str = "") -> None:
+    """Block GM-only override flags when invoked by a Power AI."""
+    if is_set and not is_gm_caller(ctx):
+        extra = f" {hint}" if hint else ""
+        raise PermissionError(
+            f"GM-only flag: Power AI ({ctx.caller_role}) cannot use {flag_name}.{extra}"
+        )
+
+
+def enforce_power_ownership(
+    ctx: CliContext,
+    target_power: str,
+    *,
+    what: str,
+    diplo: Optional[Any] = None,
+    allow_allied_minor: bool = False,
+    allowed_powers: Optional[Iterable[str]] = None,
+) -> None:
+    """
+    Verify that `target_power` is permitted by rules (`allowed_powers`) and that a Power AI
+    caller only acts for its own major power (or a currently allied minor power when
+    `allow_allied_minor=True`).
+    """
+    canon = normalize_power(target_power) or target_power
+    if allowed_powers is not None:
+        allowed_set = set(allowed_powers)
+        if canon not in allowed_set:
+            raise ValueError(
+                f"Rule restriction: {canon} cannot perform {what} "
+                f"(allowed: {', '.join(sorted(allowed_set))})."
+            )
+    if is_gm_caller(ctx):
+        return
+    if canon == ctx.caller_role:
+        return
+    if allow_allied_minor and diplo is not None and canon in MINOR_POWERS:
+        if diplo.major_controller(canon) == ctx.caller_role:
+            return
+    raise PermissionError(
+        f"Power ownership guardrail: {ctx.caller_role} cannot execute {what} for {canon}."
+    )
+
+
+def check_phase_and_turn_block(
+    ctx: CliContext,
+    rt: Optional[dict],
+    *,
+    allowed_phases: Optional[Iterable[str]] = None,
+    require_active: bool = False,
+    what: str = "action",
+) -> Optional[str]:
+    """
+    Return a blocker message if a Power AI invokes `what` outside `allowed_phases` or
+    out of turn (`activePower != caller_role`). Always returns None for GM callers or
+    when no runtime file exists.
+    """
+    if is_gm_caller(ctx) or rt is None:
+        return None
+    cur_phase = str(rt.get("phase") or "action").strip().lower()
+    if allowed_phases is not None:
+        allowed_norm = {str(p).strip().lower() for p in allowed_phases}
+        if cur_phase not in allowed_norm:
+            return (
+                f"Phase guardrail: cannot perform {what} during '{cur_phase}' phase "
+                f"(requires: {', '.join(sorted(allowed_norm))})."
+            )
+    if require_active:
+        active = rt.get("activePower")
+        if active and active != ctx.caller_role:
+            return (
+                f"Turn-order guardrail: it is currently {active}'s impulse/turn, "
+                f"not {ctx.caller_role}'s."
+            )
+    return None
+
+
+def check_cp_precondition(
+    ctx: CliContext,
+    rt: Optional[dict],
+    power: str,
+    cp_cost: int,
+    *,
+    free: bool = False,
+) -> Optional[str]:
+    """
+    Pre-execution Rule 11 CP budget check for Power AIs. Blocks overspending an active
+    impulse budget, spending CP after playing a non-CP Event card, or spending CP on an
+    active Action Phase impulse before playing a card.
+    """
+    if is_gm_caller(ctx) or free or cp_cost <= 0 or rt is None:
+        return None
+    imp = rt.get("impulse") or {}
+    imp_power = imp.get("power")
+    budget = imp.get("cpBudget")
+    spent = int(imp.get("cpSpent") or 0)
+    cur_phase = str(rt.get("phase") or "action").strip().lower()
+    active_power = rt.get("activePower")
+
+    if imp_power == power and budget is not None:
+        if spent + int(cp_cost) > int(budget):
+            rem = max(0, int(budget) - spent)
+            return (
+                f"Rule 11 CP budget: {power} needs {cp_cost} CP ({spent + int(cp_cost)} total) "
+                f"but only has {rem} CP remaining of {budget} CP from '{imp.get('card') or 'card'}'."
+            )
+        return None
+
+    if imp_power == power and imp.get("card") and imp.get("cardMode") == "event" and budget is None:
+        return (
+            f"Rule 11 CP budget: {power} played '{imp['card']}' as Event "
+            f"(0 CP available; need {cp_cost} CP)."
+        )
+
+    if cur_phase == "action" and active_power == power and not imp.get("card"):
+        return (
+            f"Rule 11 CP budget: {power} has not played a card this impulse "
+            f"(need {cp_cost} CP; play a card via `./his play \"<card>\" --as cp` first)."
+        )
+    return None
+
+
+def print_blockers_and_fail(
+    blockers: Iterable[str],
+    warnings: Optional[Iterable[str]] = None,
+) -> int:
+    """Print pre-execution blockers (and optional non-duplicate warnings) to stderr and return 2."""
+    blk_list = [str(b) for b in blockers if b]
+    for b in blk_list:
+        print(f"BLOCKED: {b}", file=sys.stderr)
+    seen = set(blk_list)
+    for w in (warnings or ()):
+        ws = str(w)
+        if ws and ws not in seen:
+            print(f"WARN: {ws}", file=sys.stderr)
+    return 2

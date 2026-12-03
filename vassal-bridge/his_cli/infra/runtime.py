@@ -47,6 +47,14 @@ GM_ONLY_COMMANDS: Set[str] = {
     "undo",
     "save",
     "load",
+    # Raw VASSAL primitives reserved for GM arbitration / exotic card events
+    "prop",
+    "button",
+    "delete",
+    "spawn",
+    "move",
+    "command",
+    "roll",
 }
 
 PASS_REPLY_RE = re.compile(
@@ -405,10 +413,24 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
     return {
         "power": power,
         "card": None,
+        "cardMode": None,
         "cpBudget": None,
         "cpSpent": 0,
         "refoSpaces": [],
+        "refoAttemptsRemaining": 0,
+        "refoTargetZone": None,
+        "refoBonusDice": 0,
         "debaterBonusUsed": False,
+        "translationBonusUsed": False,
+        "debateFlipsRemaining": 0,
+        "debateFlipsPower": None,
+        "debateFlipsZone": None,
+        "pendingDebate": None,
+        "eventReactCleared": None,
+        "eventEffects": [],
+        "combatCards": [],
+        "drawAllowed": 0,
+        "navalMovedIds": [],
         "siegesStarted": [],
         "battleLosers": [],
     }
@@ -444,6 +466,11 @@ def load_runtime(session_path: str, session: dict) -> dict:
     rt.setdefault("phase", "action")
     rt.setdefault("activePower", None)
     rt.setdefault("activeSince", None)
+    rt.setdefault("onDeckPower", None)
+    raw_turn_events = rt.get("turnEvents")
+    rt["turnEvents"] = dict(raw_turn_events) if isinstance(raw_turn_events, dict) else {}
+    raw_nw_draw = rt.get("pendingNewWorldDraw")
+    rt["pendingNewWorldDraw"] = dict(raw_nw_draw) if isinstance(raw_nw_draw, dict) else None
     raw_hist = rt.get("batonHistory")
     clean_hist: List[dict] = []
     if isinstance(raw_hist, list):
@@ -466,13 +493,28 @@ def load_runtime(session_path: str, session: dict) -> dict:
     if not isinstance(imp, dict):
         imp = default_impulse_ledger()
     else:
+        raw_pd = imp.get("pendingDebate")
         imp = {
             "power": imp.get("power"),
             "card": imp.get("card"),
+            "cardMode": imp.get("cardMode"),
             "cpBudget": imp.get("cpBudget"),
             "cpSpent": int(imp.get("cpSpent") or 0),
             "refoSpaces": list(imp.get("refoSpaces") or []),
+            "refoAttemptsRemaining": int(imp.get("refoAttemptsRemaining") or 0),
+            "refoTargetZone": imp.get("refoTargetZone"),
+            "refoBonusDice": int(imp.get("refoBonusDice") or 0),
             "debaterBonusUsed": bool(imp.get("debaterBonusUsed", False)),
+            "translationBonusUsed": bool(imp.get("translationBonusUsed", False)),
+            "debateFlipsRemaining": int(imp.get("debateFlipsRemaining") or 0),
+            "debateFlipsPower": imp.get("debateFlipsPower"),
+            "debateFlipsZone": imp.get("debateFlipsZone"),
+            "pendingDebate": dict(raw_pd) if isinstance(raw_pd, dict) else None,
+            "eventReactCleared": imp.get("eventReactCleared"),
+            "eventEffects": list(imp.get("eventEffects") or []),
+            "combatCards": list(imp.get("combatCards") or []),
+            "drawAllowed": int(imp.get("drawAllowed") or 0),
+            "navalMovedIds": list(imp.get("navalMovedIds") or []),
             "siegesStarted": list(imp.get("siegesStarted") or []),
             "battleLosers": list(imp.get("battleLosers") or []),
         }
@@ -490,6 +532,8 @@ def set_active_power(
     canon = normalize_role(power) if power else None
     runtime["activePower"] = canon if canon in MAJOR_POWERS else None
     runtime["activeSince"] = (time.time() if now is None else now) if runtime["activePower"] else None
+    if not runtime["activePower"]:
+        runtime["onDeckPower"] = None
     if phase:
         runtime["phase"] = phase
 
@@ -525,21 +569,80 @@ def transition_runtime_phase(
     )
     if should_clear_hist:
         clear_baton_history(runtime)
+    if phase and str(phase).strip().lower() in ("card_draw", "end_of_turn"):
+        runtime["turnEvents"] = {}
+        runtime["pendingNewWorldDraw"] = None
 
 
 def reset_impulse_ledger(runtime: dict, active_power: Optional[str] = None, now: Optional[float] = None) -> None:
     runtime["impulse"] = default_impulse_ledger(active_power)
+    runtime.pop("debateDrawCharged", None)
     if active_power is not None:
         set_active_power(runtime, active_power, now=now)
 
 
-def record_impulse_card(runtime: dict, power: str, card_title: str, cp_budget: Optional[int]) -> dict:
+def record_impulse_card(
+    runtime: dict,
+    power: str,
+    card_title: str,
+    cp_budget: Optional[int],
+    *,
+    card_mode: Optional[str] = None,
+    event_effects: Optional[List[str]] = None,
+    refo_attempts: int = 0,
+    refo_zone: Optional[str] = None,
+    refo_bonus_dice: int = 0,
+    draw_allowed: int = 0,
+) -> dict:
     imp = runtime.get("impulse")
     if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
         imp = default_impulse_ledger(power)
     imp["power"] = power
     imp["card"] = card_title
+    if card_mode is not None:
+        imp["cardMode"] = card_mode
     imp["cpBudget"] = int(cp_budget) if cp_budget is not None else None
+    if event_effects:
+        existing = list(imp.get("eventEffects") or [])
+        for ef in event_effects:
+            if ef not in existing:
+                existing.append(ef)
+        imp["eventEffects"] = existing
+    if refo_attempts > 0:
+        imp["refoAttemptsRemaining"] = int(imp.get("refoAttemptsRemaining") or 0) + int(refo_attempts)
+    if refo_zone:
+        imp["refoTargetZone"] = refo_zone
+    if refo_bonus_dice:
+        imp["refoBonusDice"] = max(int(imp.get("refoBonusDice") or 0), int(refo_bonus_dice))
+    if draw_allowed > 0:
+        imp["drawAllowed"] = int(imp.get("drawAllowed") or 0) + int(draw_allowed)
+    runtime["impulse"] = imp
+    return imp
+
+
+def record_combat_card(
+    runtime: dict,
+    power: str,
+    card_title: str,
+    *,
+    event_effects: Optional[List[str]] = None,
+    draw_allowed: int = 0,
+) -> dict:
+    """Record a Response or Combat card played during the active impulse without overwriting the impulse card."""
+    imp = runtime.get("impulse")
+    if not isinstance(imp, dict):
+        imp = default_impulse_ledger(runtime.get("activePower"))
+    cards = list(imp.get("combatCards") or [])
+    cards.append({"power": power, "card": card_title})
+    imp["combatCards"] = cards
+    if event_effects:
+        existing = list(imp.get("eventEffects") or [])
+        for ef in event_effects:
+            if ef not in existing:
+                existing.append(ef)
+        imp["eventEffects"] = existing
+    if draw_allowed > 0:
+        imp["drawAllowed"] = int(imp.get("drawAllowed") or 0) + int(draw_allowed)
     runtime["impulse"] = imp
     return imp
 
@@ -720,6 +823,100 @@ def format_baton_recap(
     return "\n".join(f"  {p}" for p in parts)
 
 
+def compute_on_deck_power(
+    *,
+    active_power: Optional[str],
+    phase: str,
+    human_power: Optional[str],
+    hand_counts: Optional[Dict[str, int]] = None,
+    skip_empty: bool = True,
+    consecutive_passes: int = 0,
+) -> Optional[str]:
+    """
+    Determine the next AI power immediately following `active_power` in Impulse Order so it
+    can start read-only preparation one impulse ahead.
+
+    Returns None if:
+    - `active_power` is missing or not a major power,
+    - `phase` is `spring` or `dow` and the round ends after `active_power`,
+    - `phase` is `action` and `consecutive_passes >= 5` (phase is likely about to end),
+    - the immediate next non-0-card power is the Human (Human prepares in VASSAL GUI,
+      and the AI after Human gets `[ON-DECK]` once Human's impulse begins), or
+    - no other eligible AI power remains.
+    """
+    norm_phase = (phase or "action").strip().lower()
+    if norm_phase not in ("action", "spring", "dow"):
+        return None
+    active_canon = normalize_role(active_power) if active_power else None
+    if not active_canon or active_canon not in MAJOR_POWERS:
+        return None
+    human_canon = normalize_role(human_power) if human_power else None
+
+    if norm_phase in ("spring", "dow"):
+        order = [p for p in MAJOR_POWERS if not (norm_phase == "spring" and p == "Protestant")]
+        if active_canon not in order:
+            return None
+        idx = order.index(active_canon)
+        if idx + 1 >= len(order):
+            return None
+        cand = order[idx + 1]
+        return None if cand == human_canon else cand
+
+    if int(consecutive_passes or 0) >= 5:
+        return None
+    counts = hand_counts or {}
+    start_idx = MAJOR_POWERS.index(active_canon)
+    for offset in range(1, 6):
+        cand = MAJOR_POWERS[(start_idx + offset) % 6]
+        if cand == active_canon:
+            return None
+        if cand == human_canon:
+            return None
+        if skip_empty and (counts.get(cand, 1) == 0):
+            continue
+        return cand
+    return None
+
+
+def format_on_deck_message(
+    *,
+    active_power: str,
+    on_deck_power: str,
+    phase: str,
+    recent_history: Optional[List[dict]] = None,
+) -> str:
+    """Format the off-board `[ON-DECK]` read-only prep ping for the next AI power."""
+    norm_phase = (phase or "action").strip().lower()
+    if norm_phase == "spring":
+        body = (
+            f"{active_power} is doing Spring Deployment now; you are next. "
+            f"Start read-only prep now (`./his sitrep`, `./his spring-targets`, `./his forces`) "
+            f"so you can deploy immediately when `@{on_deck_power} ... Your Spring Deployment!` arrives."
+        )
+    elif norm_phase == "dow":
+        body = (
+            f"{active_power} is doing Declarations of War now; you are next. "
+            f"Start read-only prep now (`./his sitrep`, `./his status`) "
+            f"so you can act immediately when `@{on_deck_power} ... Your Declarations of War!` arrives."
+        )
+    else:
+        body = (
+            f"{active_power} is taking their impulse now; you are next. "
+            f"Start read-only impulse prep now (`./his sitrep`, hand/forces/reach/rules) and plan your card + contingencies "
+            f"so you can execute immediately when `@{on_deck_power} ... Your impulse!` arrives."
+        )
+    guard = (
+        "READ-ONLY ONLY — do NOT mutate board state, post VASSAL chat, or call `./his next` "
+        "until your baton arrives (still answer any reaction prompts normally)."
+    )
+    msg = f"[ON-DECK] {body} {guard}"
+    if recent_history:
+        recap = format_baton_recap(recent_history, current_phase=norm_phase)
+        if recap:
+            msg += f" || Prior impulses ({len(recent_history)}): {recap}"
+    return msg
+
+
 def advance_baton(
     runtime: dict,
     *,
@@ -810,17 +1007,37 @@ def advance_baton(
         )
 
     set_active_power(runtime, None if phase_ended else next_power, phase=norm_phase, now=cur_now)
+    on_deck_power: Optional[str] = None
+    on_deck_history: List[dict] = []
     if phase_ended:
         recent_history = get_recent_baton_history(runtime, phase=norm_phase, limit=6)
+        runtime["onDeckPower"] = None
     else:
         recent_history = get_recent_baton_history(
             runtime,
             for_power=next_power,
             limit=DEFAULT_BATON_RECAP_LIMIT,
         )
+        on_deck_power = compute_on_deck_power(
+            active_power=next_power,
+            phase=norm_phase,
+            human_power=human_canon,
+            hand_counts=hand_counts,
+            skip_empty=skip_empty,
+            consecutive_passes=consec_passes,
+        )
+        runtime["onDeckPower"] = on_deck_power
+        if on_deck_power:
+            on_deck_history = get_recent_baton_history(
+                runtime,
+                for_power=on_deck_power,
+                limit=DEFAULT_BATON_RECAP_LIMIT,
+            )
     return {
         "phase": norm_phase,
         "nextPower": next_power,
+        "onDeckPower": on_deck_power,
+        "onDeckHistory": on_deck_history,
         "phaseEnded": phase_ended,
         "skipped": skipped,
         "consecutivePasses": consec_passes,
@@ -924,6 +1141,7 @@ def open_barrier(
     order: List[str],
     timeout_sec: float,
     trigger: Optional[str] = None,
+    event_card: Optional[str] = None,
     explicit_targets: Optional[List[str]] = None,
     secret_targets: Optional[List[str]] = None,
     mask_secret_passes: bool = False,
@@ -939,6 +1157,7 @@ def open_barrier(
         "owner": owner,
         "label": label,
         "trigger": trigger,
+        "eventCard": event_card,
         "explicitTargets": list(explicit_targets if explicit_targets is not None else order),
         "secretTargets": list(secret_targets or []),
         "maskSecretPasses": bool(mask_secret_passes),
@@ -1053,6 +1272,17 @@ def record_barrier_reply(
         barriers.pop(owner, None)
         if kind == "react" and runtime.get("activePower") == owner:
             runtime["activeSince"] = cur
+        if (
+            kind == "react"
+            and raw_barrier.get("trigger") == "event"
+            and raw_barrier.get("eventCard")
+            and all(is_pass_reply(txt) for txt in replies.values())
+        ):
+            imp = runtime.get("impulse")
+            if not isinstance(imp, dict):
+                imp = default_impulse_ledger(owner if owner in MAJOR_POWERS else None)
+            imp["eventReactCleared"] = str(raw_barrier["eventCard"])
+            runtime["impulse"] = imp
         if raw_barrier.get("interrupted") and is_pass:
             if mask_secret:
                 status_msg = f"Recorded final [PASS] for reaction '{label}'."

@@ -943,6 +943,7 @@ def plan_build(
     actor: Optional[str] = None,
     commands_by_id: Optional[Dict[str, List[str]]] = None,
     sl_active: Optional[bool] = True,
+    global_props: Optional[dict] = None,
 ) -> dict:
     """
     CP-aware recruitment planner supporting multi-type unit specs (e.g. `2reg,1merc` or `1sqdn`).
@@ -976,7 +977,7 @@ def plan_build(
     all_notes: List[str] = []
 
     for kind, cnt in spec.items():
-        val = validate_build_posthoc(sp, canon_p, kind, cnt, diplo=diplo, sl_active=eff_sl)
+        val = validate_build_posthoc(sp, canon_p, kind, cnt, diplo=diplo, sl_active=eff_sl, global_props=global_props)
         for v in val["violations"]:
             if v not in all_violations:
                 all_violations.append(v)

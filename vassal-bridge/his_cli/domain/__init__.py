@@ -100,8 +100,10 @@ from .movement import (
     trace_loc,
 )
 from .religion import (
+    TRANSLATION_DEBATERS,
     analyze_refo_space,
     can_deploy_electorate_regulars,
+    evaluate_refo_debater_bonus,
     exact_refo_win_prob,
     extract_active_debaters,
     find_electorate_display_pieces,
@@ -256,9 +258,11 @@ __all__ = [
     "compute_piracy_info",
     "compute_piracy_combat",
     # religion
+    "TRANSLATION_DEBATERS",
     "unit_religious_camp",
     "space_has_camp_land",
     "analyze_refo_space",
+    "evaluate_refo_debater_bonus",
     "exact_refo_win_prob",
     "find_electorate_display_pieces",
     "can_deploy_electorate_regulars",

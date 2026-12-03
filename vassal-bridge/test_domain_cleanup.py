@@ -660,11 +660,11 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertTrue(any("Rule 13.1:" in v for v in mv_val["violations"]))
         self.assertTrue(any("Non-adjacent land move" in w for w in mv_val["warnings"]))
 
-        # plan_march non-war Rule 13.1 warning goes to warnings, not blockers
+        # plan_march non-war Rule 13.1 violation is a hard blocker (as well as warning)
         stq = self.map_json["spaces"]["St. Quentin"]
         live_map["pieces"].append(_piece("hex_stq", name="N", loc="St. Quentin", x=stq["x"], y=stq["y"], props={"Status": "2"}))
         m_nonwar = plan_march(live_map, pool, self.map_json, "France", "Paris", "St. Quentin", unit_spec="2reg")
-        self.assertEqual(m_nonwar["blockers"], [])
+        self.assertTrue(any("Rule 13.1:" in b for b in m_nonwar["blockers"]))
         self.assertTrue(any("Rule 13.1:" in w for w in m_nonwar["warnings"]))
 
         # plan_sail non-allied port warning

@@ -6,11 +6,219 @@ Electorate regular deployment (Rules 18.2 / 21.6), and Theological Debate scanni
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Dict, List, Optional, Set, Tuple
 
 from his_cli.infra import norm_key, normalize_power
 
 from .data import debater_bonus_map, piece_display_name, space_has_jesuit
+
+
+TRANSLATION_DEBATERS: Dict[str, str] = {
+    "luther": "German",
+    "melanchthon": "German",
+    "tyndale": "English",
+    "coverdale": "English",
+    "olivetan": "French",
+}
+
+# Rule 18.2 debater Reformation / Counter-Reformation bonus rules
+_REFO_DEBATER_RULES: Dict[str, dict] = {
+    # Catholic Counter-Reformation
+    "canisius": {"camp": "Catholic", "dice": 1, "extraAttempts": 0, "anchorSpace": "Regensburg", "maxSteps": 2},
+    "faber": {"camp": "Catholic", "dice": 2, "extraAttempts": 0, "electorateOnly": True},
+    "contarini": {"camp": "Catholic", "dice": 1, "extraAttempts": 0, "anchorLeader": "Charles V", "maxSteps": 2},
+    "caraffa": {"camp": "Catholic", "dice": 0, "extraAttempts": 1},
+    "cajetan": {"camp": "Catholic", "dice": 0, "extraAttempts": 1},
+    "tetzel": {"camp": "Catholic", "dice": 0, "extraAttempts": 0, "stPetersCp": True},
+    # Protestant Reformation
+    "zwingli": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Zurich", "maxSteps": 2},
+    "bucer": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Strasburg", "maxSteps": 2},
+    "oekolampadius": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Basel", "maxSteps": 2},
+    "cop": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Paris", "maxSteps": 2},
+    "farel": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Geneva", "maxSteps": 2},
+    "cranmer": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "London", "maxSteps": 2},
+    "knox": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "homes": ("England", "Scotland")},
+    "latimer": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "homes": ("England",)},
+    "wishart": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "homes": ("Scotland",)},
+    "carlstadt": {"camp": "Protestant", "dice": 0, "extraAttempts": 1, "zone": "German", "unrestOnFail": True},
+    "calvin": {"camp": "Protestant", "dice": 0, "extraAttempts": 1, "zone": "French"},
+}
+
+
+def _land_step_distance(decoded: Dict[str, dict], src: str, dst: str, max_steps: int = 2) -> Optional[int]:
+    """Shortest land hop distance (roads or passes) between two spaces up to `max_steps`."""
+    if src == dst:
+        return 0
+    if src not in decoded or dst not in decoded:
+        return None
+    q: deque = deque([(src, 0)])
+    seen: Set[str] = {src}
+    while q:
+        cur, dist = q.popleft()
+        if dist >= max_steps:
+            continue
+        sp = decoded[cur]
+        for nxt in list(sp.get("roads") or []) + list(sp.get("passes") or []):
+            if nxt == dst:
+                return dist + 1
+            if nxt in decoded and nxt not in seen:
+                seen.add(nxt)
+                q.append((nxt, dist + 1))
+    return None
+
+
+def evaluate_refo_debater_bonus(
+    debater_name: str,
+    target_space: str,
+    is_counter: bool,
+    decoded: Dict[str, dict],
+    active_debaters: List[dict],
+) -> dict:
+    """
+    Validate and compute Rule 18.2 debater bonus for a Reformation (`is_counter=False`)
+    or Counter-Reformation (`is_counter=True`) attempt at `target_space`.
+    """
+    dk = norm_key(debater_name)
+    rule = _REFO_DEBATER_RULES.get(dk)
+    expected_camp = "Catholic" if is_counter else "Protestant"
+
+    if rule is None:
+        return {
+            "ok": False,
+            "error": (
+                f"Rule 18.2: '{debater_name}' does not provide a "
+                f"{'Counter-Reformation' if is_counter else 'Reformation'} bonus."
+            ),
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": None,
+            "notes": [],
+        }
+
+    if rule["camp"] != expected_camp:
+        return {
+            "ok": False,
+            "error": (
+                f"Rule 18.2: '{debater_name}' is a {rule['camp']} debater and cannot be used for "
+                f"{'Counter-Reformation' if is_counter else 'Reformation'}."
+            ),
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": None,
+            "notes": [],
+        }
+
+    match = next(
+        (d for d in active_debaters if norm_key(d.get("name")) == dk and d.get("status") == "active"),
+        None,
+    )
+    if match is None:
+        return {
+            "ok": False,
+            "error": f"Rule 18.2: Debater '{debater_name}' is not active on the Religion board (offboard/burned/disgraced).",
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": None,
+            "notes": [],
+        }
+    if match.get("committed"):
+        return {
+            "ok": False,
+            "error": f"Rule 18.2: Debater '{match['name']}' is already committed and cannot provide a bonus this turn.",
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": match,
+            "notes": [],
+        }
+
+    sp = decoded.get(target_space)
+    if sp is None:
+        return {
+            "ok": False,
+            "error": f"Unknown target space '{target_space}'.",
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": match,
+            "notes": [],
+        }
+
+    if rule.get("electorateOnly") and not sp.get("electorate"):
+        return {
+            "ok": False,
+            "error": f"Rule 18.2: {match['name']} bonus applies only against an Electorate ({target_space} is not an Electorate).",
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": match,
+            "notes": [],
+        }
+    if rule.get("zone") and norm_key(sp.get("language")) != norm_key(rule["zone"]):
+        return {
+            "ok": False,
+            "error": f"Rule 18.2: {match['name']} bonus applies only in the {rule['zone']} language zone ({target_space} is {sp.get('language') or 'None'}).",
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": match,
+            "notes": [],
+        }
+    if rule.get("homes") and sp.get("home") not in rule["homes"]:
+        return {
+            "ok": False,
+            "error": f"Rule 18.2: {match['name']} bonus applies only in {'/'.join(rule['homes'])} home spaces ({target_space} is {sp.get('home')}).",
+            "dice": 0,
+            "extraAttempts": 0,
+            "debater": match,
+            "notes": [],
+        }
+    if rule.get("anchorSpace"):
+        anchor = rule["anchorSpace"]
+        max_st = int(rule.get("maxSteps", 2))
+        dist = _land_step_distance(decoded, anchor, target_space, max_steps=max_st)
+        if dist is None:
+            return {
+                "ok": False,
+                "error": f"Rule 18.2: {match['name']} bonus applies only within {max_st} spaces of {anchor} ({target_space} is out of range).",
+                "dice": 0,
+                "extraAttempts": 0,
+                "debater": match,
+                "notes": [],
+            }
+    if rule.get("anchorLeader"):
+        ldr_q = norm_key(rule["anchorLeader"])
+        ldr_space = next(
+            (sn for sn, s_obj in decoded.items() if any(norm_key(l.get("name")) == ldr_q for l in s_obj.get("leaders") or [])),
+            None,
+        )
+        max_st = int(rule.get("maxSteps", 2))
+        if not ldr_space or _land_step_distance(decoded, ldr_space, target_space, max_steps=max_st) is None:
+            return {
+                "ok": False,
+                "error": f"Rule 18.2: {match['name']} bonus applies only within {max_st} spaces of {rule['anchorLeader']} (currently at {ldr_space or 'not on map'}).",
+                "dice": 0,
+                "extraAttempts": 0,
+                "debater": match,
+                "notes": [],
+            }
+
+    notes: List[str] = []
+    if rule.get("dice"):
+        notes.append(f"+{rule['dice']}d6 from {match['name']}")
+    if rule.get("extraAttempts"):
+        notes.append(f"+{rule['extraAttempts']} extra attempt (3 total) from {match['name']}")
+    if rule.get("unrestOnFail"):
+        notes.append("Carlstadt: place Unrest in target space if attempt fails")
+    if rule.get("stPetersCp"):
+        notes.append("Tetzel: +1 CP to St. Peter's per space attempted")
+    return {
+        "ok": True,
+        "error": None,
+        "dice": int(rule.get("dice", 0)),
+        "extraAttempts": int(rule.get("extraAttempts", 0)),
+        "stPetersCp": bool(rule.get("stPetersCp", False)),
+        "unrestOnFail": bool(rule.get("unrestOnFail", False)),
+        "debater": match,
+        "notes": notes,
+    }
 
 
 def unit_religious_camp(owner: str, english_ruler: str, scotland_allied_england: bool) -> str:

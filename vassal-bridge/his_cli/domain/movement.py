@@ -1112,16 +1112,24 @@ def plan_march(
             enemies = diplo.enemies_of(canon_p)
             ctrl_major = diplo.major_controller(ctrl)
             if ctrl not in enemies and (not ctrl_major or ctrl_major not in enemies):
-                warnings.append(
+                msg = (
                     f"Rule 13.1: Entering {dst} controlled by {ctrl} while {canon_p} is NOT at war with {ctrl} (and not allied)!"
                 )
+                blockers.append(msg)
+                warnings.append(msg)
     for eu in dst_enemies:
         e_ow = eu["owner"]
         if e_ow not in ("Independent", "None", ""):
             enemies = diplo.enemies_of(canon_p)
             e_maj = diplo.major_controller(e_ow)
-            if e_ow not in enemies and (not e_maj or e_maj not in enemies):
+            # Rule 13.1: Allied units of an at-war space controller are treated as enemy units
+            ctrl = dst_sp["controller"]
+            ctrl_at_war = dst_is_enemy_ctrl and (ctrl in enemies or diplo.major_controller(ctrl) in enemies)
+            allied_to_enemy_ctrl = ctrl_at_war and diplo.are_allied(ctrl, e_ow)
+            if not allied_to_enemy_ctrl and e_ow not in enemies and (not e_maj or e_maj not in enemies):
                 msg = f"Rule 13.1: Entering {dst} containing {e_ow} units while {canon_p} is NOT at war with {e_ow}!"
+                if msg not in blockers:
+                    blockers.append(msg)
                 if msg not in warnings:
                     warnings.append(msg)
 
@@ -1224,15 +1232,29 @@ def plan_sail(
     if not chosen_ships and not chosen_leaders:
         raise ValueError(f"No matching {canon_p} naval units/leaders found in {origin}.")
 
+    violations: List[str] = []
     warnings: List[str] = []
+    if canon_p == "Protestant":
+        msg = "Rule 11.1: Protestant cannot take Naval Move actions."
+        violations.append(msg)
+        warnings.append(msg)
     if dst_sea == "Atlantic Ocean" and _has_med_only_naval(chosen_ships, form["leaders"]):
-        warnings.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!")
+        msg = "Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!"
+        violations.append(msg)
+        warnings.append(msg)
     if dst_sp:
         ctrl = decoded[dst_sp]["controller"]
         if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
-            warnings.append(f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!")
+            msg = f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!"
+            violations.append(msg)
+            warnings.append(msg)
 
     target_spec = _naval_target_spec(decoded, map_json, dst_sp, dst_sea)
+    val = make_validation(
+        violations=violations,
+        warnings=[w for w in warnings if w not in violations],
+        notes=[f"{len(chosen_ships)} naval unit(s) {src_canon} -> {dst_sp or dst_sea}"] if not violations else [],
+    )
     return {
         "power": canon_p,
         "origin": src_canon,
@@ -1240,7 +1262,9 @@ def plan_sail(
         "shipsMoved": len(chosen_ships),
         "shipKinds": dict(Counter(s["kind"] for s in chosen_ships)),
         "leadersMoved": form["leaders"],
+        "moveIds": list(form["moveIds"]),
         "warnings": warnings,
+        "validation": val,
         "actions": _build_move_actions(form["moveIds"], target_spec, eff_actor),
     }
 
@@ -1590,7 +1614,7 @@ def plan_intercept_or_avoid(
         return {
             "mode": mode, "modeKind": "naval", "power": canon_p, "origin": src_canon, "dest": dst_canon,
             "movingCounts": moving_counts, "movingTotal": moving_total, "leaders": leader_name_list,
-            "battleRating": best_battle, "mod": int(mod), "needed2d6": needed_2d6, "commandCap": None,
+            "battleRating": best_battle, "cavMod": 0, "mod": int(mod), "needed2d6": needed_2d6, "commandCap": None,
             "validation": make_validation(violations, warnings, notes),
             "actions": _build_move_actions(form["moveIds"], target_spec, eff_actor),
         }
@@ -1609,8 +1633,27 @@ def plan_intercept_or_avoid(
         form["movingCounts"], form["movingTotal"], form["leaders"], form["commandCap"]
     )
     best_battle = max((int(get_leader_rating(n)["battle"]) for n in leader_name_list), default=0)
-    needed_2d6 = 9 - best_battle - int(mod)
     allies = diplo.allies_of(canon_p)
+
+    # Rule 13.2 / 13.3: Automatic Ottoman cavalry +1 (own) / -1 (against enemy Ottoman cavalry)
+    att_orig = resolve_space_name(attacker_origin, sp_idx)[0] if attacker_origin else None
+    cav_mod = 0
+    if canon_p == "Ottoman" and int(moving_counts.get("cavalry") or 0) > 0:
+        cav_mod = 1
+    elif canon_p != "Ottoman":
+        check_spaces = [dst_obj] if mode == "intercept" else [src_obj]
+        if att_orig and att_orig in decoded:
+            check_spaces.append(decoded[att_orig])
+        enemy_ott_cav = any(
+            u["owner"] == "Ottoman" and normalize_unit_kind(u["kind"]) == "cavalry"
+            for csp in check_spaces
+            for u in csp["landUnits"]
+        )
+        if enemy_ott_cav:
+            cav_mod = -1
+
+    needed_2d6 = 9 - best_battle - cav_mod - int(mod)
+    cav_note = f", cav={cav_mod:+d}" if cav_mod else ""
 
     if mode == "intercept":
         if is_pass and not is_road:
@@ -1622,28 +1665,28 @@ def plan_intercept_or_avoid(
         if moving_total > cap:
             violations.append(f"Rule 13.2: Intercepting stack ({moving_total}) exceeds command cap {cap}.")
         if not violations:
-            notes.append(f"Rule 13.2 road interception: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
+            notes.append(f"Rule 13.2 road interception: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating{cav_note})")
     else:
         if not is_road and not is_pass:
             violations.append(f"Rule 13.3: {src_sp} and {dst_sp} are not adjacent.")
-        if attacker_origin:
-            att_orig, _ = resolve_space_name(attacker_origin, sp_idx)
-            if att_orig and att_orig == dst_sp:
-                violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst_sp} (the space the attacker moved from!).")
+        if sum(int(u["count"]) for u in form["ownUnits"]) == 0:
+            violations.append(f"Rule 13.3: A solo leader cannot Avoid Battle (no {canon_p} land units in {src_sp}).")
+        if att_orig and att_orig == dst_sp:
+            violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst_sp} (the space the attacker moved from!).")
+        if dst_obj["unrest"]:
+            violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst_sp} while it is in UNREST.")
         if dst_obj["controller"] not in allies:
             violations.append(f"Rule 13.3: Avoid Battle destination {dst_sp} must be friendly-controlled (currently {dst_obj['controller']}).")
         dst_en = sum(u["count"] for u in dst_obj["landUnits"] if u["owner"] not in allies)
         if dst_en > 0:
             violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst_sp} while {dst_en} enemy unit(s) occupy it.")
-        if moving_total > cap:
-            violations.append(f"Rule 13.3: Avoiding stack ({moving_total}) exceeds command cap {cap}.")
         if not violations:
-            notes.append(f"Rule 13.3 avoid battle: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
+            notes.append(f"Rule 13.3 avoid battle: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating{cav_note})")
 
     return {
         "mode": mode, "modeKind": "land", "power": canon_p, "origin": src_sp, "dest": dst_sp,
         "movingCounts": moving_counts, "movingTotal": moving_total, "leaders": leader_name_list,
-        "battleRating": best_battle, "mod": int(mod), "needed2d6": needed_2d6, "commandCap": cap,
+        "battleRating": best_battle, "cavMod": cav_mod, "mod": int(mod), "needed2d6": needed_2d6, "commandCap": cap,
         "validation": make_validation(violations, warnings, notes),
         "actions": _build_move_actions(
             form["moveIds"], {"map": "Map", "region": dst_obj["vassalRegion"]}, eff_actor, form["preActions"]
@@ -1734,6 +1777,10 @@ def plan_retreat(
             violations.append(f"Rule 16.2: Naval retreat destination {dst_canon} is not free of enemy naval units.")
         if dst_sea == "Atlantic Ocean" and has_med_only:
             violations.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean.")
+        if moving_total < len(form["availShips"]):
+            violations.append(
+                f"Rule 16.2: All {len(form['availShips'])} surviving {canon_p} naval unit(s) in {src_canon} must retreat together (selected {moving_total})."
+            )
 
         if not legal_dests:
             warnings.append(
@@ -1782,6 +1829,16 @@ def plan_retreat(
         )
     if not eff_sl and dst_obj["electorate"] and canon_p != "Protestant":
         violations.append(f"Rule 21.6: Cannot retreat into Electorate {dst_sp} prior to Schmalkaldic League.")
+
+    total_own_src = sum(int(u["count"]) for u in form["ownUnits"])
+    leaving_units = total_own_src - moving_total
+    if leaving_units > 0:
+        can_withdraw_fort = bool(space_is_fortified(src_obj) and src_obj["controller"] in allies and leaving_units <= 4)
+        if not can_withdraw_fort:
+            violations.append(
+                f"Rule 14.1: All {total_own_src} surviving {canon_p} land unit(s) in {src_sp} must retreat together "
+                f"(selected {moving_total}; only up to 4 may withdraw into a friendly fortification)."
+            )
 
     legal_land_retreats: List[str] = []
     for nxt in src_obj["roads"] + src_obj["passes"]:

@@ -103,6 +103,7 @@ def validate_build_posthoc(
     diplo: Optional[DiplomacyState] = None,
     runtime: Optional[dict] = None,
     sl_active: Optional[bool] = True,
+    global_props: Optional[dict] = None,
 ) -> dict:
     """Post-hoc Rule 12 / Rule 21.6 validation for recruiting/adding units to a space."""
     violations: List[str] = []
@@ -117,10 +118,16 @@ def validate_build_posthoc(
 
     if not eff_sl and p == "Protestant" and k in ("regular", "mercenary", "cavalry", "squadron", "corsair"):
         violations.append("Rule 21.6: Protestant cannot build military units prior to Schmalkaldic League.")
+    if p == "Protestant" and k in ("squadron", "corsair"):
+        violations.append(f"Rule 11.1: Protestant cannot build naval units ({k}).")
     if p == "Ottoman" and k == "mercenary":
         violations.append("Rule 12: Ottoman cannot build mercenaries (use cavalry or regulars).")
     if p != "Ottoman" and k in ("cavalry", "corsair"):
         violations.append(f"Rule 12: Only Ottoman can build {k} units.")
+    if k == "corsair" and global_props is not None and "BarbaryPirates" in global_props:
+        bp = global_props.get("BarbaryPirates")
+        if str(bp).strip().lower() in ("false", "0", "no", ""):
+            violations.append("Rule 16.4: Ottoman cannot build corsairs until Barbary Pirates has been played.")
 
     if sp is None:
         violations.extend(validate_cp_posthoc(runtime, p))
@@ -318,7 +325,7 @@ def validate_play_posthoc(
             f"Rule 11: Mandatory Event '{title}' cannot be played purely for CP (use `--as mandatory`)."
         )
     elif mode_low == "mandatory" and cat and cat != "mandatory":
-        warnings.append(f"Card '{title}' has category '{raw_cat}', not Mandatory.")
+        violations.append(f"Rule 11: Card '{title}' has category '{raw_cat}', not Mandatory.")
     elif mode_low == "discard":
         if cat == "home":
             violations.append(f"Rule 11: Home card '{title}' cannot be voluntarily discarded in Action Phase.")
@@ -327,9 +334,11 @@ def validate_play_posthoc(
                 f"Mandatory Event '{title}' discarded — valid only if forced/random discard or post-turn excess."
             )
     elif mode_low == "combat" and cat and cat not in ("combat", "home"):
-        warnings.append(f"Card '{title}' ({raw_cat}) played via `--as combat`.")
+        violations.append(f"Rule 11: Card '{title}' ({raw_cat}) cannot be played via `--as combat`.")
     elif mode_low == "response" and cat and cat not in ("response", "home"):
-        warnings.append(f"Card '{title}' ({raw_cat}) played via `--as response`.")
+        violations.append(f"Rule 11: Card '{title}' ({raw_cat}) cannot be played via `--as response`.")
+    elif mode_low == "event" and cat == "combat":
+        violations.append(f"Rule 11: Combat card '{title}' may NEVER be played as an Event.")
     elif mode_low == "event" and cat == "mandatory":
         notes.append(f"Mandatory Event '{title}' played via `--as event` (ensure both Event and CP are applied).")
 
@@ -460,19 +469,26 @@ def validate_piracy_posthoc(
     if global_props is not None and "BarbaryPirates" in global_props:
         bp = global_props.get("BarbaryPirates")
         if str(bp).strip().lower() in ("false", "0", "no", ""):
-            warnings.append("Rule 16.4: Global property BarbaryPirates is False — verify Barbary Pirates event was played.")
+            violations.append("Rule 16.4: Global property BarbaryPirates is False — Ottoman cannot initiate piracy until Barbary Pirates has been played.")
 
     # Check Piracy markers on live_map (Rule 16.4: max 4/turn, max 1/sea zone/turn)
     piracy_markers = 0
+    piracy_in_zone = False
     for pc in (live_map or {}).get("pieces") or []:
         if pc.get("deck"):
             continue
         disp = piece_display_name(pc).lower()
         bn = str(pc.get("basicName") or "").lower()
-        if ("piracy" in disp or "piracy" in bn) and "haven" not in disp and "haven" not in bn:
+        zn = str(pc.get("zone") or "")
+        loc = str(pc.get("location") or "")
+        if ("piracy" in disp or "piracy" in bn) and "haven" not in disp and "haven" not in bn and norm_key(zn) != "ottoman piracy":
             piracy_markers += 1
-    if piracy_markers > 4:
-        warnings.append(f"Rule 16.4: {piracy_markers} Piracy markers on Map (max 4 per turn).")
+            if norm_key(zn) == norm_key(sz_name) or norm_key(loc) == norm_key(sz_name):
+                piracy_in_zone = True
+    if piracy_in_zone:
+        violations.append(f"Rule 16.4: {sz_name} already has a Piracy marker this turn (max 1 piracy per sea zone per turn).")
+    if piracy_markers >= 4:
+        violations.append(f"Rule 16.4: {piracy_markers} Piracy markers already on Map (max 4 per turn).")
 
     violations.extend(validate_cp_posthoc(runtime, "Ottoman"))
     if not violations:
@@ -510,7 +526,7 @@ def validate_diplo_mark_posthoc(
         if pair == {"Papacy", "Hapsburgs"}:
             notes.append("Rule 9.2: Papacy may not ally with Hapsburgs if Papacy granted Henry VIII's divorce this turn.")
         if diplo.are_at_war(a, b):
-            warnings.append(f"Rule 9.2: {a} and {b} are currently At War — must make peace before/when forming an alliance.")
+            violations.append(f"Rule 9.2: {a} and {b} are currently At War — must clear war/make peace before forming an alliance.")
         for mp in (a, b):
             if mp in MINOR_POWERS:
                 prev = diplo.major_controller(mp)
@@ -524,15 +540,15 @@ def validate_diplo_mark_posthoc(
             else:
                 violations.append(f"Rule 9.6 / 21.6: Cannot declare war involving Protestant before Schmalkaldic League ({a} vs {b}).")
         if diplo.are_allied(a, b):
-            warnings.append(f"Rule 9.6: {a} and {b} are currently Allied — cannot declare war on a current ally.")
+            violations.append(f"Rule 9.6: {a} and {b} are currently Allied — cannot declare war on a current ally.")
         for mp in (a, b):
             if mp in MINOR_POWERS:
                 maj = diplo.major_controller(mp)
                 if maj != mp:
-                    warnings.append(f"Rule 9.6: {mp} is allied to {maj} — DOW must target {maj} instead.")
+                    violations.append(f"Rule 9.6: {mp} is allied to {maj} — DOW must target {maj} instead.")
     elif m == "clear":
         if sl_active and "Protestant" in pair and ("Hapsburgs" in pair or "Papacy" in pair):
-            warnings.append("Rule 9.1 / 9.3: Protestant may never end wars with Hapsburgs or Papacy triggered by Schmalkaldic League.")
+            violations.append("Rule 9.1 / 9.3: Protestant may never end wars with Hapsburgs or Papacy triggered by Schmalkaldic League.")
 
     if not violations:
         notes.append(f"Diplomacy {reg}: {m or 'update'}")
@@ -625,6 +641,15 @@ def validate_track_posthoc(
         notes.append("Rule 18.6: New Testament completed (6/6) — trigger Reformation attempts.")
     elif tk.endswith("-bible") and new_val == 10 and cur_val < 10:
         notes.append("Rule 18.6: Full Bible completed (10/10) — trigger Reformation attempts + +1 VP.")
+
+    if tk.endswith("-bible") and new_val > cur_val and global_props is not None:
+        lang_prefix = tk.split("-", 1)[0].capitalize()
+        nt_prop = f"{lang_prefix}NTCP"
+        if nt_prop in global_props and int(global_props.get(nt_prop) or 0) < 6:
+            violations.append(
+                f"Rule 18.1: Cannot advance {lang_prefix} Full Bible until {lang_prefix} New Testament is complete "
+                f"({nt_prop}={global_props.get(nt_prop)}/6)."
+            )
 
     if global_props and tk in ("piracy", "piracy-vp") and int(global_props.get("PiracyVP") or 0) > 10:
         violations.append("Rule 16.4: Piracy VP cannot exceed 10.")

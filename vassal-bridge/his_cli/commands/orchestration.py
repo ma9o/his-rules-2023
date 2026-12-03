@@ -12,11 +12,14 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from his_cli.domain import (
+    DiplomacyState,
     check_pass_legality,
     compute_battle_react_facts,
     compute_move_reactors,
     compute_piracy_info,
+    decode_spaces,
     extract_rulers,
+    get_leader_rating,
     get_space_lookup,
     load_map_json,
     resolve_space_name,
@@ -80,6 +83,9 @@ from .context import (
     CliContext,
     SubparserAdder,
     format_runtime_status_lines,
+    is_gm_caller,
+    print_blockers_and_fail,
+    require_gm_flag,
     require_session,
 )
 
@@ -173,6 +179,10 @@ def manage_barrier(
     enter_delay: Optional[float],
     dry_run: bool,
 ) -> int:
+    if action in ("cancel", "flush") and not is_gm_caller(ctx):
+        raise PermissionError(
+            f"GM-only barrier control: Power AI ({ctx.caller_role}) cannot `{action}` an active {kind} window (only `status` is permitted)."
+        )
     path, session = require_session(ctx)
     deliver_payload: Optional[Tuple[str, str, str]] = None
     with runtime_lock(path):
@@ -1021,6 +1031,7 @@ def check_reactions(
     timeout: float = DEFAULT_POLL_TIMEOUT_SEC,
     enter_delay: Optional[float] = None,
     dry_run: bool = False,
+    event_card: Optional[str] = None,
     message: Optional[List[str]] = None,
 ) -> Tuple[int, str]:
     """
@@ -1085,6 +1096,7 @@ def check_reactions(
     has_mercs: Optional[bool] = None
     has_haps_reg3: Optional[bool] = None
     live_map_checked = False
+    eff_leader = bool(leader)
 
     if (dest or route_tokens) and not no_auto_targets:
         try:
@@ -1101,6 +1113,26 @@ def check_reactions(
                 sp_idx, sea_idx = get_space_lookup()
                 land_triggers = ("move", "assault", "field_battle_step1", "field_battle_combat")
                 naval_triggers = ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid")
+
+                # Auto-detect whether the active power's formation contains an army leader (for Gout)
+                if not eff_leader and norm_trigger in ("move", "assault"):
+                    check_raw = (
+                        (route_tokens[0] if len(route_tokens) >= 2 else origin)
+                        if norm_trigger == "move"
+                        else (dest or (route_tokens[-1] if route_tokens else None))
+                    )
+                    if check_raw:
+                        chk_sp, _ = resolve_space_name(check_raw, sp_idx, sea_idx)
+                        if chk_sp:
+                            decoded_chk, _ = decode_spaces(live_map, map_json)
+                            diplo_chk = DiplomacyState.from_map(live_map)
+                            allies_chk = diplo_chk.allies_of(from_role)
+                            sp_chk = decoded_chk.get(chk_sp) or {}
+                            for ldr_o in sp_chk.get("leaders") or []:
+                                l_owner = ldr_o.get("owner")
+                                if (l_owner == from_role or (l_owner and l_owner in allies_chk)) and get_leader_rating(ldr_o["name"])["type"] == "army":
+                                    eff_leader = True
+                                    break
 
                 # Unify single-leg (origin, dest) as a 1-leg route with multi-leg `--route`
                 legs: List[Tuple[Optional[str], str, bool]] = []
@@ -1177,7 +1209,7 @@ def check_reactions(
     gate_payload: Dict[str, object] = {
         "trigger": norm_trigger,
         "actor": from_role,
-        "hasLeader": bool(leader),
+        "hasLeader": eff_leader,
         "isMandatory": bool(mandatory),
         "isNonPapalHome": bool(non_papal_home),
         "includeAttacker": bool(include_attacker),
@@ -1260,6 +1292,7 @@ def check_reactions(
                             owner="GM",
                             label=clean_label,
                             trigger=norm_trigger,
+                            event_card=event_card,
                             explicit_targets=explicit_ai,
                             secret_targets=secret_ai,
                             mask_secret_passes=True,
@@ -1321,6 +1354,7 @@ def check_reactions(
                 owner=reply_owner,
                 label=clean_label,
                 trigger=norm_trigger,
+                event_card=event_card,
                 explicit_targets=explicit_ai,
                 secret_targets=secret_ai,
                 mask_secret_passes=True,
@@ -1930,6 +1964,10 @@ def cmd_watch(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
+    require_gm_flag(ctx, "--no-auto-targets", bool(args.no_auto_targets), hint="Map-based interceptors/defenders are always checked for Power AIs.")
+    require_gm_flag(ctx, "--board-only", bool(args.board_only), hint="Zero-leak Response/Combat card gate is always enforced for Power AIs.")
+    require_gm_flag(ctx, "--include-attacker", bool(args.include_attacker))
+    require_gm_flag(ctx, "--include-human", bool(args.include_human))
     rc, _outcome = check_reactions(
         ctx,
         sender=args.sender,
@@ -1970,12 +2008,37 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
         return 2
 
-    phase = (args.phase or "action").strip().lower()
+    rt_pre = load_runtime(path, session)
+    rt_phase = str(rt_pre.get("phase") or "action").strip().lower()
+    if args.phase:
+        req_phase = args.phase.strip().lower()
+        if not is_gm_caller(ctx) and rt_phase in ("action", "spring", "dow") and req_phase != rt_phase:
+            return print_blockers_and_fail([
+                f"Phase guardrail: runtime phase is '{rt_phase}', cannot pass `--phase {req_phase}`."
+            ])
+        phase = req_phase
+    else:
+        phase = rt_phase if rt_phase in ("action", "spring", "dow") else "action"
+
+    if not is_gm_caller(ctx):
+        active_p = rt_pre.get("activePower")
+        if active_p and active_p != from_role:
+            return print_blockers_and_fail([
+                f"Turn-order guardrail: cannot pass baton — active power is {active_p}, not {from_role}."
+            ])
+        if phase == "action" and not args.passed and active_p == from_role:
+            imp_pre = rt_pre.get("impulse") or {}
+            if not (imp_pre.get("power") == from_role and imp_pre.get("card")):
+                return print_blockers_and_fail([
+                    f"Rule 11 impulse guardrail: {from_role} has not played a card this impulse — "
+                    "play a card via `./his play` or pass explicitly with `--passed`."
+                ])
+
     summary = sanitize_single_line(" ".join(args.summary)) if args.summary else ""
     base_url = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
 
-    # Rule 11 illegal-pass guardrail on Action Phase `--passed` (unless `--force`)
-    if phase == "action" and args.passed and not getattr(args, "force", False):
+    # Rule 11 illegal-pass guardrail on Action Phase `--passed`
+    if phase == "action" and args.passed:
         try:
             hcode, hdata = http_request_status("GET", base_url, "/api/hand", params={"side": from_role, "viewer": from_role})
             if hcode == 200 and hdata.get("ok") and isinstance(hdata.get("pieces"), list):
@@ -1986,7 +2049,7 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
                     print(
                         f"BLOCKED (Rule 11 Illegal Pass): {from_role} cannot pass yet — "
                         + "; ".join(chk["reasons"])
-                        + ". (Re-run with --force only if permitted by a special event.)",
+                        + ".",
                         file=sys.stderr,
                     )
                     return 2
@@ -2006,7 +2069,7 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
             passed=bool(args.passed),
             human_power=human_power,
             hand_counts=hand_counts,
-            skip_empty=not bool(args.no_skip_empty),
+            skip_empty=True,
             summary=summary or None,
         )
         if not args.dry_run:
@@ -2143,7 +2206,7 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
     enter_delay = args.enter_delay
 
     # 1. Unified Barrier fan-in hook (covers both `react` and `poll` before the diplomacyOpen gate)
-    if from_role != "GM" and len(recipient_roles) == 1 and not args.bypass_poll and not args.dry_run:
+    if from_role != "GM" and len(recipient_roles) == 1 and not args.dry_run:
         target_owner = recipient_roles[0]
         handled = False
         delivery: Optional[Tuple[str, str]] = None
@@ -2425,7 +2488,6 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_send.add_argument("--to", action="append", default=[], required=True, help="Recipient role(s), comma-separated or repeatable, or 'all'")
     p_send.add_argument("--stdin", action="store_true", help="Read message text from stdin")
     p_send.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
-    p_send.add_argument("--bypass-poll", action="store_true", help="Deliver straight to target even if an active barrier waits on sender")
     p_send.add_argument("--dry-run", action="store_true", help="Print what would be sent without calling tmux")
     p_send.add_argument("message", nargs="*", help="Message text (or '-' to read from stdin)")
     p_send.set_defaults(func=cmd_send)
@@ -2460,11 +2522,11 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_react.add_argument("--leader", action="store_true", help="Moving/assaulting formation includes an army leader (Gout)")
     p_react.add_argument("--mandatory", action="store_true", help="Event is Mandatory (Wartburg cannot cancel)")
     p_react.add_argument("--non-papal-home", action="store_true", help="Event is a non-Papal Home Card")
-    p_react.add_argument("--include-attacker", action="store_true", help="Include active power in combat card gate")
+    p_react.add_argument("--include-attacker", action="store_true", help="[GM] Include active power in combat card gate")
     p_react.add_argument("--include-halleys", action="store_true", help="Also gate for Halley's Comet")
-    p_react.add_argument("--include-human", action="store_true", help="Force escalation to GM for Human power")
-    p_react.add_argument("--no-auto-targets", action="store_true", help="Skip map-based interceptor/defender detection")
-    p_react.add_argument("--board-only", action="store_true", help="Skip Response/Combat card gate")
+    p_react.add_argument("--include-human", action="store_true", help="[GM] Force escalation to GM for Human power")
+    p_react.add_argument("--no-auto-targets", action="store_true", help="[GM] Skip map-based interceptor/defender detection")
+    p_react.add_argument("--board-only", action="store_true", help="[GM] Skip Response/Combat card gate")
     p_react.add_argument("--label", default="", help="Short label for [REACT COMPLETE: <label>]")
     p_react.add_argument("--announce", default="", help="Live narration posted as silent [ACT] VASSAL chat")
     p_react.add_argument("--interrupt-on-action", action="store_true", help="Wake caller immediately on first non-[PASS]")
@@ -2485,10 +2547,8 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
 
     p_next = add_sub("next", help="Pass the baton to the next power in Impulse Order (action/spring/dow).")
     p_next.add_argument("--from", dest="sender", default=None, help="Power finishing its turn (auto-detected via HIS_ROLE)")
-    p_next.add_argument("--phase", default="action", choices=["action", "spring", "dow"], help="Phase baton mode (default: action)")
+    p_next.add_argument("--phase", default=None, choices=["action", "spring", "dow"], help="Phase baton mode (defaults to active runtime phase)")
     p_next.add_argument("--passed", action="store_true", help="Mark this Action Phase impulse as a Pass")
-    p_next.add_argument("--force", action="store_true", help="Override Rule 11 illegal-pass guardrail")
-    p_next.add_argument("--no-skip-empty", action="store_true", help="Do not auto-skip 0-card AI powers")
     p_next.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_next.add_argument("--dry-run", action="store_true", help="Preview next target without posting chat or messaging GM")
     p_next.add_argument("summary", nargs="*", help="1-line summary of the impulse just completed")

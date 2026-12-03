@@ -29,6 +29,7 @@ from his_cli.domain import (
     compute_spring_targets,
     compute_vp_audit,
     decode_spaces,
+    evaluate_refo_debater_bonus,
     exact_refo_win_prob,
     extract_active_debaters,
     extract_diplomacy,
@@ -73,10 +74,17 @@ from his_cli.infra import (
 from .context import (
     CliContext,
     SubparserAdder,
+    check_cp_precondition,
+    check_phase_and_turn_block,
     deploy_electorate_if_needed,
+    enforce_power_ownership,
     extract_hand_card_info,
     format_runtime_status_lines,
+    is_gm_caller,
+    load_runtime_optional,
+    print_blockers_and_fail,
     print_hand_cards,
+    require_gm_flag,
     resolve_actor,
 )
 
@@ -1080,64 +1088,139 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"Context:     English ruler={english_ruler} | Papal ruler={papal_ruler} | PrintingPress={printing_press}")
         if info["ignoredAdjacent"]:
             print("Ignored adj: " + ", ".join(info["ignoredAdjacent"]))
-        print("Tip:         Run with `--roll --apply` (and `--debater-bonus <Name>` / `--extra-dice N`) to roll & flip in 1 call.")
+        print("Tip:         Run with `--roll --apply` (and optional `--debater-bonus <Name>`) to roll & flip in 1 call.")
         return 0
 
-    att_side = "Papacy" if is_counter else "Protestant"
-    def_side = "Protestant" if is_counter else "Papacy"
-    cp_cost = int(getattr(args, "cp", 0) or 0)
-    if cp_cost < 0:
+    require_gm_flag(ctx, "--force", force)
+    require_gm_flag(ctx, "--free", bool(getattr(args, "free", False)), hint="Bundle CP and free event attempts are tracked automatically.")
+    require_gm_flag(ctx, "--extra-dice", extra_dice != 0, hint="Debater and event bonus dice apply automatically.")
+    cp_arg = int(getattr(args, "cp", 0) or 0)
+    if cp_arg < 0:
         print("ERROR: --cp must be non-negative.", file=sys.stderr)
         return 2
-    eff_cp = 0 if bool(getattr(args, "free", False)) else cp_cost
+    require_gm_flag(ctx, "--cp", cp_arg != 0, hint="Publish Treatise (2/3 CP) and Burn Books (2 CP) costs are charged automatically per bundle.")
+
+    if is_counter:
+        enforce_power_ownership(ctx, ctx.caller_role or "Papacy", what="Counter-Reformation", allowed_powers=("Papacy",))
+        att_side = "Papacy"
+        def_side = "Protestant"
+    else:
+        if not is_gm_caller(ctx):
+            enforce_power_ownership(
+                ctx,
+                ctx.caller_role or "Protestant",
+                what="Reformation",
+                allowed_powers=("Protestant", "England"),
+            )
+        att_side = "England" if ctx.caller_role == "England" else "Protestant"
+        def_side = "Papacy"
+
+    rt_pre = load_runtime_optional(ctx, ignore_errors=True)
+    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+
+    eff_tzone = "English" if att_side == "England" else (
+        args.target_zone or (imp_pre.get("refoTargetZone") if imp_pre.get("power") == att_side else None)
+    )
+    if eff_tzone != args.target_zone:
+        info = analyze_refo_space(
+            sp_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, eff_tzone
+        )
+
+    pre_blockers: List[str] = []
+    ph_blk = check_phase_and_turn_block(
+        ctx,
+        rt_pre,
+        allowed_phases=("action",),
+        require_active=True,
+        what=("Counter-Reformation" if is_counter else "Reformation"),
+    )
+    if ph_blk:
+        pre_blockers.append(ph_blk)
+
+    if att_side == "England" and not is_gm_caller(ctx):
+        cranmer_on_map = any(
+            norm_key(r.get("name")) == "cranmer"
+            for sp_o in decoded.values()
+            for r in (sp_o.get("reformers") or [])
+        )
+        if not cranmer_on_map:
+            pre_blockers.append("Rule 18.1: England may only Publish Treatise when Cranmer is on the Map.")
+
     if not info["eligible"] and not force:
         err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
-        print(f"BLOCKED: {sp_name} is INELIGIBLE — {err_msg} (pass --force for special event overrides).", file=sys.stderr)
-        return 2
+        pre_blockers.append(f"{sp_name} is INELIGIBLE — {err_msg}")
 
-    if ctx.session_path and ctx.session and not force:
-        try:
-            rt = load_runtime(ctx.session_path, ctx.session)
-            imp = rt.get("impulse") or {}
-            if imp.get("power") == att_side:
-                if sp_name in (imp.get("refoSpaces") or []):
-                    print(
-                        f"BLOCKED: {sp_name} was already targeted by a Reformation/Counter-Reformation attempt "
-                        "this impulse (Rule 18.3; --force to override).",
-                        file=sys.stderr,
-                    )
-                    return 2
-                if deb_bonus and imp.get("debaterBonusUsed"):
-                    print(
-                        "BLOCKED: A debater bonus was already used this impulse (Rule 18.2 max 1/impulse; --force to override).",
-                        file=sys.stderr,
-                    )
-                    return 2
-        except Exception:
-            pass
+    if rt_pre is not None and not force:
+        if imp_pre.get("power") == att_side:
+            if sp_name in (imp_pre.get("refoSpaces") or []):
+                pre_blockers.append(
+                    f"{sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3)."
+                )
+            if deb_bonus and imp_pre.get("debaterBonusUsed"):
+                pre_blockers.append(
+                    "A debater bonus was already used this impulse (Rule 18.2 max 1/impulse)."
+                )
 
-    att_dice = (info["catholicDice"] if is_counter else info["protestantTotalDice"]) + extra_dice + (1 if deb_bonus else 0)
+    deb_dice = 0
+    deb_extra_attempts = 0
+    deb_match: Optional[dict] = None
+    deb_notes: List[str] = []
+    if deb_bonus:
+        if att_side == "England" and norm_key(deb_bonus) not in ("cranmer", "latimer", "wishart", "knox"):
+            pre_blockers.append(
+                f"Rule 18.2: England may only allocate Cranmer, Latimer, Wishart, or Knox for Publish Treatise (got '{deb_bonus}')."
+            )
+        else:
+            rel_state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion"})
+            debs = extract_active_debaters(
+                rel_state.get("maps") or {},
+                include_offboard=False,
+                include_excomm_luther=False,
+            )
+            ev_deb = evaluate_refo_debater_bonus(deb_bonus, sp_name, is_counter, decoded, debs)
+            if not ev_deb["ok"]:
+                if not force:
+                    pre_blockers.append(str(ev_deb["error"]))
+            else:
+                deb_dice = int(ev_deb["dice"])
+                deb_extra_attempts = int(ev_deb["extraAttempts"])
+                deb_match = ev_deb["debater"]
+                deb_notes = list(ev_deb["notes"])
+
+    # Determine bundle CP & remaining attempt count
+    rem_attempts = int(imp_pre.get("refoAttemptsRemaining") or 0) if (
+        imp_pre.get("power") == att_side
+        or (not is_counter and att_side == "Protestant" and int(imp_pre.get("refoAttemptsRemaining") or 0) > 0)
+    ) else 0
+    imp_bonus_dice = int(imp_pre.get("refoBonusDice") or 0) if rem_attempts > 0 else 0
+
+    started_bundle = False
+    if is_gm_caller(ctx):
+        eff_cp = 0 if bool(getattr(args, "free", False)) else cp_arg
+    elif rem_attempts > 0:
+        eff_cp = 0
+    else:
+        eff_cp = 3 if att_side == "England" else 2
+        started_bundle = True
+
+    cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=bool(getattr(args, "free", False)))
+    if cp_blk:
+        pre_blockers.append(cp_blk)
+
+    if pre_blockers:
+        return print_blockers_and_fail(pre_blockers)
+
+    att_dice = (info["catholicDice"] if is_counter else info["protestantTotalDice"]) + extra_dice + deb_dice + imp_bonus_dice
     def_dice = info["protestantTotalDice"] if is_counter else info["catholicDice"]
 
     committed_deb: Optional[str] = None
-    if deb_bonus:
-        rel_state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion"})
-        debs = extract_active_debaters(
-            rel_state.get("maps") or {},
-            include_offboard=False,
-            include_excomm_luther=False,
+    if deb_match is not None and not deb_match.get("committed"):
+        http_post_json(
+            ctx.base_url,
+            "/api/pieces/command",
+            {"pieceId": deb_match["id"], "command": "Commit", "actor": att_side},
         )
-        match_deb = next(
-            (d for d in debs if d.get("status") == "active" and norm_key(d["name"]) == norm_key(deb_bonus)),
-            None,
-        )
-        if match_deb and not match_deb["committed"]:
-            http_post_json(
-                ctx.base_url,
-                "/api/pieces/command",
-                {"pieceId": match_deb["id"], "command": "Commit", "actor": att_side},
-            )
-            committed_deb = match_deb["name"]
+        committed_deb = deb_match["name"]
 
     lbl = f"{'Counter-Refo' if is_counter else 'Reformation'} at {sp_name}"
     d_att: List[int] = []
@@ -1152,8 +1235,10 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     att_wins = (def_dice == 0 and att_dice > 0) or (hi_att > hi_def) or (hi_att == hi_def and info["attackerWinsTies"] and att_dice > 0)
 
     cp_summary = ""
+    attempts_left_after = 0
 
     def _rec_refo(rt: dict) -> tuple:
+        nonlocal attempts_left_after
         w: Optional[str] = None
         if eff_cp > 0:
             imp, w = record_impulse_cp(rt, att_side, eff_cp)
@@ -1166,6 +1251,19 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             imp["refoSpaces"].append(sp_name)
         if deb_bonus:
             imp["debaterBonusUsed"] = True
+        cur_rem = int(imp.get("refoAttemptsRemaining") or 0)
+        if cur_rem > 0:
+            new_rem = max(0, cur_rem - 1) + deb_extra_attempts
+        elif started_bundle:
+            new_rem = max(0, (2 + deb_extra_attempts) - 1)
+        else:
+            new_rem = deb_extra_attempts
+        imp["refoAttemptsRemaining"] = new_rem
+        if new_rem == 0:
+            imp["refoBonusDice"] = 0
+        if eff_tzone and not imp.get("refoTargetZone"):
+            imp["refoTargetZone"] = eff_tzone
+        attempts_left_after = new_rem
         rt["impulse"] = imp
         return imp, w
 
@@ -1186,7 +1284,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             cmd_flip_name = "Convert to Catholic" if is_counter else "Convert to Protestant"
             http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pid, "command": cmd_flip_name, "actor": att_side})
             applied = True
-            if not is_counter and sp_obj.get("electorate") and not getattr(args, "no_electorate_troops", False):
+            if not is_counter and sp_obj.get("electorate"):
                 gp = state.get("globalProperties") or {}
                 sl_active = is_schmalkaldic_active(gp, diplo)
                 deployed_elec, elec_note = deploy_electorate_if_needed(ctx.base_url, live_map, sp_obj, sl_active)
@@ -1216,6 +1314,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         "attackerWinsTies": info["attackerWinsTies"],
         "attackerWins": att_wins,
         "committedDebater": committed_deb,
+        "debaterNotes": deb_notes,
+        "attemptsRemaining": attempts_left_after,
         "applied": applied,
         "deployedElectorateTroops": deployed_elec,
         "electorateNote": elec_note,
@@ -1226,9 +1326,13 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         print(json.dumps(result_obj, indent=2))
         return 0
 
-    print(f"=== {lbl} ({att_side} {att_dice}d6 vs {def_side} {def_dice}d6){cp_summary} ===")
+    rem_s = f" | {attempts_left_after} attempt(s) left in bundle" if attempts_left_after > 0 else ""
+    print(f"=== {lbl} ({att_side} {att_dice}d6 vs {def_side} {def_dice}d6){cp_summary}{rem_s} ===")
     if committed_deb:
-        print(f"  Committed {committed_deb} (+1d6 bonus)")
+        note_str = "; ".join(deb_notes) if deb_notes else f"+{deb_dice}d6"
+        print(f"  Committed {committed_deb} ({note_str})")
+    if imp_bonus_dice:
+        print(f"  Event/Bible bonus: +{imp_bonus_dice}d6")
     print(f"  {att_side:<10}: {d_att} (high={hi_att})")
     print(f"  {def_side:<10}: {d_def} (high={hi_def})" if def_dice > 0 else f"  {def_side:<10}: 0d6 (automatic win!)")
     if att_wins:
@@ -2044,12 +2148,11 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--limit", type=int, default=20, help="Max ranked targets in --zone scan (default: 20)")
     p_refo.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and determine winner")
     p_refo.add_argument("--apply", action="store_true", help="Roll and automatically flip space religion (and deploy Electorate regulars) if attacker wins")
-    p_refo.add_argument("--no-electorate-troops", action="store_true", help="Skip auto-deploying waiting Electorate Display regulars when converting an Electorate")
-    p_refo.add_argument("--debater-bonus", default=None, help="Commit named debater for +1d6 (enforces 1 debater bonus/impulse)")
-    p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice (e.g. +1 for 95 Theses / event bonus)")
-    p_refo.add_argument("--cp", type=int, default=0, help="CP spent on this attempt (recorded in impulse ledger unless --free)")
-    p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (e.g. free event attempt)")
-    p_refo.add_argument("--force", action="store_true", help="Override eligibility or per-impulse space/debater guardrails")
+    p_refo.add_argument("--debater-bonus", default=None, help="Commit eligible debater for validated Rule 18.2 bonus (1 debater bonus/impulse)")
+    p_refo.add_argument("--extra-dice", type=int, default=0, help="[GM] Extra attacker dice override")
+    p_refo.add_argument("--cp", type=int, default=0, help="[GM] Manual CP cost override (Power AIs auto-charge Publish Treatise / Burn Books bundles)")
+    p_refo.add_argument("--free", action="store_true", help="[GM] Do not charge CP to impulse ledger")
+    p_refo.add_argument("--force", action="store_true", help="[GM] Override eligibility or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
 
     p_int = add_sub("interceptors", help="Compute Rule 13.2 legal interceptors, defenders, or sea-zone piracy dice.")

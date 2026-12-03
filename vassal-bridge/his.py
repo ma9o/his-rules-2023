@@ -118,7 +118,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             viewer=explicit_viewer,
             sender=explicit_sender,
             actor=explicit_actor,
-            strict_actor=(args.command in {"play", "chat"}),
+            strict_actor=True,
         )
         viewer = resolve_viewer(args, caller_role)
         ctx = CliContext(
