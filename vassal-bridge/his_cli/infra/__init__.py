@@ -170,7 +170,6 @@ __all__ = [
     "record_impulse_cp",
     "update_impulse_runtime",
     "save_runtime_atomic",
-    "set_active_power",
     "transition_runtime_phase",
     "advance_baton",
     "effective_memory_dir",

@@ -32,6 +32,7 @@ import bridge_common
 import chat_watcher
 import his
 import his_cli.infra as his_infra
+import orchestrator
 
 
 def _make_mock_state():
@@ -91,15 +92,15 @@ def _make_mock_state():
             "y": 355,
             "properties": {"Control_Level": 6, "Status": "7", "Unrest": "N"},
         },
-        # Vienna: Hapsburg Key + 4 Hapsburg regulars
+        # Vienna: Hapsburg Key + 4 Hapsburg regulars (within MAX_BOARD_SNAP_DIST_PX=85 of map.json Vienna 3594,1144)
         {
             "id": "vienna_key",
             "basicName": "Hapsburg Key",
             "name": "N",
             "location": "Vienna",
             "zone": "",
-            "x": 3622,
-            "y": 1030,
+            "x": 3594,
+            "y": 1144,
             "properties": {"Power": "Hapsburg", "Religion": "1", "Control": "Catholic", "Unrest": "N"},
         },
         {
@@ -108,8 +109,8 @@ def _make_mock_state():
             "name": "4 Hapsburg regulars",
             "location": "Vienna",
             "zone": "",
-            "x": 3622,
-            "y": 1030,
+            "x": 3594,
+            "y": 1144,
             "properties": {"Type": "4 Hapsburg regulars"},
         },
         # Wittenberg: Protestant Electorate; other 5 Electorates start Hapsburg-controlled
@@ -224,6 +225,13 @@ class MockBridgeServer:
         self.dialogs: list[dict] = []
         self.eligible_sides: list[str] = ["England"]
         self.hand_counts = {"Ottoman": 4, "Hapsburgs": 5, "England": 0, "France": 2, "Papacy": 3, "Protestant": 4}
+        self.dice_queue: list[list[int]] = []
+        self.locations_by_map: dict[str, list[dict]] = {
+            "Power Cards": [
+                *[{"name": str(i), "zone": "New Testament", "x": 100 + i * 40, "y": 200} for i in range(7)],
+                *[{"name": str(i), "zone": "Bibles", "x": 100 + i * 40, "y": 500} for i in range(11)],
+            ]
+        }
         self._server = self._build_server()
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -318,6 +326,20 @@ class MockBridgeServer:
                     self._send(200, {"ok": True, "count": len(parent.dialogs), "dialogs": parent.dialogs})
                 elif parsed.path == "/api/meta":
                     self._send(200, {"ok": True, "maps": [{"name": "Map"}], "buttons": ["End Turn"], "pieceSlots": [{"name": "Fortress"}]})
+                elif parsed.path == "/api/locations":
+                    mname = qs.get("map", "Map")
+                    self._send(200, {"ok": True, "map": mname, "regions": parent.locations_by_map.get(mname, [])})
+                elif parsed.path == "/api/piece":
+                    pid = qs.get("id", "")
+                    found = None
+                    for lst in (parent.map_pieces, parent.pc_pieces, parent.pool_pieces, parent.religion_pieces):
+                        found = next((x for x in lst if x.get("id") == pid), None)
+                        if found is not None:
+                            break
+                    if found is None:
+                        self._send(404, {"ok": False, "error": f"Piece '{pid}' not found"})
+                    else:
+                        self._send(200, {"ok": True, "piece": found})
                 else:
                     self._send(404, {"ok": False, "error": f"Unknown GET {parsed.path}"})
 
@@ -347,7 +369,13 @@ class MockBridgeServer:
                 elif parsed.path == "/api/undo":
                     self._send(200, {"ok": True, "undone": body.get("count", 1), "logSeq": 101})
                 elif parsed.path == "/api/dice/roll":
-                    self._send(200, {"ok": True, "newLogLines": ["** France rolls 2 d6: 6, 4"], "logSeq": 102})
+                    if parent.dice_queue:
+                        vals = parent.dice_queue.pop(0)
+                        actor = body.get("actor") or "France"
+                        vals_s = ", ".join(str(v) for v in vals)
+                        self._send(200, {"ok": True, "newLogLines": [f"** {actor} rolls {len(vals)} d6: {vals_s}"], "logSeq": 102})
+                    else:
+                        self._send(200, {"ok": True, "newLogLines": ["** France rolls 2 d6: 6, 4"], "logSeq": 102})
                 else:
                     self._send(200, {"ok": True, "logSeq": 103, "newLogLines": [f"* OK {parsed.path}"]})
 
@@ -1562,6 +1590,23 @@ class TestPyInfraAndSupervisor(unittest.TestCase):
             self.assertEqual(m_sess.call_count, 1)
             self.assertEqual(m_rt.call_count, 1)
             m_tmux.assert_called_once_with("send-keys", "-t", "test:2.3", "Enter")
+            # Retry suppressed within 15s cooldown
+            sup.tick()
+            self.assertEqual(m_tmux.call_count, 1)
+
+        # Below 8s threshold does not trigger dropped-Enter recovery
+        sup2 = chat_watcher.SessionSupervisor(cfg, self.cfg_path, lambda t, p: sent.append((t, p)))
+        his_infra.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "activePower": "France",
+            "activeSince": time.time() - 5.0,
+            "barriers": {},
+        })
+        with mock.patch("chat_watcher.extract_pane_prompt_draft", return_value="[REACT ESCALATION]"), \
+             mock.patch("chat_watcher.run_tmux") as m_tmux2:
+            sup2.tick()
+            m_tmux2.assert_not_called()
 
     def test_run_tmux_queues_and_bridge_common_facade(self):
         with mock.patch("his_cli.infra.tmux.subprocess.run") as mock_sub:
@@ -1961,6 +2006,748 @@ class TestLiveGameBugFixes(unittest.TestCase):
         self.assertEqual(rt4["phase"], "end_of_turn")
         self.assertEqual(rt4["consecutivePasses"], 0)
         self.assertIsNone(rt4["activePower"])
+
+
+class TestTier1And2AndPostHocValidation(unittest.TestCase):
+    """Coverage for Tier 1 + Tier 2 commands and unified post-hoc validation."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.bridge.map_pieces.append(
+            {"id": "fr_paris_2reg", "basicName": "France 2", "name": "2 French regulars", "location": "Paris", "zone": "", "properties": {}}
+        )
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "agy", "Ottoman": "agy", "England": "agy", "France": "agy", "Papacy": "agy", "Protestant": "agy"},
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "consecutivePasses": 0,
+            "impulsePassers": [],
+            "watchRules": {},
+            "barriers": {},
+        })
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_deploy_spring_and_winter_with_posthoc_validation(self):
+        # Legal Spring Deployment Paris -> Dijon (1-hop friendly road, 2/4 cap)
+        rc, out, err = _run_his(
+            ["--config", self.cfg_path, "deploy", "Paris", "Dijon", "--units", "2reg"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Spring Deployment France: Paris -> Dijon", out)
+        self.assertIn("Validation: OK", out)
+
+        # Illegal Spring Deployment from non-capital (Dijon) -> executes & flags post-hoc violation!
+        self.bridge.map_pieces.append(
+            {"id": "fr_dij", "basicName": "France 2", "name": "2 French regulars", "location": "Dijon", "zone": "", "properties": {}}
+        )
+        rc2, out2, err2 = _run_his(
+            ["--config", self.cfg_path, "deploy", "Dijon", "Lyon", "--units", "2reg"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("[VALIDATION VIOLATION]", out2)
+        self.assertIn("friendly capital", out2)
+
+        # Winter return into unfortified space (St. Dizier) -> flags post-hoc Rule 19.3 violation!
+        rc3, out3, err3 = _run_his(
+            ["--config", self.cfg_path, "deploy", "Dijon", "St. Dizier", "--units", "2reg", "--winter"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("[VALIDATION VIOLATION]", out3)
+        self.assertIn("NOT fortified", out3)
+
+    def test_build_cp_and_raw_move_adjust_flip_posthoc_validation(self):
+        # Seed impulse card with 3 CP budget for France
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "France", "Test Card", 3)
+        )
+        # 1. Legal build: 1 regular (2 CP) + 1 merc (1 CP) = 3/3 CP -> Validation: OK
+        rc, out, err = _run_his(
+            ["--config", self.cfg_path, "build", "Paris", "--units", "1reg,1merc"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Built France at Paris", out)
+        self.assertIn("3 CP", out)
+        self.assertIn("Validation: OK", out)
+
+        # 2. Second build pushes CP to 5/3 -> executes & reports CP overbudget post-hoc violation!
+        rc2, out2, err2 = _run_his(
+            ["--config", self.cfg_path, "build", "Paris", "--units", "1reg"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("[VALIDATION VIOLATION]", out2)
+        self.assertIn("CP budget warning", out2)
+
+        # 3. Raw `./his move` into non-war England-controlled Calais -> post-hoc Rule 13.1 violation!
+        rc3, out3, err3 = _run_his(
+            ["--config", self.cfg_path, "move", "fr_paris_2reg", "--to", "Calais"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("[VALIDATION VIOLATION]", out3)
+        self.assertIn("NOT at war", out3)
+
+        # 4. Raw `./his adjust` adding a regular to enemy-controlled Vienna -> post-hoc Rule 12 violation!
+        rc4, out4, err4 = _run_his(
+            ["--config", self.cfg_path, "adjust", "Vienna", "--type", "regular", "--delta", "+1"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc4, 0, err4)
+        self.assertIn("[VALIDATION VIOLATION]", out4)
+        self.assertIn("Rule 12", out4)
+
+        # 5. Raw `./his flip` giving Protestant political control pre-SL -> post-hoc Rule 21.6 violation!
+        self.bridge.global_props["SLeague"] = "no"
+        self.bridge.map_pieces.append(
+            {"id": "hex_worms", "basicName": "", "name": "N", "location": "Worms", "zone": "", "properties": {"Status": "2", "Unrest": "N"}}
+        )
+        rc5, out5, err5 = _run_his(
+            ["--config", self.cfg_path, "flip", "Worms", "--control", "Protestant"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc5, 0, err5)
+        self.assertIn("[VALIDATION VIOLATION]", out5)
+        self.assertIn("Rule 21.6", out5)
+
+        # 6. Regression: `./his march --units 1merc` works cleanly (mercenary alias bug fixed!)
+        self.bridge.map_pieces.append(
+            {"id": "fr_1merc", "basicName": "France 1", "name": "1 French mercenary", "location": "Paris", "zone": "", "properties": {}}
+        )
+        rc6, out6, err6 = _run_his(
+            ["--config", self.cfg_path, "march", "Paris", "Dijon", "--units", "1merc", "--free"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc6, 0, err6)
+        self.assertIn("Marched France: Paris -> Dijon", out6)
+
+    def test_new_world_launch_and_riches(self):
+        self.bridge.map_pieces.extend([
+            {
+                "id": "nw_spawner",
+                "basicName": "Crossing Atlantic",
+                "name": "Crossing Atlantic",
+                "zone": "Crossing Atlantic",
+                "location": "Crossing Atlantic",
+                "commands": [
+                    {"name": "French Exploration (Uncharted)"},
+                    {"name": "French Exploration (Charted)"},
+                    {"name": "Hapsburg Conquest"},
+                ],
+            },
+            {"id": "exp_cart", "basicName": "Cartier", "name": "Cartier", "location": "Corunna", "zone": "", "properties": {"Nationality": "French"}},
+            {"id": "exp_verr", "basicName": "Verrazano", "name": "Verrazano", "location": "Corunna", "zone": "", "properties": {"Nationality": "French"}},
+            {"id": "exp_rob", "basicName": "Roberval", "name": "Roberval", "location": "Corunna", "zone": "", "properties": {"Nationality": "French"}},
+            {"id": "col_mont", "basicName": "Montreal", "name": "Montreal", "location": "Corunna", "zone": "", "properties": {}},
+            {"id": "conq_fc1", "basicName": "French Conquest", "name": "French Conquest", "location": "Corunna", "zone": "", "properties": {}},
+            {"id": "maya_act", "basicName": "Maya", "name": "Maya", "zone": "New World Conquests", "location": "New World Conquests", "commands": [{"name": "Depleted"}]},
+            {"id": "raider_fr", "basicName": "French Raider", "name": "French Raider", "zone": "Galleons", "location": "Galleons", "properties": {"Nationality": "French"}},
+        ])
+        self.bridge.global_props["MayaConquered"] = "Hapsburg"
+
+        # 1. Launch Exploration (3/3 explorers still in Corunna -> auto-detects Uncharted!)
+        rc, out, err = _run_his(["--config", self.cfg_path, "new-world", "--launch", "explore"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("French Exploration (Uncharted)", out)
+        self.assertIn("Validation: OK", out)
+
+        # 2. Launch Colonize (moves Montreal -> Crossing Atlantic, 3 CP)
+        rc2, out2, err2 = _run_his(["--config", self.cfg_path, "new-world", "--launch", "colonize"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("Montreal", out2)
+        self.assertIn("3 CP", out2)
+
+        # 3. Launch Conquer (moves French Conquest counter -> Crossing Atlantic, 4 CP)
+        rc3, out3, err3 = _run_his(["--config", self.cfg_path, "new-world", "--launch", "conquer"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("French Conquest", out3)
+        self.assertIn("4 CP", out3)
+
+        # 4. Phase 2 New World Riches + Raider check (mock rolls [6,4]=10 -> Card; Raider rolls 6 -> Card STOLEN!)
+        rc4, out4, err4 = _run_his(["--config", self.cfg_path, "new-world", "--riches"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc4, 0, err4)
+        self.assertIn("[Maya] Hapsburgs Maya", out4)
+        self.assertIn("Card STOLEN!", out4)
+        self.assertIn("./his draw 1 --to France", out4)
+
+    def test_parallel_ai_react_during_human_escalation(self):
+        # Case A: 0 eligible AI cards -> GM gets ALL CLEAR inline, no barrier created
+        self.bridge.eligible_sides = []
+        sent_a = []
+        with mock.patch("orchestrator.deliver_tmux", side_effect=lambda d, **kw: (sent_a.extend(d), [])[1]):
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--no-auto-targets", "--label", "France -> Genoa"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[ESCALATED TO GM]", out)
+        self.assertTrue(any(r == "GM" and "AI responses: ALL CLEAR" in m for r, _, m in sent_a))
+        rt_a = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_a.get("barriers"), {})
+
+        # Case B: England holds an eligible Response card -> GM-owned barrier opened, zero leak to France!
+        self.bridge.eligible_sides = ["England"]
+        sent_b = []
+        with mock.patch("orchestrator.deliver_tmux", side_effect=lambda d, **kw: (sent_b.extend(d), [])[1]):
+            rc2, out2, err2 = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--no-auto-targets", "--label", "France -> Genoa 2"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc2, 0, err2)
+        self.assertNotIn("England", out2)  # zero fog-of-war leak to France!
+        self.assertTrue(any(r == "England" and "--to GM" in m for r, _, m in sent_b))
+        self.assertTrue(any(r == "GM" and "Parallel AI gate opened" in m for r, _, m in sent_b))
+        rt_b = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertIn("GM", rt_b.get("barriers") or {})
+        self.assertNotIn("France", rt_b.get("barriers") or {})
+
+    def test_intercept_avoid_leader_badges_and_table_leaders(self):
+        # Add Francis I to Paris so badge & battle rating +1 are exercised
+        self.bridge.map_pieces.append(
+            {"id": "ldr_francis", "basicName": "Francis I", "name": "Francis I", "location": "Paris", "zone": "", "properties": {"Type": "Army Leader"}}
+        )
+        rc_tbl, out_tbl, err_tbl = _run_his(["--config", self.cfg_path, "table", "leaders"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_tbl, 0, err_tbl)
+        self.assertIn("Suleiman", out_tbl)
+        self.assertIn("Barbarossa", out_tbl)
+
+        rc_sp, out_sp, err_sp = _run_his(["--config", self.cfg_path, "space", "Paris"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_sp, 0, err_sp)
+        self.assertIn("Francis I[B1/C8]", out_sp)
+
+        # Interception Paris -> Dijon with --roll --apply (mock dice [6,4]=10 + B1 = 11 >= 9 -> SUCCESS & MOVED!)
+        rc_ic, out_ic, err_ic = _run_his(
+            ["--config", self.cfg_path, "intercept", "Paris", "Dijon", "--roll", "--apply"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_ic, 0, err_ic)
+        self.assertIn("battle=+1", out_ic)
+        self.assertIn("SUCCESS! [MOVED IN VASSAL]", out_ic)
+        self.assertIn("Validation: OK", out_ic)
+
+        # Avoid Battle into attacker_origin -> flags post-hoc Rule 13.3 violation!
+        rc_av, out_av, err_av = _run_his(
+            ["--config", self.cfg_path, "avoid", "Paris", "Dijon", "--attacker-origin", "Dijon"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_av, 0, err_av)
+        self.assertIn("[VALIDATION VIOLATION]", out_av)
+        self.assertIn("space the attacker moved from", out_av)
+
+    def test_debater_chateau_pregnancy_and_sitrep_turn_start(self):
+        self.bridge.religion_pieces = [
+            {"id": "deb_bucer", "basicName": "Bucer", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "2", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}, {"name": "Burned at the Stake!"}]},
+            {"id": "deb_eck", "basicName": "Eck", "name": "Committed", "location": "Catholic Uncommitted", "properties": {"DebateVal": "3", "Religion": "Catholic", "Commitment": "Committed"}, "commands": [{"name": "Uncommit"}, {"name": "Disgraced!"}]},
+            {"id": "deb_bull", "basicName": "Bullinger", "name": "Uncommitted", "location": "offboard", "properties": {"DebateVal": "2", "Religion": "Lutheran", "Commitment": "Uncommitted", "EntryTurn": "3"}, "commands": [{"name": "Return to Pool"}]},
+            {"id": "deb_cran", "basicName": "Cranmer", "name": "Uncommitted", "location": "offboard", "properties": {"DebateVal": "3", "Religion": "Anglican", "Commitment": "Uncommitted", "EntryTurn": "4"}, "commands": [{"name": "Return to Pool"}]},
+        ]
+        # 1. Piece-ID-free debater --commit & GM --turn-setup 3
+        rc_d1, out_d1, err_d1 = _run_his(["--config", self.cfg_path, "debater", "Bucer", "--commit"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc_d1, 0, err_d1)
+        self.assertIn("executed 'Commit'", out_d1)
+
+        rc_d2, out_d2, err_d2 = _run_his(["--config", self.cfg_path, "debater", "--turn-setup", "3"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_d2, 0, err_d2)
+        self.assertIn("Uncommitted: Eck", out_d2)
+        self.assertIn("Entered:     Bullinger", out_d2)
+
+        # Conditional Turn 4 Cranmer held offboard when HenryDivorced is unset
+        rc_d3, out_d3, err_d3 = _run_his(["--config", self.cfg_path, "debater", "--turn-setup", "4", "--dry-run"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_d3, 0, err_d3)
+        self.assertIn("Conditional (held offboard): Cranmer", out_d3)
+
+        # 2. Chateau Table: Francis I @ Paris, Milan controlled by France (+2) -> mock 1d6=[6] + 2 = 8 -> +1 VP!
+        self.bridge.map_pieces.extend([
+            {"id": "ldr_fr", "basicName": "Francis I", "name": "Francis I", "location": "Paris", "zone": "", "properties": {"Type": "Army Leader"}},
+            {"id": "key_milan", "basicName": "French Key", "name": "N", "location": "Milan", "zone": "", "properties": {"Power": "France", "Religion": "1", "Unrest": "N"}},
+        ])
+        self.bridge.pc_pieces.append(
+            {"id": "ch_vp", "basicName": "Chateaux VP", "name": "Chateaux VP", "zone": "French Chateaux", "location": "1C", "commands": [{"name": "Add VP"}]}
+        )
+        rc_ch, out_ch, err_ch = _run_his(["--config", self.cfg_path, "chateau", "--roll", "--apply"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_ch, 0, err_ch)
+        self.assertIn("+2 — Milan controlled by France", out_ch)
+        self.assertIn("[ChateauxVP UPDATED]", out_ch)
+
+        # 3. Pregnancy Chart: Jane Seymour (+1), Pregnancy5 occupied -> mock 1d6=[4]+1=5 bumps UP to Line 6 (Healthy Edward)!
+        self.bridge.global_props["Pregnancy5"] = "1"
+        self.bridge.pc_pieces.extend([
+            {"id": "ms_tok", "basicName": "Henry's Marital Status", "name": "Henry's Marital Status", "zone": "Henry's Marital Status", "location": "married to Jane Seymour"},
+            {"id": "w_jane", "basicName": "Jane Seymour", "name": "Jane Seymour", "zone": "Henry's Marital Status", "location": "marries Jane Seymour", "properties": {"Wife": "1"}, "commands": [{"name": "5: Sickly Edward"}, {"name": "6: Healthy Edward"}]},
+        ])
+        # Mock dice returns [6, 4] -> rawDie=6 -> +1=7 -> clamped Line 6; also unit-test bump-up directly!
+        rc_pr, out_pr, err_pr = _run_his(["--config", self.cfg_path, "pregnancy", "--roll", "--apply"], {"HIS_ROLE": "England"})
+        self.assertEqual(rc_pr, 0, err_pr)
+        self.assertIn("Jane Seymour bonus: +1", out_pr)
+        self.assertIn("Line 6", out_pr)
+        self.assertIn("[APPLIED IN VASSAL]", out_pr)
+
+        pplan = {"wife": {"id": "w_jane", "commands": ["5: Sickly Edward", "6: Healthy Edward"]}, "janeBonus": 1, "occupiedSlots": [5], "chart": []}
+        ev_bump = board.evaluate_pregnancy_roll(4, pplan)
+        self.assertEqual(ev_bump["bumpedFrom"], 5)
+        self.assertEqual(ev_bump["resolvedSlot"], 6)
+        self.assertEqual(ev_bump["command"], "6: Healthy Edward")
+
+        # 4. sitrep --turn-start bundles VP audit, Debaters, Discards & New World
+        rc_ts, out_ts, err_ts = _run_his(["--config", self.cfg_path, "sitrep", "--turn-start"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_ts, 0, err_ts)
+        self.assertIn("=== Turn-Start Bundle", out_ts)
+        self.assertIn("VP Audit:", out_ts)
+        self.assertIn("Debaters:", out_ts)
+        self.assertIn("New World:", out_ts)
+
+
+class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
+    """Comprehensive tests for Wave 3: sea-zone snap fix, tracks, minor switch, naval combat/intercept/retreat, validators, log --audit, watcher/react, and docs."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "claude", "Ottoman": "claude", "England": "agy", "France": "agy", "Papacy": "claude", "Protestant": "agy"},
+        }
+        bridge_common.atomic_write_json(self.cfg_path, self.session)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "consecutivePasses": 0,
+            "impulsePassers": [],
+            "watchRules": {},
+            "barriers": {},
+        })
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_sea_zone_snap_fix_open_water_coords_and_sail_destination(self):
+        import math
+
+        map_json = board.load_map_json()
+        # All 14 seaZones open-water coordinates must sit >= 170px from any land space
+        for sname, sz in map_json["seaZones"].items():
+            min_d = min(math.hypot(sz["x"] - sv["x"], sz["y"] - sv["y"]) for sv in map_json["spaces"].values())
+            self.assertGreaterEqual(min_d, 170.0, f"{sname} too close to port: {min_d:.1f}px")
+
+        # sea_zone_move_payload returns open-water coords with snap=False
+        aegean_pay = board.sea_zone_move_payload("Aegean Sea", map_json)
+        self.assertEqual(aegean_pay, {"map": "Map", "x": 4450, "y": 2280, "snap": False})
+
+        # build_destination_payload in his.py uses sea_zone_move_payload for sea zones
+        self.assertEqual(his.build_destination_payload("Aegean Sea", "Map", False), aegean_pay)
+        self.assertEqual(his.build_destination_payload("Aegean Sea", "Map", True), aegean_pay)
+
+        # Ottoman 4 squadrons at Aegean Sea VASSAL center (4532, 2446) even with location='Athens', zone=''
+        # must decode into sea_pieces['Aegean Sea'], NOT decoded['Athens']['navalUnits'];
+        # off-board Turn Track Barbarossa (3900, 3000) must NOT falsely decode into any sea zone.
+        live_map = {
+            "pieces": [
+                {"id": "ath_key", "basicName": "Ottoman Key", "name": "N", "location": "Athens", "zone": "", "x": 4467, "y": 2475, "properties": {"Power": "Ottoman", "Religion": "3", "Unrest": "N"}},
+                {"id": "ot_sq1", "basicName": "Ottoman squadron", "name": "None", "location": "Athens", "zone": "", "x": 4532, "y": 2446, "properties": {"ShipType": "Ottoman squadron"}},
+                {"id": "ot_sq2", "basicName": "Ottoman squadron", "name": "None", "location": "Aegean Sea", "zone": "Aegean Sea", "x": 4532, "y": 2446, "properties": {"ShipType": "Ottoman squadron"}},
+                {"id": "off_barb", "basicName": "Barbarossa", "name": "Barbarossa", "location": "Candia", "zone": "", "x": 3900, "y": 3000, "properties": {"Type": "Naval Leader"}},
+                {"id": "ist_sq", "basicName": "Ottoman squadron", "name": "None", "location": "Istanbul", "zone": "", "x": 4892, "y": 2014, "properties": {"ShipType": "Ottoman squadron"}},
+            ]
+        }
+        decoded, sea_pieces = board.decode_spaces(live_map, map_json)
+        self.assertEqual(decoded["Athens"]["navalUnits"], [])
+        self.assertEqual({p["id"] for p in sea_pieces["Aegean Sea"]}, {"ot_sq1", "ot_sq2"})
+        for sz_list in sea_pieces.values():
+            self.assertNotIn("off_barb", [p["id"] for p in sz_list])
+
+        # plan_sail from Istanbul -> Aegean Sea emits open-water x/y/snap=False payload
+        sail_plan = board.plan_sail(live_map, map_json, "Ottoman", "Istanbul", "Aegean Sea", count=1)
+        self.assertEqual(sail_plan["actions"][0]["x"], 4450)
+        self.assertEqual(sail_plan["actions"][0]["y"], 2280)
+        self.assertFalse(sail_plan["actions"][0]["snap"])
+
+    def test_track_zone_disambiguation_stpeters_rollover_cp_and_validation(self):
+        self.bridge.pc_pieces.extend([
+            {"id": "pc_gb", "basicName": "German Bible", "name": "German Bible", "zone": "New Testament", "location": "0", "properties": {}},
+            {"id": "pc_gnt", "basicName": "German New Testament", "name": "German New Testament", "zone": "New Testament", "location": "5", "properties": {}},
+            {"id": "pc_sp_cp", "basicName": "St. Peter's CP", "name": "St. Peter's CP", "zone": "Papacy St Peter's", "location": "Papacy St Peter's", "properties": {}},
+            {"id": "pc_sp_vp", "basicName": "St. Peter's VP", "name": "St. Peter's VP", "zone": "Papacy St Peter's", "location": "Papacy St Peter's", "properties": {}},
+        ])
+        self.bridge.global_props["GermanBibleCP"] = "0"
+        self.bridge.global_props["GermanNTCP"] = "5"
+        self.bridge.global_props["StPetersCP"] = "2"
+        self.bridge.global_props["StPetersVP"] = "1"
+
+        # 1. Seed Protestant impulse 4 CP, translate german-bible +1 -> uses Bibles zone (y=500, NOT New Testament y=200!)
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Protestant", "Here I Stand", 4)
+        )
+        rc, out, err = _run_his(["--config", self.cfg_path, "track", "german-bible", "+1", "--json"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertTrue(data["validation"]["ok"])
+        move_reqs = [b for m, p, b in self.bridge.requests if p == "/api/pieces/move"]
+        self.assertTrue(move_reqs)
+        self.assertEqual(move_reqs[-1]["zone"], "Bibles")
+        self.assertEqual(move_reqs[-1]["y"], 500)
+        self.assertFalse(move_reqs[-1]["snap"])
+        self.assertEqual(data["cpCost"], 1)
+
+        # 2. New Testament completion banner at 6/6
+        rc_nt, out_nt, err_nt = _run_his(["--config", self.cfg_path, "track", "german-nt", "+1"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc_nt, 0, err_nt)
+        self.assertIn("German New Testament COMPLETE (6/6)", out_nt)
+        self.assertIn("Validation: OK", out_nt)
+
+        # 3. St. Peter's 5 CP -> +1 VP rollover (cur=2, +3 -> new_val=0 via 2x Remove CP + 1x Add VP; VP 1 -> 2)
+        self.bridge.requests.clear()
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "Test Card", 2)
+        )
+        rc_sp, out_sp, err_sp = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3", "--json"], {"HIS_ROLE": "Papacy"})
+        self.assertEqual(rc_sp, 0, err_sp)
+        sp_data = json.loads(out_sp)
+        self.assertEqual(sp_data["curVal"], 2)
+        self.assertEqual(sp_data["newVal"], 0)
+        self.assertEqual(sp_data["rollover"], {"vpGain": 1, "curVP": 1, "newVP": 2})
+        cmds = [(b["pieceId"], b["command"]) for m, p, b in self.bridge.requests if p == "/api/pieces/command"]
+        self.assertEqual(cmds.count(("pc_sp_cp", "Remove CP")), 2)
+        self.assertEqual(cmds.count(("pc_sp_vp", "Add VP")), 1)
+        # 3 CP spent > 2 CP budget -> flagged in post-hoc validation!
+        self.assertFalse(sp_data["validation"]["ok"])
+        self.assertTrue(any("CP" in v for v in sp_data["validation"]["violations"]))
+
+        # 4. --free skips CP ledger debit
+        self.bridge.requests.clear()
+        rc_fr, out_fr, err_fr = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3", "--free", "--dry-run", "--json"], {"HIS_ROLE": "Papacy"})
+        self.assertEqual(rc_fr, 0, err_fr)
+        self.assertEqual(json.loads(out_fr)["cpCost"], 0)
+
+    def test_activate_minor_switches_existing_ally_and_transfers_spaces(self):
+        # Genoa & Bastia currently controlled by France via Allied marker in 'France and Genoa'
+        self.bridge.map_pieces.extend([
+            {"id": "allied_fr_gen", "basicName": "Allied", "name": "Allied", "location": "France and Genoa", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100},
+            {"id": "genoa_hex", "basicName": "", "name": "N", "location": "Genoa", "zone": "", "x": 2743, "y": 1732, "properties": {"Status": "1", "Unrest": "N"}},
+            {"id": "genoa_key", "basicName": "French Key", "name": "N", "location": "Genoa", "zone": "", "x": 2743, "y": 1732, "properties": {"Power": "France", "Religion": "1", "Unrest": "N"}},
+            {"id": "bastia_hex", "basicName": "", "name": "N", "location": "Bastia", "zone": "", "x": 2722, "y": 2033, "properties": {"Status": "4", "Unrest": "N"}},
+        ])
+        rc, out, err = _run_his(
+            ["--config", self.cfg_path, "activate-minor", "Genoa", "--by", "Hapsburgs", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["prevAllies"], ["France"])
+        self.assertTrue(data["validation"]["ok"])
+        actions = data["actions"]
+        self.assertTrue(any(a["op"] == "delete" and a["pieceId"] == "allied_fr_gen" for a in actions))
+        self.assertTrue(any(a["op"] == "spawn" and a["slot"] == "Allied" and a["region"] == "Hapsburgs and Genoa" for a in actions))
+        self.assertTrue(any(a["op"] == "move" and a["pieceId"] == "hkey_card1" and a["region"] == "Genoa" for a in actions))
+        self.assertTrue(any(a["op"] == "command" and a["pieceId"] == "bastia_hex" and a["command"] == "Hapsburg" for a in actions))
+
+        # Direct At War marker with inactive minor still flags Rule 9.2 / 22.2 violation
+        direct_war_map = {"pieces": [{"id": "war_es", "basicName": "At War", "name": "At War", "location": "England and Scotland", "zone": "MajorPowerDiplomacy"}]}
+        val_dw = board.validate_activate_minor_posthoc(direct_war_map, board.load_map_json(), "Scotland", "England")
+        self.assertFalse(val_dw["ok"])
+        self.assertTrue(any("directly At War" in v for v in val_dw["violations"]))
+
+    def test_naval_combat_intercept_avoid_and_land_naval_retreat(self):
+        map_json = board.load_map_json()
+        # Setup Aegean Sea battle: Ottoman (Barbarossa[B2], 2 sqdn, 1 cor = 2+4+1 = 7d) vs Hapsburgs + Genoa (Doria[B2], 1 hap sqdn, 1 gen sqdn = 2+4 = 6d)
+        self.bridge.map_pieces.extend([
+            {"id": "allied_hap_gen", "basicName": "Allied", "name": "Allied", "location": "Hapsburgs and Genoa", "zone": "MajorPowerDiplomacy"},
+            {"id": "war_oh", "basicName": "At War", "name": "At War", "location": "Ottoman and Hapsburgs", "zone": "MajorPowerDiplomacy"},
+            {"id": "war_og", "basicName": "At War", "name": "At War", "location": "Ottoman and Genoa", "zone": "MajorPowerDiplomacy"},
+            {"id": "ot_s1", "basicName": "Ottoman squadron", "name": "None", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280},
+            {"id": "ot_s2", "basicName": "Ottoman squadron", "name": "None", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280},
+            {"id": "ot_c1", "basicName": "Ottoman corsair", "name": "None", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280},
+            {"id": "ldr_barb", "basicName": "Barbarossa", "name": "Barbarossa", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280, "properties": {"Type": "Naval Leader"}},
+            {"id": "hap_s1", "basicName": "Hapsburg squadron", "name": "None", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280},
+            {"id": "gen_s1", "basicName": "Genoese squadron", "name": "None", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280},
+            {"id": "ldr_doria", "basicName": "Andrea Doria", "name": "Andrea Doria", "zone": "Aegean Sea", "location": "Aegean Sea", "x": 4450, "y": 2280, "properties": {"Type": "Naval Leader"}},
+            {"id": "ist_hex", "basicName": "", "name": "N", "location": "Istanbul", "x": 4892, "y": 2014, "properties": {"Status": "3", "Unrest": "N"}},
+            # Hapsburg squadron in Ionian Sea for naval intercept test
+            {"id": "hap_ion", "basicName": "Hapsburg squadron", "name": "None", "zone": "Ionian Sea", "location": "Ionian Sea", "x": 3880, "y": 2560},
+        ])
+
+        # 1. Rule 16.2 casualty breakdown checks
+        self.assertEqual(board.compute_naval_casualties(2, 1, 3, is_loser=True), {"squadronsLost": 1, "corsairsLost": 1, "ignoredHits": 0})
+        self.assertEqual(board.compute_naval_casualties(2, 0, 3, is_loser=True), {"squadronsLost": 2, "corsairsLost": 0, "ignoredHits": 0})
+        self.assertEqual(board.compute_naval_casualties(2, 0, 3, is_loser=False), {"squadronsLost": 1, "corsairsLost": 0, "ignoredHits": 1})
+
+        # 2. Naval battle CLI --roll --json (tie goes to defender!)
+        self.bridge.dice_queue = [[6, 5, 1, 2, 3, 4, 1], [6, 5, 1, 2, 3, 4]]  # 2 hits vs 2 hits -> defender Hapsburgs wins!
+        rc_nb, out_nb, err_nb = _run_his(["--config", self.cfg_path, "battle", "Aegean Sea", "--roll", "--json"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_nb, 0, err_nb)
+        nb = json.loads(out_nb)
+        self.assertEqual(nb["attDice"], 7)
+        self.assertEqual(nb["defDice"], 6)
+        self.assertEqual(nb["defPortBonus"], 0)
+        self.assertEqual(nb["roll"]["winner"], "Hapsburgs")
+        self.assertEqual(nb["roll"]["attLosses"], {"squadronsLost": 1, "corsairsLost": 0, "ignoredHits": 0})
+        self.assertTrue(nb["validation"]["ok"])
+
+        # 3. Naval intercept from Ionian Sea -> Aegean Sea
+        rc_ni, out_ni, err_ni = _run_his(
+            ["--config", self.cfg_path, "intercept", "Ionian Sea", "Aegean Sea", "--power", "Hapsburgs", "--roll", "--apply", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_ni, 0, err_ni)
+        ni = json.loads(out_ni)
+        self.assertEqual(ni["modeKind"], "naval")
+        self.assertEqual(ni["needed2d6"], 9)
+        self.assertTrue(ni["validation"]["ok"])
+        self.assertEqual(ni["actions"][0]["x"], 4450)
+        self.assertFalse(ni["actions"][0]["snap"])
+
+        # 4. Naval avoid from Aegean Sea -> Ionian Sea fails validation (enemy-free check; actually Ionian Sea has no Ottoman, so check Atlantic Ocean w/ Doria!)
+        av_bad = board.plan_intercept_or_avoid(
+            {"pieces": self.bridge.map_pieces}, self.bridge.pool_pieces, map_json,
+            "Ottoman", "Istanbul", "Aegean Sea", mode="avoid",
+        )
+        self.assertFalse(av_bad["validation"]["ok"])  # cannot avoid from port!
+        av_med = board.plan_intercept_or_avoid(
+            {"pieces": self.bridge.map_pieces + [{"id": "gen_atl", "basicName": "Genoese squadron", "name": "None", "zone": "Bay of Biscay", "location": "Bay of Biscay"}]},
+            self.bridge.pool_pieces, map_json,
+            "Hapsburgs", "Bay of Biscay", "Atlantic Ocean", mode="avoid",
+        )
+        self.assertFalse(av_med["validation"]["ok"])  # Genoese ships cannot enter Atlantic
+
+        # 5. Naval retreat: Ottoman retreats from Aegean Sea -> Istanbul (controlled friendly port, enemy-free)
+        rc_nr, out_nr, err_nr = _run_his(
+            ["--config", self.cfg_path, "retreat", "Aegean Sea", "Istanbul", "--units", "1sqdn", "--leaders", "Barbarossa", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_nr, 0, err_nr)
+        nr = json.loads(out_nr)
+        self.assertEqual(nr["mode"], "naval")
+        self.assertTrue(nr["validation"]["ok"])
+        self.assertEqual(nr["leaders"], ["Barbarossa"])
+
+        # 6. Land retreat: France retreats 2 of 4 regulars from Milan -> Pavia (adjacent, French-controlled; auto counter-split + Validation: OK),
+        #    and retreating into unrest Turin catches Rule 14.1 violation!
+        self.bridge.map_pieces.extend([
+            {"id": "pavia_hex", "basicName": "", "name": "N", "location": "Pavia", "zone": "", "x": 2862, "y": 1599, "properties": {"Status": "4", "Unrest": "N"}},
+            {"id": "turin_hex", "basicName": "", "name": "N", "location": "Turin", "zone": "", "x": 2610, "y": 1581, "properties": {"Status": "4", "Unrest": "Y"}},
+        ])
+        rc_lr, out_lr, err_lr = _run_his(
+            ["--config", self.cfg_path, "retreat", "Milan", "Pavia", "--units", "2reg", "--json"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_lr, 0, err_lr)
+        lr = json.loads(out_lr)
+        self.assertEqual(lr["mode"], "land")
+        self.assertTrue(lr["validation"]["ok"])
+        self.assertTrue(lr["splitNotes"])
+
+        # Retreat into unrest Turin -> Rule 14.1 violation!
+        rc_bad, out_bad, err_bad = _run_his(
+            ["--config", self.cfg_path, "retreat", "Milan", "Turin", "--units", "1reg", "--dry-run", "--json"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_bad, 0, err_bad)
+        self.assertFalse(json.loads(out_bad)["validation"]["ok"])
+
+    def test_remaining_posthoc_validators_across_all_verbs(self):
+        # 1. cmd_play: discarding Home card -> Rule 11 violation in --json
+        rc_pl, out_pl, err_pl = _run_his(
+            ["--config", self.cfg_path, "play", "Patron of the Arts", "--as", "discard", "--json"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_pl, 0, err_pl)
+        pl = json.loads(out_pl)
+        self.assertFalse(pl["validation"]["ok"])
+        self.assertTrue(any("Home card" in v for v in pl["validation"]["violations"]))
+
+        # 2. cmd_refo: --cp 2 charges impulse CP & includes validation in --json
+        self.bridge.map_pieces.extend([
+            {"id": "hex_leip2", "name": "N", "basicName": "", "location": "Leipzig", "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "hex_witt2", "name": "N", "basicName": "", "location": "Wittenberg", "properties": {"Status": "16", "Unrest": "N"}},
+        ])
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Protestant", "Test", 1)
+        )
+        rc_rf, out_rf, err_rf = _run_his(
+            ["--config", self.cfg_path, "refo", "Leipzig", "--roll", "--cp", "2", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_rf, 0, err_rf)
+        rf = json.loads(out_rf)
+        self.assertEqual(rf["cpCost"], 2)
+        self.assertFalse(rf["validation"]["ok"])  # 2 > 1 CP budget
+
+        # 3. cmd_debate: --draw charges 3 CP once, --resolve does NOT double-charge, Campeggio loss triggers reminder
+        self.bridge.religion_pieces = [
+            {"id": "deb_camp", "basicName": "Campeggio", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "2", "Religion": "Catholic", "Commitment": "Uncommitted"}},
+            {"id": "deb_luth", "basicName": "Luther", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "4", "Religion": "Lutheran", "Commitment": "Uncommitted"}},
+        ]
+        self.bridge.eligible_sides = []
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "Papal Bull", 4)
+        )
+        rc_dd, out_dd, err_dd = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Campeggio", "--defender", "Luther", "--draw", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_dd, 0, err_dd)
+        self.assertEqual(json.loads(out_dd)["cpCost"], 3)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 3)
+
+        self.bridge.dice_queue = [[1, 1], [6, 6, 6, 5]]  # Papacy Campeggio loses to Luther
+        rc_dr, out_dr, err_dr = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Campeggio", "--defender", "Luther", "--resolve"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_dr, 0, err_dr)
+        self.assertIn("CAMPEGGIO REMINDER", out_dr)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 3)  # not 6!
+
+        # 4. cmd_assault: --json includes validation
+        self.bridge.map_pieces.append(
+            {"id": "haps_milan", "basicName": "Hapsburg 1", "name": "1 Hapsburg regular", "location": "Milan", "properties": {"Type": "1 Hapsburg regular"}}
+        )
+        rc_as, out_as, err_as = _run_his(["--config", self.cfg_path, "assault", "Milan", "--json"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_as, 0, err_as)
+        self.assertIn("validation", json.loads(out_as))
+
+        # 5. cmd_piracy: --json includes validation (0 corsairs -> Rule 16.4 violation)
+        rc_pi, out_pi, err_pi = _run_his(["--config", self.cfg_path, "piracy", "Ionian Sea", "--target", "Hapsburgs", "--json"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_pi, 0, err_pi)
+        pi = json.loads(out_pi)
+        self.assertFalse(pi["validation"]["ok"])
+
+        # 6. cmd_diplo_mark: Papacy + Ottoman ally -> Rule 9.2 violation in --json
+        rc_dm, out_dm, err_dm = _run_his(
+            ["--config", self.cfg_path, "diplo-mark", "Papacy", "Ottoman", "--ally", "--dry-run", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_dm, 0, err_dm)
+        dm = json.loads(out_dm)
+        self.assertFalse(dm["validation"]["ok"])
+        self.assertTrue(any("Papacy and Ottoman" in v for v in dm["validation"]["violations"]))
+
+        # 7. cmd_capture_key: --json includes validation
+        rc_ck, out_ck, err_ck = _run_his(
+            ["--config", self.cfg_path, "capture-key", "Milan", "--by", "Hapsburgs", "--dry-run", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_ck, 0, err_ck)
+        self.assertIn("validation", json.loads(out_ck))
+
+        # 8. cmd_flip --unrest clear: charges 2 CP unless --free and runs Rule 12.4 validation
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "France", "Test Card", 3)
+        )
+        rc_fl, out_fl, err_fl = _run_his(
+            ["--config", self.cfg_path, "flip", "Milan", "--unrest", "clear", "--json"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_fl, 0, err_fl)
+        fl = json.loads(out_fl)
+        self.assertTrue(fl["validation"]["ok"])
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 2)
+
+    def test_log_audit_grouping_and_vp_summary(self):
+        self.bridge.log_entries = [
+            {"seq": 10, "text": "* Protestant plays Here I Stand (5 CP)"},
+            {"seq": 11, "text": "* [Protestant] Reformation at Leipzig — Protestant"},
+            {"seq": 12, "text": "** Protestant rolls 3 d6: 6, 4, 2"},
+            {"seq": 13, "text": "* [Papacy] Reformation at Leipzig — Papacy"},
+            {"seq": 14, "text": "** Papacy rolls 2 d6: 3, 1"},
+            {"seq": 15, "text": "* Leipzig reforms."},
+            {"seq": 16, "text": "<Protestant> - @Ottoman [VALIDATION VIOLATION] test warning"},
+        ]
+        rc, out, err = _run_his(["--config", self.cfg_path, "log", "--audit", "--all", "--no-advance"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("GM Baton-Chain Audit", out)
+        self.assertIn("[1] Protestant (#10..#16, 7 line(s))", out)  # Papacy auto-defense kept inside Protestant group!
+        self.assertIn("[FLAG]", out)
+        self.assertIn("VP Audit Summary", out)
+
+        rc_j, out_j, err_j = _run_his(["--config", self.cfg_path, "log", "--audit", "--all", "--no-advance", "--json"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_j, 0, err_j)
+        rep = json.loads(out_j)
+        self.assertEqual(len(rep["groups"]), 1)
+        self.assertEqual(len(rep["flagged"]), 1)
+        self.assertIn("vpAudit", rep)
+
+    def test_orchestrator_react_hints_watcher_defaults_and_docs_size(self):
+        # 1. Trigger-specific react hints
+        self.assertIn("[HERE I STAND]", orchestrator._react_reply_hint("debate_german", True, "./his send --to GM"))
+        self.assertIn("[COMBAT CARD]", orchestrator._react_reply_hint("field_battle_combat", True, "./his send --to France"))
+        self.assertIn("Professional Rowers", orchestrator._react_reply_hint("naval_intercept", True, "./his send --to Ottoman"))
+        self.assertIn("[INTERCEPT]", orchestrator._react_reply_hint("naval_move", True, "./his send --to Ottoman"))
+        self.assertIn("[COMBAT CARD]", orchestrator._react_reply_hint("assault", True, "./his send --to France"))
+        self.assertIn("[PASS IMPULSE]", orchestrator._react_reply_hint("move", False, "./his send --to France"))
+
+        # 2. Tightened chat_watcher defaults (30s / 45s / 8s) and prefix coverage
+        default_cfg = chat_watcher.WatcherConfig(url=self.bridge.url, panes=self.session["panes"])
+        self.assertEqual(default_cfg.react_nudge_sec, 30.0)
+        self.assertEqual(default_cfg.escalate_after_sec, 45.0)
+        self.assertIn("[react escalation", chat_watcher.HARNESS_MSG_PREFIXES)
+        parsed = chat_watcher.build_arg_parser().parse_args([])
+        self.assertEqual(parsed.react_nudge_sec, 30.0)
+        self.assertEqual(parsed.escalate_after_sec, 45.0)
+
+        # Dropped-Enter auto-recovery fires at age=9.0s (>= 8.0s)
+        sup = chat_watcher.SessionSupervisor(default_cfg, self.cfg_path, lambda t, p: None)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "barriers": {
+                "Ottoman": {
+                    "kind": "react",
+                    "owner": "Ottoman",
+                    "label": "test",
+                    "pending": ["France"],
+                    "order": ["France"],
+                    "replies": {},
+                    "createdAt": time.time() - 9.0,
+                    "expiresAt": time.time() + 300.0,
+                }
+            },
+        })
+        with mock.patch("chat_watcher.extract_pane_prompt_draft", return_value="[REACT from Ottoman | test]"), \
+             mock.patch("chat_watcher.run_tmux") as mock_run:
+            sup.check_barrier_watchdog()
+            mock_run.assert_called_once_with("send-keys", "-t", "test:2.3", "Enter")
+
+        # 3. AGENTS.md < 20000 bytes and vassal-bridge/CLI.md exists
+        root_dir = os.path.dirname(_SCRIPT_DIR)
+        agents_path = os.path.join(root_dir, "AGENTS.md")
+        cli_doc_path = os.path.join(_SCRIPT_DIR, "CLI.md")
+        self.assertTrue(os.path.isfile(agents_path))
+        self.assertTrue(os.path.isfile(cli_doc_path))
+        self.assertLess(os.path.getsize(agents_path), 20000)
 
 
 if __name__ == "__main__":
