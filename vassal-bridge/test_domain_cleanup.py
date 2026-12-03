@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""
+Focused unit tests for `his_cli.domain` decomposition, bug fixes, and Wave 2 domain contracts.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import board
+import his_cli.domain as domain
+from his_cli.domain.combat import _collect_side_forces, compute_assault, compute_field_battle, compute_piracy_info
+from his_cli.domain.data import (
+    LAND_UNIT_KINDS,
+    NAVAL_UNIT_KINDS,
+    POOL_RETURN_COORDS,
+    card_meta_index,
+    decode_spaces,
+    infer_piece_owner,
+    is_schmalkaldic_active,
+    load_cards_json,
+    load_map_json,
+    load_tables_json,
+    space_has_fortress,
+    space_is_fortified,
+)
+from his_cli.domain.diplomacy import DiplomacyState
+from his_cli.domain.movement import (
+    filter_spaces,
+    find_shortest_land_path,
+    parse_unit_spec,
+    plan_march,
+    trace_friendly_path,
+    trace_loc,
+)
+from his_cli.domain.religion import extract_active_debaters, plan_electorate_deploy
+from his_cli.domain.units import (
+    build_pool_return_actions,
+    check_winter_violations,
+    compute_all_forces,
+    compute_power_forces,
+    plan_winter_cleanup,
+)
+
+
+def _piece(
+    pid: str,
+    *,
+    name: str = "",
+    basic: str = "",
+    loc: str = "",
+    zone: str = "",
+    x: int = 0,
+    y: int = 0,
+    props: dict | None = None,
+) -> dict:
+    return {
+        "id": pid,
+        "name": name,
+        "basicName": basic,
+        "location": loc,
+        "zone": zone,
+        "x": x,
+        "y": y,
+        "properties": props or {},
+    }
+
+
+class TestDomainCleanupAndFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.map_json = load_map_json()
+        self.tables_json = load_tables_json()
+
+    def test_pep420_namespace_and_board_facade_reexports(self) -> None:
+        # py-infra owns his_cli/__init__.py; it must NOT exist in py-domain
+        self.assertFalse(os.path.exists(os.path.join(_SCRIPT_DIR, "his_cli", "__init__.py")))
+        self.assertIs(board.plan_march, domain.plan_march)
+        self.assertIs(board._collect_side_forces, domain._collect_side_forces)
+        self.assertIs(board.infer_piece_owner, domain.infer_piece_owner)
+        self.assertIs(board.is_schmalkaldic_active, domain.is_schmalkaldic_active)
+        self.assertIs(board.find_shortest_land_path, domain.find_shortest_land_path)
+        self.assertIs(board.trace_friendly_path, domain.trace_friendly_path)
+        self.assertIs(board.plan_electorate_deploy, domain.plan_electorate_deploy)
+        self.assertIs(board.extract_active_debaters, domain.extract_active_debaters)
+        self.assertIs(board.check_winter_violations, domain.check_winter_violations)
+        self.assertIs(board.plan_winter_cleanup, domain.plan_winter_cleanup)
+        self.assertEqual(LAND_UNIT_KINDS, ("regular", "mercenary", "cavalry"))
+        self.assertEqual(NAVAL_UNIT_KINDS, ("squadron", "corsair"))
+        self.assertEqual(POOL_RETURN_COORDS, (200, 200))
+
+    def test_lru_cache_loaders_and_card_meta_index(self) -> None:
+        load_map_json.cache_clear()
+        load_cards_json.cache_clear()
+        load_tables_json.cache_clear()
+
+        m1 = load_map_json()
+        m2 = load_map_json()
+        c1 = load_cards_json()
+        c2 = load_cards_json()
+        t1 = load_tables_json()
+        t2 = load_tables_json()
+
+        self.assertIs(m1, m2)
+        self.assertIs(c1, c2)
+        self.assertIs(t1, t2)
+        self.assertGreaterEqual(load_map_json.cache_info().hits, 1)
+        self.assertGreaterEqual(load_cards_json.cache_info().hits, 1)
+        self.assertGreaterEqual(load_tables_json.cache_info().hits, 1)
+
+        by_num, by_title = card_meta_index()
+        self.assertIn(31, by_num)
+        self.assertIn("foul weather", by_title)
+        self.assertEqual(by_num[31]["title"], by_title["foul weather"]["title"])
+
+    def test_infer_piece_owner_variants(self) -> None:
+        self.assertEqual(infer_piece_owner(_piece("p1", props={"Owner": "Hapsburg"})), "Hapsburgs")
+        self.assertEqual(infer_piece_owner(_piece("p2", props={"Power": "Papal"})), "Papacy")
+        self.assertEqual(
+            infer_piece_owner(_piece("p3", name="None", props={"ShipType": "Venetian squadron"})),
+            "Venice",
+        )
+        self.assertEqual(infer_piece_owner(_piece("p4", name="Ottoman corsair")), "Ottoman")
+        self.assertEqual(infer_piece_owner(_piece("p5", name="4 Scottish regulars")), "Scotland")
+        self.assertEqual(infer_piece_owner(_piece("p6", basic="Hapsburg Exploration")), "Hapsburgs")
+        self.assertEqual(infer_piece_owner(_piece("p7", name="At War", basic="At War")), None)
+
+    def test_is_schmalkaldic_active(self) -> None:
+        diplo_sl = DiplomacyState(["Hapsburgs and the Protestants"], [])
+        diplo_pap = DiplomacyState(["Papacy and the Protestants"], [])
+        diplo_none = DiplomacyState(["France and Hapsburgs"], [])
+
+        # Global property takes precedence when present
+        self.assertTrue(is_schmalkaldic_active({"SLeague": "yes"}, diplo_none))
+        self.assertTrue(is_schmalkaldic_active({"SLeague": "1"}, diplo_none))
+        self.assertFalse(is_schmalkaldic_active({"SLeague": "no"}, diplo_sl))
+        self.assertFalse(is_schmalkaldic_active({"SLeague": "false"}, diplo_sl))
+        self.assertFalse(is_schmalkaldic_active({"SLeague": "0"}, diplo_sl))
+
+        # Missing SLeague falls back to diplo
+        self.assertTrue(is_schmalkaldic_active({}, diplo_sl))
+        self.assertTrue(is_schmalkaldic_active({"OttomanVP": "10"}, diplo_pap))
+        self.assertFalse(is_schmalkaldic_active(None, diplo_none))
+        self.assertFalse(is_schmalkaldic_active(None, None))
+
+    def test_decode_spaces_normalizes_unit_kind_and_folds_spawned_fortress(self) -> None:
+        dijon = self.map_json["spaces"]["Dijon"]
+        paris = self.map_json["spaces"]["Paris"]
+        oran = self.map_json["spaces"]["Oran"]
+        live_map = {
+            "pieces": [
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "2"}),
+                _piece("fort_dij", name="Fortress", basic="Fortress", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                _piece("fr_reg_dij", name="4 French regulars", basic="France 4", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                _piece("fr_merc_dij", name="2 French mercenaries", basic="France 2", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                _piece("hap_reg_dij", name="1 Hapsburg regular", basic="Hapsburg 1", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                _piece("hex_par", name="N", loc="Paris", x=paris["x"], y=paris["y"], props={"Status": "4"}),
+                _piece("fr_par", name="4 French regulars", basic="France 4", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("hex_oran", name="N", loc="Oran", x=oran["x"], y=oran["y"], props={"Status": "2"}),
+                _piece("fort_oran", name="Fortress", basic="Fortress", loc="Oran", x=oran["x"], y=oran["y"]),
+                _piece("war_fh", name="At War", basic="At War", loc="France and Hapsburgs", zone="MajorPowerDiplomacy"),
+            ]
+        }
+        decoded, _seas = decode_spaces(live_map, self.map_json)
+        self.assertEqual([u["kind"] for u in decoded["Dijon"]["landUnits"]], ["regular", "mercenary", "regular"])
+        self.assertTrue(decoded["Dijon"]["fortress"])
+        self.assertTrue(decoded["Dijon"]["fortified"])
+        self.assertTrue(space_has_fortress(decoded["Dijon"]))
+        self.assertTrue(space_is_fortified(decoded["Dijon"]))
+
+        # filter_spaces recognizes spawned fortress automatically
+        fortified_names = {sp["name"] for sp in filter_spaces(decoded, fortified=True)}
+        self.assertIn("Dijon", fortified_names)
+        self.assertIn("Oran", fortified_names)
+
+        # compute_piracy_info sees spawned fortress in Oran (+1 over Cagliari baseline)
+        base_map = {"pieces": [pc for pc in live_map["pieces"] if pc["id"] != "fort_oran"]}
+        pinfo_base = compute_piracy_info(base_map, self.map_json, "Barbary Coast", target_power="Hapsburgs")
+        pinfo = compute_piracy_info(live_map, self.map_json, "Barbary Coast", target_power="Hapsburgs")
+        self.assertEqual(pinfo["antiPiracyDice"], pinfo_base["antiPiracyDice"] + 1)
+        self.assertTrue(any("fortress Oran" in s for s in pinfo["antiPiracySources"]))
+
+        # compute_assault recognizes Dijon as fortified via spawned Fortress marker
+        assault = compute_assault(live_map, self.map_json, "Dijon", "France")
+        self.assertTrue(assault["legal"], assault["blockers"])
+        self.assertEqual(assault["attForces"]["mercs"], 2)
+        self.assertEqual(assault["attForces"]["regulars"], 4)
+
+        # trace_loc recognizes friendly-controlled fortified home Dijon itself as valid LOC source
+        dijon_friendly_map = {
+            "pieces": [
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "4"}),
+                _piece("fort_dij", name="Fortress", basic="Fortress", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+            ]
+        }
+        dec_f, seas_f = decode_spaces(dijon_friendly_map, self.map_json)
+        loc = trace_loc(dec_f, seas_f, self.map_json, "France", "Dijon", DiplomacyState([], []))
+        self.assertTrue(loc["hasLoc"])
+        self.assertEqual(loc["source"], "Dijon")
+
+    def test_plan_march_2merc_fix_and_blockers(self) -> None:
+        spec = parse_unit_spec("4reg,2merc,1cav")
+        self.assertEqual(spec, {"regular": 4, "mercenary": 2, "cavalry": 1})
+        self.assertIn("'mercenary': 2", parse_unit_spec.__doc__ or "")
+
+        turin = self.map_json["spaces"]["Turin"]
+        milan = self.map_json["spaces"]["Milan"]
+        trier = self.map_json["spaces"]["Trier"]
+        cologne = self.map_json["spaces"]["Cologne"]
+        live_map = {
+            "pieces": [
+                _piece("hex_mil", name="N", loc="Milan", x=milan["x"], y=milan["y"], props={"Status": "4"}),
+                _piece("fr_4reg", name="4 French regulars", basic="France 4", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("fr_4merc", name="4 French mercenaries", basic="France 4", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("fr_2merc", name="2 French mercenaries", basic="France 2", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("fr_ldr", name="Francis I", basic="Francis I", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("hex_tur", name="N", loc="Turin", x=turin["x"], y=turin["y"], props={"Status": "2"}),
+                _piece("fort_tur", name="Fortress", basic="Fortress", loc="Turin", x=turin["x"], y=turin["y"]),
+                _piece("hap_tur", name="2 Hapsburg regulars", basic="Hapsburg 2", loc="Turin", x=turin["x"], y=turin["y"]),
+                _piece("hex_col", name="N", loc="Cologne", x=cologne["x"], y=cologne["y"], props={"Status": "2"}),
+                _piece("hap_col", name="6 Hapsburg regulars", basic="Hapsburg 6", loc="Cologne", x=cologne["x"], y=cologne["y"]),
+                _piece("hap_ldr_col", name="Ferdinand", basic="Ferdinand", loc="Cologne", x=cologne["x"], y=cologne["y"]),
+                _piece("hex_tri", name="N", loc="Trier", x=trier["x"], y=trier["y"], props={"Status": "2"}),
+                _piece("war_fh", name="At War", basic="At War", loc="France and Hapsburgs", zone="MajorPowerDiplomacy"),
+            ]
+        }
+        pool = [
+            _piece("p_fr_2a", name="2 French regulars", basic="France 2"),
+            _piece("p_fr_2b", name="2 French regulars", basic="France 2"),
+        ]
+
+        # LIVE BUG FIX: `--units 2merc` marches mercenaries instead of raising naval error!
+        plan = plan_march(live_map, pool, self.map_json, "France", "Milan", "Turin", unit_spec="2merc")
+        self.assertEqual(plan["movingCounts"], {"mercenary": 2})
+        self.assertEqual(plan["movingTotal"], 2)
+        self.assertEqual(plan["blockers"], [])
+        self.assertTrue(plan["dstFortified"])
+        self.assertEqual(plan["outcome"], "contested_fort")
+        self.assertTrue(any("Fort Bounce" in w for w in plan["warnings"]))
+
+        # Naval unit spec still fails cleanly
+        with self.assertRaises(ValueError):
+            plan_march(live_map, pool, self.map_json, "France", "Milan", "Turin", unit_spec="2sq")
+
+        # Command-cap violation populates BOTH blockers and warnings
+        cap_plan = plan_march(live_map, pool, self.map_json, "France", "Milan", "Turin", unit_spec="4reg,2merc")
+        self.assertTrue(any("exceeds command cap" in b for b in cap_plan["blockers"]))
+        self.assertEqual(cap_plan["blockers"], [w for w in cap_plan["warnings"] if "exceeds command cap" in w])
+
+        # Solo leader into enemy-occupied destination populates blockers
+        solo_plan = plan_march(live_map, pool, self.map_json, "France", "Milan", "Turin", leader_names=["Francis I"])
+        self.assertTrue(any("AUTO-CAPTURED" in b for b in solo_plan["blockers"]))
+
+        # Rule 21.6 pre-SL Electorate violation populates blockers when sl_active=False, clears when True
+        elec_pre = plan_march(
+            live_map, pool, self.map_json, "Hapsburgs", "Cologne", "Trier",
+            unit_spec="6reg", leader_names=["Ferdinand"], schmalkaldic_active=False,
+        )
+        self.assertTrue(any("Rule 21.6:" in b for b in elec_pre["blockers"]))
+        elec_post = plan_march(
+            live_map, pool, self.map_json, "Hapsburgs", "Cologne", "Trier",
+            unit_spec="6reg", leader_names=["Ferdinand"], schmalkaldic_active=True,
+        )
+        self.assertEqual(elec_post["blockers"], [])
+
+        # Splitting 2 regular from 4 regular stack uses POOL_RETURN_COORDS = (200, 200)
+        pool_acts = build_pool_return_actions("fr_4merc", 4, "mercenary", "France", snap=False)
+        self.assertEqual(pool_acts[0]["command"], "Regulars")
+        self.assertEqual((pool_acts[1]["x"], pool_acts[1]["y"]), POOL_RETURN_COORDS)
+
+    def test_collect_side_forces_and_field_battle_merc_counting(self) -> None:
+        # LIVE BUG FIX: both normalized ("mercenary") and legacy/alias ("merc", "mercenaries") count as mercs!
+        fake_sp = {
+            "landUnits": [
+                {"id": "u1", "owner": "France", "count": 4, "kind": "regular"},
+                {"id": "u2", "owner": "France", "count": 2, "kind": "mercenary"},
+                {"id": "u3", "owner": "France", "count": 1, "kind": "merc"},
+            ],
+            "leaders": [],
+        }
+        sf = _collect_side_forces(fake_sp, {"France"})
+        self.assertEqual(sf["regulars"], 4)
+        self.assertEqual(sf["mercs"], 3)
+        self.assertEqual(sf["cavalry"], 0)
+        self.assertEqual(sf["total"], 7)
+
+        milan = self.map_json["spaces"]["Milan"]
+        live_map = {
+            "pieces": [
+                _piece("hex_mil", name="N", loc="Milan", x=milan["x"], y=milan["y"], props={"Status": "2"}),
+                _piece("fr_2merc", name="2 French mercenaries", basic="France 2", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("hap_2reg", name="2 Hapsburg regulars", basic="Hapsburg 2", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("war_fh", name="At War", basic="At War", loc="France and Hapsburgs", zone="MajorPowerDiplomacy"),
+            ]
+        }
+        fb = compute_field_battle(live_map, self.map_json, "Milan", "France")
+        self.assertEqual(fb["attForces"]["mercs"], 2)
+        self.assertEqual(fb["attForces"]["regulars"], 0)
+        self.assertEqual(fb["attDice"], 2)
+
+    def test_shortest_land_path_and_trace_friendly_path(self) -> None:
+        decoded, sea_pieces = decode_spaces({"pieces": []}, self.map_json)
+        p_pass, e_pass = find_shortest_land_path(decoded, "Grenoble", "Turin", allow_passes=True)
+        self.assertEqual(p_pass, ["Grenoble", "Turin"])
+        self.assertEqual(e_pass, ["PASS"])
+
+        p_nopass, e_nopass = find_shortest_land_path(decoded, "Grenoble", "Turin", allow_passes=False)
+        self.assertIsNotNone(p_nopass)
+        self.assertNotIn("PASS", e_nopass)
+        self.assertGreater(len(e_nopass), 1)
+
+        # Friendly sea crossing Paris -> Rouen -> [English Channel] -> London
+        live_map = {
+            "pieces": [
+                _piece("fr_ship", name="None", basic="French squadron", zone="English Channel", props={"ShipType": "French squadron"}),
+                _piece("ally_ef", name="Allied", basic="Allied", loc="England and France", zone="MajorPowerDiplomacy"),
+            ]
+        }
+        dec, seas = decode_spaces(live_map, self.map_json)
+        diplo = DiplomacyState.from_map(live_map)
+        fpath = trace_friendly_path(dec, seas, self.map_json, "France", "Paris", "London", diplo)
+        self.assertIsNotNone(fpath)
+        self.assertIn(("sea", "English Channel"), fpath)
+        self.assertEqual(fpath[0], ("sp", "Paris"))
+        self.assertEqual(fpath[-1], ("sp", "London"))
+
+    def test_plan_electorate_deploy_and_extract_active_debaters(self) -> None:
+        trier = self.map_json["spaces"]["Trier"]
+        live_map = {
+            "pieces": [
+                _piece("hex_trier", name="N", loc="Trier", x=trier["x"], y=trier["y"], props={"Status": "2"}),
+                _piece("elec_trier", name="1 Protestant regular", basic="Protestant 1/2", loc="ElecTrier", zone="Electorate Display"),
+            ]
+        }
+        decoded, _ = decode_spaces(live_map, self.map_json)
+        dep_pre = plan_electorate_deploy(live_map, decoded["Trier"], sl_active=False)
+        self.assertEqual(dep_pre["pieceIds"], ["elec_trier"])
+        self.assertEqual(dep_pre["pieceNames"], ["1 Protestant regular"])
+        self.assertEqual(dep_pre["region"], "Trier")
+        self.assertIsNone(dep_pre["note"])
+
+        dep_post = plan_electorate_deploy(live_map, decoded["Trier"], sl_active=True)
+        self.assertEqual(dep_post["pieceIds"], [])
+        self.assertIn("Rule 21.6", dep_post["note"] or "")
+
+        maps = {
+            "Religion": {
+                "pieces": [
+                    _piece("d_eck", name="Uncommitted", basic="Eck", loc="Catholic", props={"DebateVal": "3", "Religion": "Catholic", "Commitment": "Uncommitted"}),
+                    _piece("d_carl", name="Committed", basic="Carlstadt", loc="Protestant", props={"DebateVal": "1", "Religion": "Lutheran", "Commitment": "Committed"}),
+                    _piece("d_calv", name="Uncommitted", basic="Calvin", loc="offboard", props={"DebateVal": "4", "Religion": "Calvinist", "EntryTurn": "3"}),
+                    _piece("d_burn", name="Committed", basic="Zwingli", loc="Burned at the Stake", props={"DebateVal": "3", "Religion": "Calvinist"}),
+                ]
+            },
+            "Map": {
+                "pieces": [
+                    _piece("d_luth", name="Luther", basic="Luther", loc="Turn 2", zone="Turn Track"),
+                ]
+            },
+        }
+        active_no_off = extract_active_debaters(maps, include_offboard=False, include_excomm_luther=True)
+        names = {d["name"] for d in active_no_off}
+        self.assertEqual(names, {"Eck", "Carlstadt", "Zwingli", "Luther"})
+        luth = next(d for d in active_no_off if d["name"] == "Luther")
+        self.assertTrue(luth["excommunicated"])
+        self.assertEqual(luth["status"], "excommunicated")
+        zwing = next(d for d in active_no_off if d["name"] == "Zwingli")
+        self.assertEqual(zwing["status"], "burned")
+
+        with_off = extract_active_debaters(maps, include_offboard=True, include_excomm_luther=False)
+        self.assertIn("Calvin", {d["name"] for d in with_off})
+        self.assertNotIn("Luther", {d["name"] for d in with_off})
+
+    def test_forces_unification_and_winter_check_and_cleanup(self) -> None:
+        vienna = self.map_json["spaces"]["Vienna"]
+        valladolid = self.map_json["spaces"]["Valladolid"]
+        paris = self.map_json["spaces"]["Paris"]
+        dijon = self.map_json["spaces"]["Dijon"]
+        live_map = {
+            "pieces": [
+                _piece("ally_fh", name="Allied", basic="Allied", loc="France and Hapsburgs", zone="MajorPowerDiplomacy"),
+                _piece("pir_ion", name="Piracy", basic="Piracy", loc="Ionian Sea", zone="Ionian Sea"),
+                _piece("pir_box", name="Piracy", basic="Piracy", loc="Ottoman Piracy", zone="Ottoman Piracy"),
+                _piece("hap_vie", name="1 Hapsburg regular", basic="Hapsburg 1", loc="Vienna", x=vienna["x"], y=vienna["y"]),
+                _piece("hap_val", name="1 Hapsburg regular", basic="Hapsburg 1", loc="Valladolid", x=valladolid["x"], y=valladolid["y"]),
+                _piece("fr_par", name="1 French regular", basic="France 1", loc="Paris", x=paris["x"], y=paris["y"]),
+                # Dijon has spawned Fortress + 2 French regulars -> NOT an unfortified winter violation!
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "4"}),
+                _piece("fort_dij", name="Fortress", basic="Fortress", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                _piece("fr_dij", name="2 French regulars", basic="France 2", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                # Genoa unfortified check: Turin has 1 French regular without fortress -> violation
+                _piece("fr_tur", name="1 French regular", basic="France 1", loc="Turin", x=self.map_json["spaces"]["Turin"]["x"], y=self.map_json["spaces"]["Turin"]["y"]),
+                _piece("fr_sea", name="None", basic="French squadron", zone="Gulf of Lyon", props={"ShipType": "French squadron"}),
+            ]
+        }
+        pool = [
+            _piece("p_hap_1", name="1 Hapsburg regular", basic="Hapsburg 1"),
+            _piece("p_hap_2", name="2 Hapsburg regulars", basic="Hapsburg 2"),
+            _piece("p_fr_1", name="1 French regular", basic="France 1"),
+        ]
+
+        decoded, seas = decode_spaces(live_map, self.map_json)
+        diplo = DiplomacyState.from_map(live_map)
+        pf = compute_power_forces(decoded, seas, "France", diplo, pool)
+        af = compute_all_forces(decoded, seas, diplo)
+        self.assertEqual(pf["pool"]["landStrength"], 1)
+        self.assertEqual(len(pf["navalSeas"]), 1)
+        self.assertEqual(len(af["France"]["navalSeas"]), 1)
+
+        violations = check_winter_violations(decoded, seas, diplo)
+        self.assertTrue(any("SEA ZONE Gulf of Lyon" in v for v in violations))
+        self.assertTrue(any("UNFORTIFIED Turin" in v for v in violations))
+        self.assertFalse(any("Dijon" in v for v in violations))
+
+        cleanup = plan_winter_cleanup(live_map, pool, self.map_json)
+        self.assertEqual(cleanup["deleteIds"], ["ally_fh", "pir_ion"])
+        by_cap = {c["capital"]: c for c in cleanup["capitalAdds"]}
+        self.assertIn("Vienna", by_cap)
+        self.assertIn("Valladolid", by_cap)
+        self.assertIn("Paris", by_cap)
+        # Vienna uses p_hap_1, Valladolid swaps hap_val -> p_hap_2 (never reuses p_hap_1!)
+        vienna_added = [a["pieceId"] for a in by_cap["Vienna"]["actions"] if a["op"] == "move" and a["map"] == "Map"]
+        val_added = [a["pieceId"] for a in by_cap["Valladolid"]["actions"] if a["op"] == "move" and a["map"] == "Map"]
+        self.assertEqual(vienna_added, ["p_hap_1"])
+        self.assertEqual(val_added, ["p_hap_2"])
+        self.assertTrue(any(a["op"] == "move" and a["pieceId"] == "hap_val" and a["map"] == "Land/Naval Units" for a in by_cap["Valladolid"]["actions"]))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

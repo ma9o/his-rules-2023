@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+"""
+Unit force aggregation, pool making-change & adjustments, Key marker transfers,
+and Winter Phase 19.3-19.8 checks and cleanup planning.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import math
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from bridge_common import MAJOR_POWERS, norm_key, normalize_power
+
+from .data import (
+    KEY_POWER_ZONES,
+    LAND_UNIT_RE,
+    NAVAL_UNIT_KINDS,
+    POOL_RETURN_COORDS,
+    POWERS,
+    _LEADER_OWNERS_NORM,
+    build_space_lookup,
+    decode_spaces,
+    infer_piece_owner,
+    is_naval_piece,
+    is_unrest_prop,
+    normalize_unit_kind,
+    piece_display_name,
+    resolve_space_name,
+    space_is_fortified,
+)
+from .diplomacy import DiplomacyState
+
+
+# ==================== Space / Sea Force & Siege Aggregation ====================
+
+def _space_hostility_status(sp: dict, owner: str, diplo: DiplomacyState) -> Tuple[List[dict], bool, Set[str]]:
+    """
+    Shared hostility & siege predicate for `compute_power_forces` and `compute_all_forces`.
+    Returns `(other_hostile_land_units, controller_is_hostile, friendly_powers)`.
+    """
+    maj_ow = diplo.major_controller(owner)
+    allies = diplo.allies_of(owner) | diplo.allies_of(maj_ow)
+    enemies = diplo.enemies_of(owner) | diplo.enemies_of(maj_ow)
+    other_land = [
+        u for u in sp["landUnits"]
+        if (u["owner"] not in allies and diplo.major_controller(u["owner"]) not in allies)
+        and (
+            u["owner"] in enemies
+            or diplo.major_controller(u["owner"]) in enemies
+            or owner == "Independent"
+            or u["owner"] == "Independent"
+        )
+    ]
+    ctrl = sp["controller"]
+    ctrl_hostile = (
+        (ctrl not in allies and diplo.major_controller(ctrl) not in allies)
+        and (
+            ctrl in enemies
+            or diplo.major_controller(ctrl) in enemies
+            or (ctrl == "Independent" and owner != "Independent")
+        )
+    )
+    return other_land, ctrl_hostile, allies
+
+
+def _naval_kind_short(label: str) -> str:
+    return "cors" if "corsair" in label.lower() else "sq"
+
+
+def compute_power_forces(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    power: str,
+    diplo: DiplomacyState,
+    pool_pieces: Optional[List[dict]] = None,
+) -> dict:
+    """Summarize a major power's on-map forces, leaders, fleets, sieges, unrest, and pool counts."""
+    p = normalize_power(power) or power
+    armies: List[dict] = []
+    naval_ports: List[dict] = []
+    naval_seas: List[dict] = []
+    unrest_spaces: List[str] = []
+    sieges: List[str] = []
+
+    for sp_name, sp in sorted(decoded.items()):
+        own_land = [u for u in sp["landUnits"] if u["owner"] == p or diplo.major_controller(u["owner"]) == p]
+        own_ldrs = [l for l in sp["leaders"] if l.get("owner") == p]
+        own_nav = [u for u in sp["navalUnits"] if u["owner"] == p or diplo.major_controller(u["owner"]) == p]
+        other_land, ctrl_is_hostile, _allies = _space_hostility_status(sp, p, diplo)
+
+        if sp["controller"] == p and sp["unrest"]:
+            unrest_spaces.append(sp_name)
+
+        if own_land or own_ldrs:
+            by_kind: Dict[str, int] = {}
+            for u in own_land:
+                k = "merc" if "merc" in u["kind"] else ("cav" if "cav" in u["kind"] else "reg")
+                label_k = f"{u['owner']} {k}" if u["owner"] != p else k
+                by_kind[label_k] = by_kind.get(label_k, 0) + int(u["count"])
+            armies.append({
+                "space": sp_name,
+                "controller": sp["controller"],
+                "fortified": space_is_fortified(sp),
+                "units": by_kind,
+                "total": sum(int(u["count"]) for u in own_land),
+                "leaders": [l["name"] for l in own_ldrs],
+            })
+            if other_land or (space_is_fortified(sp) and ctrl_is_hostile and bool(own_land)):
+                sieges.append(f"{sp_name} (ctrl={sp['controller']})")
+        elif sp["controller"] == p and other_land:
+            sieges.append(f"{sp_name} (besieged by {', '.join(sorted({u['owner'] for u in other_land}))})")
+
+        if own_nav:
+            naval_ports.append({
+                "space": sp_name,
+                "units": [u["label"] for u in own_nav],
+                "count": len(own_nav),
+            })
+
+    for sea_name, pieces in sorted(sea_pieces.items()):
+        own_sea = []
+        for pc in pieces:
+            if not is_naval_piece(pc):
+                continue
+            ow = infer_piece_owner(pc)
+            if ow == p or (ow and diplo.major_controller(ow) == p):
+                own_sea.append(piece_display_name(pc))
+        if own_sea:
+            naval_seas.append({"seaZone": sea_name, "units": own_sea, "count": len(own_sea)})
+
+    pool_summary: Dict[str, Any] = {}
+    if pool_pieces is not None:
+        land_denoms: Dict[int, int] = {}
+        ships = 0
+        for pc in pool_pieces:
+            disp = piece_display_name(pc)
+            m_land = LAND_UNIT_RE.match(disp)
+            if m_land:
+                ow = infer_piece_owner(pc) or normalize_power(m_land.group("owner"))
+                if ow == p:
+                    cnt = int(m_land.group("count"))
+                    land_denoms[cnt] = land_denoms.get(cnt, 0) + 1
+            elif is_naval_piece(pc):
+                if infer_piece_owner(pc) == p:
+                    ships += 1
+        pool_summary = {
+            "landStrength": sum(k * v for k, v in land_denoms.items()),
+            "landCounters": {str(k): v for k, v in sorted(land_denoms.items())},
+            "squadrons": ships,
+        }
+
+    return {
+        "power": p,
+        "armies": armies,
+        "navalPorts": naval_ports,
+        "navalSeas": naval_seas,
+        "unrestSpaces": unrest_spaces,
+        "sieges": sieges,
+        "pool": pool_summary,
+    }
+
+
+def compute_all_forces(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    diplo: DiplomacyState,
+) -> Dict[str, dict]:
+    """
+    Compact global board overview of all on-map military & naval forces grouped by owner.
+    Covers Major Powers in Impulse Order plus active/inactive Minor Powers & Independent.
+    """
+    order: List[str] = list(MAJOR_POWERS) + ["Hungary", "Scotland", "Venice", "Genoa", "Independent"]
+    by_power: Dict[str, dict] = {
+        pw: {"power": pw, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+        for pw in order
+    }
+
+    def _ensure_power(ow: str) -> dict:
+        if ow not in by_power:
+            by_power[ow] = {"power": ow, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+        return by_power[ow]
+
+    for sp_name, sp in sorted(decoded.items()):
+        land_by_owner: Dict[str, Dict[str, int]] = {}
+        for u in sp["landUnits"]:
+            ow = u["owner"]
+            _ensure_power(ow)
+            k = "m" if "merc" in u["kind"] else ("c" if "cav" in u["kind"] else "r")
+            land_by_owner.setdefault(ow, {})
+            land_by_owner[ow][k] = land_by_owner[ow].get(k, 0) + int(u["count"])
+
+        leaders_by_owner: Dict[str, List[str]] = {}
+        for ldr in sp["leaders"]:
+            ow = ldr.get("owner") or _LEADER_OWNERS_NORM.get(norm_key(ldr["name"]))
+            if not ow:
+                continue
+            _ensure_power(ow)
+            leaders_by_owner.setdefault(ow, []).append(ldr["name"])
+
+        owners_here = sorted(set(land_by_owner.keys()) | set(leaders_by_owner.keys()))
+        for ow in owners_here:
+            other_land, ctrl_hostile, allies = _space_hostility_status(sp, ow, diplo)
+            fortified = space_is_fortified(sp)
+            is_besieging = fortified and ctrl_hostile and bool(land_by_owner.get(ow))
+            is_besieged = (
+                fortified
+                and (sp["controller"] in allies or diplo.major_controller(sp["controller"]) in allies)
+                and bool(other_land)
+            )
+            rec = {
+                "space": sp_name,
+                "controller": sp["controller"],
+                "units": land_by_owner.get(ow, {}),
+                "total": sum(land_by_owner.get(ow, {}).values()),
+                "leaders": leaders_by_owner.get(ow, []),
+                "besieging": is_besieging,
+                "besieged": is_besieged,
+            }
+            by_power[ow]["armies"].append(rec)
+            if is_besieging:
+                by_power[ow]["sieges"].append(f"besieging {sp_name}")
+            elif is_besieged:
+                by_power[ow]["sieges"].append(f"besieged@{sp_name}")
+
+        nav_by_owner: Dict[str, Dict[str, int]] = {}
+        for nu in sp["navalUnits"]:
+            ow = nu["owner"]
+            _ensure_power(ow)
+            nk = _naval_kind_short(nu["label"])
+            nav_by_owner.setdefault(ow, {})
+            nav_by_owner[ow][nk] = nav_by_owner[ow].get(nk, 0) + 1
+        for ow, counts in sorted(nav_by_owner.items()):
+            by_power[ow]["navalPorts"].append({"space": sp_name, "counts": counts, "count": sum(counts.values())})
+
+    for sea_name, pieces in sorted(sea_pieces.items()):
+        sea_by_owner: Dict[str, Dict[str, int]] = {}
+        for pc in pieces:
+            if not is_naval_piece(pc):
+                continue
+            ow = infer_piece_owner(pc)
+            if not ow:
+                continue
+            _ensure_power(ow)
+            nk = _naval_kind_short(piece_display_name(pc))
+            sea_by_owner.setdefault(ow, {})
+            sea_by_owner[ow][nk] = sea_by_owner[ow].get(nk, 0) + 1
+        for ow, counts in sorted(sea_by_owner.items()):
+            by_power[ow]["navalSeas"].append({"seaZone": sea_name, "counts": counts, "count": sum(counts.values())})
+
+    return by_power
+
+
+def _fmt_unit_counts(counts: Dict[str, int]) -> str:
+    parts = []
+    for k in ("r", "m", "c"):
+        if counts.get(k):
+            parts.append(f"{counts[k]}{k}")
+    for k, v in counts.items():
+        if k not in ("r", "m", "c") and v:
+            parts.append(f"{v}{k}")
+    return "+".join(parts)
+
+
+def _fmt_naval_counts(counts: Dict[str, int]) -> str:
+    parts = []
+    if counts.get("sq"):
+        parts.append(f"{counts['sq']}s")
+    if counts.get("cors"):
+        parts.append(f"{counts['cors']}c")
+    return "+".join(parts) or str(sum(counts.values()))
+
+
+def format_all_forces_lines(
+    all_forces: Dict[str, dict],
+    exclude_power: Optional[str] = None,
+) -> List[str]:
+    """Render a compact 1-line-per-power summary of land stacks, leaders, sieges, and fleets."""
+    excl = normalize_power(exclude_power) if exclude_power else None
+    lines: List[str] = []
+    minor_bits: List[str] = []
+
+    ordered = list(MAJOR_POWERS) + [k for k in all_forces if k not in MAJOR_POWERS]
+    for pw in ordered:
+        if pw == excl:
+            continue
+        rec = all_forces.get(pw)
+        if not rec:
+            continue
+        army_strs: List[str] = []
+        for a in rec["armies"]:
+            u_s = _fmt_unit_counts(a["units"])
+            l_s = f"({','.join(a['leaders'])})" if a["leaders"] else ""
+            st = "[siege]" if a["besieging"] else ("[sieged]" if a["besieged"] else "")
+            army_strs.append(f"{a['space']}:{u_s}{l_s}{st}")
+        nav_strs: List[str] = []
+        for ns in rec["navalSeas"]:
+            nav_strs.append(f"[{ns['seaZone']}]:{_fmt_naval_counts(ns['counts'])}")
+        for np in rec["navalPorts"]:
+            nav_strs.append(f"{np['space']}:{_fmt_naval_counts(np['counts'])}")
+        if not army_strs and not nav_strs:
+            continue
+        segs: List[str] = []
+        if army_strs:
+            segs.append(", ".join(army_strs))
+        if nav_strs:
+            segs.append("Nav: " + ", ".join(nav_strs))
+        summary = " | ".join(segs)
+        if pw in MAJOR_POWERS:
+            lines.append(f"  {pw:<11} {summary}")
+        else:
+            minor_bits.append(f"{pw}({summary})")
+
+    if minor_bits:
+        lines.append("  Minors/Ind: " + " ; ".join(minor_bits))
+    return lines
+
+
+# ==================== Force Pool Making-Change & Unit Adjustments ====================
+
+def _flip_cmd_for_kind(count: int, target_kind: str, available_cmds: Optional[List[str]] = None) -> Optional[str]:
+    if available_cmds:
+        needle = {
+            "regular": "regular",
+            "mercenary": "mercenar",
+            "cavalry": "cavalry",
+            "corsair": "corsair",
+            "squadron": "squadron",
+        }.get(target_kind)
+        if needle:
+            for c in available_cmds:
+                if needle in c.lower():
+                    return c
+    if target_kind == "regular":
+        return "Regular" if count == 1 else "Regulars"
+    if target_kind == "mercenary":
+        return "Mercenary" if count == 1 else "Mercenaries"
+    if target_kind == "cavalry":
+        return "Cavalry"
+    if target_kind == "corsair":
+        return "Corsair"
+    if target_kind == "squadron":
+        return "Squadron"
+    return None
+
+
+def _pool_power_land_counters(pool_pieces: List[dict], power: str) -> List[dict]:
+    """Return all available land counters in `Land/Naval Units` belonging to `power`."""
+    out: List[dict] = []
+    for pc in pool_pieces:
+        disp = piece_display_name(pc)
+        m = LAND_UNIT_RE.match(disp)
+        if not m:
+            continue
+        ow = infer_piece_owner(pc) or normalize_power(m.group("owner"))
+        if ow != power:
+            continue
+        cur_kind = normalize_unit_kind(m.group("kind")) or "regular"
+        cmds = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
+        out.append({
+            "id": pc["id"],
+            "count": int(m.group("count")),
+            "kind": cur_kind,
+            "label": disp,
+            "cmds": cmds,
+        })
+    return out
+
+
+def _solve_exact_subset(items: List[dict], target: int) -> Optional[List[dict]]:
+    """
+    Exact subset-sum minimizing:
+      1. Number of board mutations (items with `inSpace=True` cost 0 to keep, 1 to remove;
+         items with `inSpace=False` cost 1 to add, 0 to skip).
+      2. Total counter count in the final stack.
+    Returns the chosen subset summing to `target`, or None if impossible.
+    """
+    if target == 0:
+        return []
+    ordered = sorted(items, key=lambda x: (-x["count"], 0 if x.get("inSpace") else 1, x["id"]))
+    max_sum = sum(x["count"] for x in ordered)
+    if target < 0 or target > max_sum:
+        return None
+
+    dp: Dict[int, Tuple[int, int, Tuple[int, ...]]] = {0: (0, 0, ())}
+    for idx, item in enumerate(ordered):
+        w = item["count"]
+        mut_delta = -1 if item.get("inSpace") else 1
+        next_dp = dict(dp)
+        for s, (mc, pc_cnt, chosen) in dp.items():
+            ns = s + w
+            if ns > target:
+                continue
+            cand = (mc + mut_delta, pc_cnt + 1, chosen + (idx,))
+            cur = next_dp.get(ns)
+            if cur is None or (cand[0], cand[1]) < (cur[0], cur[1]):
+                next_dp[ns] = cand
+        dp = next_dp
+
+    ans = dp.get(target)
+    if ans is None:
+        return None
+    return [ordered[i] for i in ans[2]]
+
+
+def build_pool_return_actions(
+    piece_id: str,
+    count: int,
+    kind: str,
+    actor: str,
+    *,
+    available_cmds: Optional[List[str]] = None,
+    snap: Optional[bool] = None,
+) -> List[dict]:
+    """
+    Build reset-command + move actions returning a land or naval counter back to
+    `Land/Naval Units` at `POOL_RETURN_COORDS = (200, 200)`.
+    """
+    actions: List[dict] = []
+    if kind in ("mercenary", "cavalry"):
+        reg_cmd = _flip_cmd_for_kind(count, "regular", available_cmds)
+        if reg_cmd:
+            actions.append({"op": "command", "pieceId": piece_id, "command": reg_cmd, "actor": actor})
+    elif kind == "corsair":
+        sq_cmd = _flip_cmd_for_kind(1, "squadron", available_cmds) or "Squadron"
+        actions.append({"op": "command", "pieceId": piece_id, "command": sq_cmd, "actor": actor})
+    move_act: Dict[str, Any] = {
+        "op": "move",
+        "pieceId": piece_id,
+        "map": "Land/Naval Units",
+        "x": POOL_RETURN_COORDS[0],
+        "y": POOL_RETURN_COORDS[1],
+        "actor": actor,
+    }
+    if snap is not None:
+        move_act["snap"] = snap
+    actions.append(move_act)
+    return actions
+
+
+def plan_unit_adjustment(
+    space_decoded: Optional[dict],
+    sea_pieces: Optional[List[dict]],
+    pool_pieces: List[dict],
+    power: str,
+    kind: str,
+    delta: int,
+    *,
+    dest_payload: Dict[str, Any],
+    actor: str,
+    eliminated_ships: bool = False,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+) -> dict:
+    """
+    Build an atomic `/api/batch` action plan to add (`delta > 0`) or remove (`delta < 0`)
+    units of `(power, kind)` at a land space or sea zone, automatically making denomination
+    change (1/2/4/6) and flipping Regular/Mercenary/Cavalry/Corsair as needed.
+    """
+    p = normalize_power(power)
+    if not p:
+        raise ValueError(f"Unknown power '{power}'")
+    k = normalize_unit_kind(kind)
+    if not k:
+        raise ValueError(f"Unknown unit type '{kind}'. Use: regular, merc, cavalry, squadron, corsair.")
+    if delta == 0:
+        raise ValueError("Delta/count cannot be 0.")
+
+    if k == "mercenary" and p == "Ottoman":
+        raise ValueError("Ottomans cannot build mercenaries (use --type cavalry or --type regular).")
+    if k in ("cavalry", "corsair") and p != "Ottoman":
+        raise ValueError(f"Only Ottoman has {k} units.")
+
+    cmds_map = commands_by_id or {}
+
+    if k in NAVAL_UNIT_KINDS:
+        actions: List[dict] = []
+        if delta > 0:
+            avail_ships = []
+            for pc in pool_pieces:
+                if not is_naval_piece(pc):
+                    continue
+                if infer_piece_owner(pc) != p:
+                    continue
+                disp = piece_display_name(pc)
+                is_cors = "corsair" in disp.lower()
+                avail_ships.append({"id": pc["id"], "label": disp, "isCorsair": is_cors})
+            avail_ships.sort(key=lambda x: (0 if x["isCorsair"] == (k == "corsair") else 1, x["id"]))
+            if len(avail_ships) < delta:
+                raise ValueError(f"Force pool only has {len(avail_ships)} {p} naval counter(s); need {delta}.")
+            picked = avail_ships[:delta]
+            for item in picked:
+                if k == "corsair" and not item["isCorsair"]:
+                    actions.append({"op": "command", "pieceId": item["id"], "command": "Corsair", "actor": actor})
+                elif k == "squadron" and item["isCorsair"]:
+                    actions.append({"op": "command", "pieceId": item["id"], "command": "Squadron", "actor": actor})
+                actions.append({"op": "move", "pieceId": item["id"], "actor": actor, **dest_payload})
+            return {
+                "power": p,
+                "kind": k,
+                "delta": delta,
+                "added": [x["label"] for x in picked],
+                "removed": [],
+                "actions": actions,
+            }
+        else:
+            need = abs(delta)
+            present: List[dict] = []
+            if space_decoded is not None:
+                for nu in space_decoded["navalUnits"]:
+                    if nu["owner"] != p:
+                        continue
+                    is_cors = "corsair" in nu["label"].lower()
+                    if is_cors == (k == "corsair"):
+                        present.append(nu)
+            elif sea_pieces is not None:
+                for pc in sea_pieces:
+                    if not is_naval_piece(pc):
+                        continue
+                    if infer_piece_owner(pc) != p:
+                        continue
+                    disp = piece_display_name(pc)
+                    is_cors = "corsair" in disp.lower()
+                    if is_cors == (k == "corsair"):
+                        present.append({"id": pc["id"], "label": disp})
+            if len(present) < need:
+                raise ValueError(f"Only {len(present)} {p} {k}(s) present; cannot remove {need}.")
+            dropped = present[:need]
+            for item in dropped:
+                if eliminated_ships:
+                    actions.append({"op": "command", "pieceId": item["id"], "command": "Eliminated", "actor": actor})
+                else:
+                    actions.extend(build_pool_return_actions(item["id"], 1, k, actor, available_cmds=cmds_map.get(item["id"])))
+            return {
+                "power": p,
+                "kind": k,
+                "delta": delta,
+                "added": [],
+                "removed": [x["label"] for x in dropped],
+                "actions": actions,
+            }
+
+    # Land units (regular / mercenary / cavalry)
+    if space_decoded is None:
+        raise ValueError("Land unit adjustments require a land space (not a sea zone).")
+
+    in_space: List[dict] = []
+    for u in space_decoded["landUnits"]:
+        if u["owner"] != p:
+            continue
+        uk = normalize_unit_kind(u["kind"]) or "regular"
+        if uk == k:
+            in_space.append({
+                "id": u["id"],
+                "count": int(u["count"]),
+                "kind": uk,
+                "label": u["label"],
+                "inSpace": True,
+            })
+
+    cur_total = sum(x["count"] for x in in_space)
+    target_total = cur_total + delta
+    if target_total < 0:
+        raise ValueError(
+            f"Cannot remove {abs(delta)} {p} {k}(s) from {space_decoded['name']}; only {cur_total} present."
+        )
+
+    pool_land = [dict(x, inSpace=False) for x in _pool_power_land_counters(pool_pieces, p)]
+
+    chosen_add: Optional[List[dict]] = None
+    chosen_remove: Optional[List[dict]] = None
+    if delta > 0:
+        pure_add = _solve_exact_subset(pool_land, delta)
+        if pure_add is not None:
+            chosen_add = pure_add
+            chosen_remove = []
+    elif delta < 0:
+        pure_rem = _solve_exact_subset(in_space, abs(delta))
+        if pure_rem is not None:
+            chosen_add = []
+            chosen_remove = pure_rem
+
+    if chosen_add is None or chosen_remove is None:
+        combined = in_space + pool_land
+        final_stack = _solve_exact_subset(combined, target_total)
+        if final_stack is None:
+            pool_sum = sum(x["count"] for x in pool_land)
+            raise ValueError(
+                f"Cannot form exact {target_total} {p} {k}(s) in {space_decoded['name']} "
+                f"(currently {cur_total}, pool strength available: {pool_sum})."
+            )
+        final_ids = {x["id"] for x in final_stack}
+        chosen_remove = [x for x in in_space if x["id"] not in final_ids]
+        chosen_add = [x for x in final_stack if not x.get("inSpace")]
+
+    actions = []
+    for rem in chosen_remove:
+        actions.extend(
+            build_pool_return_actions(
+                rem["id"],
+                rem["count"],
+                rem["kind"],
+                actor,
+                available_cmds=cmds_map.get(rem["id"]),
+            )
+        )
+
+    for add in chosen_add:
+        if add["kind"] != k:
+            flip_to = _flip_cmd_for_kind(add["count"], k, cmds_map.get(add["id"]) or add.get("cmds"))
+            if flip_to:
+                actions.append({"op": "command", "pieceId": add["id"], "command": flip_to, "actor": actor})
+        actions.append({"op": "move", "pieceId": add["id"], "actor": actor, **dest_payload})
+
+    return {
+        "power": p,
+        "kind": k,
+        "space": space_decoded["name"],
+        "currentTotal": cur_total,
+        "targetTotal": target_total,
+        "delta": delta,
+        "removed": [f"{x['count']} ({x['id']})" for x in chosen_remove],
+        "added": [f"{x['count']} ({x['id']})" for x in chosen_add],
+        "actions": actions,
+    }
+
+
+# ==================== Key Capture ====================
+
+def _power_card_key_slots(power_cards_map: dict, power: str) -> Tuple[List[Tuple[int, int]], List[dict]]:
+    """
+    Return `(ordered_slots, keys_on_card)` for a Key-owning major power on `Power Cards`.
+    `ordered_slots` is a list of `(x, y)` coordinates ordered left-to-right, top-to-bottom.
+    `keys_on_card` is a list of `{id, x, y, slotIdx, piece}` sorted by `slotIdx` ascending.
+    """
+    if power not in KEY_POWER_ZONES:
+        return [], []
+    zone_name, key_basic = KEY_POWER_ZONES[power]
+    pieces = (power_cards_map or {}).get("pieces") or []
+    raw_slots: List[Tuple[int, int]] = []
+    raw_keys: List[dict] = []
+    for pc in pieces:
+        if str(pc.get("zone") or "") != zone_name:
+            continue
+        bn = str(pc.get("basicName") or "")
+        x = int(pc.get("x") or 0)
+        y = int(pc.get("y") or 0)
+        if bn == "":
+            raw_slots.append((x, y))
+        elif bn == key_basic or "Key" in bn:
+            raw_keys.append(pc)
+
+    raw_slots.sort(key=lambda pt: (round(pt[1] / 30), pt[0]))
+
+    keys_on_card: List[dict] = []
+    for kpc in raw_keys:
+        kx, ky = int(kpc.get("x") or 0), int(kpc.get("y") or 0)
+        best_idx = 0
+        best_d = 10**9
+        for idx, (sx, sy) in enumerate(raw_slots):
+            d = math.hypot(kx - sx, ky - sy)
+            if d < best_d:
+                best_d = d
+                best_idx = idx
+        keys_on_card.append({"id": kpc["id"], "x": kx, "y": ky, "slotIdx": best_idx, "piece": kpc})
+    keys_on_card.sort(key=lambda item: (item["slotIdx"], item["x"]))
+    return raw_slots, keys_on_card
+
+
+def plan_key_capture(
+    live_map: dict,
+    power_cards_map: dict,
+    map_json: dict,
+    space_name: str,
+    new_power: str,
+    *,
+    actor: str,
+) -> dict:
+    """
+    Build an atomic `/api/batch` plan to transfer a Key space to `new_power`:
+      - Returns any existing Major Power Key marker from `space_name` to the rightmost
+        empty slot on its `Power Cards` Keys box (resetting Protestant/Unrest on the returning marker).
+      - Moves the leftmost available Key marker from `new_power`'s `Power Cards` Keys box
+        to `space_name` (if `new_power` is a Key-owning major power), preserving Religion & Unrest.
+    """
+    decoded, _ = decode_spaces(live_map, map_json)
+    sp_idx, _ = build_space_lookup(map_json)
+    canon_sp, _ = resolve_space_name(space_name, sp_idx)
+    if not canon_sp:
+        raise ValueError(f"Unknown space '{space_name}'.")
+    sp = decoded[canon_sp]
+    if not sp["key"]:
+        raise ValueError(f"{canon_sp} is NOT a Key space — use `./his flip {canon_sp} --controller {new_power}` instead.")
+
+    target_power = normalize_power(new_power)
+    if not target_power:
+        raise ValueError(f"Unknown power '{new_power}'.")
+    if sp["controller"] == target_power:
+        return {
+            "space": canon_sp,
+            "oldController": sp["controller"],
+            "newController": target_power,
+            "alreadyControlled": True,
+            "actions": [],
+        }
+
+    live_by_id = {p["id"]: p for p in (live_map.get("pieces") or [])}
+    old_key_piece = live_by_id.get(sp["keyMarkerId"]) if sp["keyMarkerId"] else None
+    hex_piece = live_by_id.get(sp["hexMarkerId"]) if sp["hexMarkerId"] else None
+
+    old_ctrl = sp["controller"]
+    actions: List[dict] = []
+    notes: List[str] = []
+
+    key_was_protestant = False
+    key_had_unrest = False
+    hex_already_protestant = False
+    if hex_piece:
+        hp = hex_piece.get("properties") or {}
+        try:
+            hex_already_protestant = int(str(hp.get("Status") or "1")) >= 11
+        except ValueError:
+            hex_already_protestant = False
+
+    if old_key_piece is not None:
+        kp = old_key_piece.get("properties") or {}
+        raw_old = kp.get("Power") or str(old_key_piece.get("basicName") or "").replace(" Key", "")
+        old_key_owner = infer_piece_owner(old_key_piece) or normalize_power(str(raw_old)) or old_ctrl
+        key_was_protestant = sp["christian"] and (str(kp.get("Religion")) == "2" or str(kp.get("Control")) == "Protestant")
+        key_had_unrest = is_unrest_prop(kp.get("Unrest"))
+
+        if key_was_protestant:
+            actions.append({"op": "command", "pieceId": old_key_piece["id"], "command": "Convert to Catholic", "actor": actor})
+        if key_had_unrest:
+            actions.append({"op": "command", "pieceId": old_key_piece["id"], "command": "Unrest", "actor": actor})
+
+        slots, keys_on_card = _power_card_key_slots(power_cards_map, old_key_owner)
+        if not slots:
+            raise ValueError(f"Could not find Key slots on Power Cards for {old_key_owner}.")
+        occupied_idxs = {k["slotIdx"] for k in keys_on_card}
+        empty_idxs = [i for i in range(len(slots)) if i not in occupied_idxs]
+        if not empty_idxs:
+            raise ValueError(f"No empty Key slot found on Power Cards for {old_key_owner}.")
+        return_idx = max(empty_idxs)
+        rx, ry = slots[return_idx]
+        actions.append({
+            "op": "move",
+            "pieceId": old_key_piece["id"],
+            "map": "Power Cards",
+            "x": rx,
+            "y": ry,
+            "snap": False,
+            "actor": actor,
+        })
+        notes.append(f"Return {old_key_owner} Key ({old_key_piece['id']}) -> Power Cards slot #{return_idx + 1} ({rx},{ry})")
+
+    if target_power in KEY_POWER_ZONES:
+        slots, keys_on_card = _power_card_key_slots(power_cards_map, target_power)
+        if not keys_on_card:
+            raise ValueError(f"No unused {target_power} Key markers remaining on Power Cards!")
+        chosen = keys_on_card[0]
+        actions.append({
+            "op": "move",
+            "pieceId": chosen["id"],
+            "map": "Map",
+            "region": sp["vassalRegion"],
+            "actor": actor,
+        })
+        notes.append(f"Place {target_power} Key ({chosen['id']}) from slot #{chosen['slotIdx'] + 1} -> {canon_sp}")
+        if key_was_protestant and not hex_already_protestant:
+            actions.append({"op": "command", "pieceId": chosen["id"], "command": "Convert to Protestant", "actor": actor})
+            notes.append("Preserved Protestant religion on new Key")
+        if key_had_unrest:
+            actions.append({"op": "command", "pieceId": chosen["id"], "command": "Unrest", "actor": actor})
+            notes.append("Preserved Unrest on new Key")
+    else:
+        if hex_piece is not None:
+            ctrl_cmd = (POWERS.get(target_power) or {}).get("controlCommand")
+            if ctrl_cmd:
+                actions.append({"op": "command", "pieceId": hex_piece["id"], "command": ctrl_cmd, "actor": actor})
+                notes.append(f"Set base hex marker ({hex_piece['id']}) -> {target_power}")
+            if key_was_protestant and not hex_already_protestant:
+                actions.append({"op": "command", "pieceId": hex_piece["id"], "command": "Convert to Protestant", "actor": actor})
+                notes.append("Preserved Protestant religion on base hex marker")
+            if key_had_unrest and not is_unrest_prop((hex_piece.get("properties") or {}).get("Unrest")):
+                actions.append({"op": "command", "pieceId": hex_piece["id"], "command": "Unrest", "actor": actor})
+                notes.append("Preserved Unrest on base hex marker")
+        elif target_power != sp["home"]:
+            raise ValueError(
+                f"{canon_sp} has no underlying hex marker for non-Key power '{target_power}'. "
+                "Only Key-owning major powers (Ottoman/Hapsburgs/England/France/Papacy) or the space's home power can hold it directly."
+            )
+
+    return {
+        "space": canon_sp,
+        "oldController": old_ctrl,
+        "newController": target_power,
+        "alreadyControlled": False,
+        "notes": notes,
+        "actions": actions,
+    }
+
+
+# ==================== Winter Phase (Rules 19.3 - 19.8) ====================
+
+def check_winter_violations(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    diplo: DiplomacyState,
+) -> List[str]:
+    """Audit board for Rule 19.3 Winter violations (sea units, unfortified stacks, overstacks, hostile occupants)."""
+    violations: List[str] = []
+    for sea_name, pieces in sorted(sea_pieces.items()):
+        nav = [piece_display_name(p) for p in pieces if is_naval_piece(p)]
+        if nav:
+            violations.append(f"SEA ZONE {sea_name}: naval unit(s) still at sea -> {', '.join(nav)}")
+
+    for sp_name, sp in sorted(decoded.items()):
+        if not sp["landUnits"]:
+            continue
+        total = sum(u["count"] for u in sp["landUnits"])
+        owners: Counter = Counter()
+        for u in sp["landUnits"]:
+            owners[u["owner"]] += u["count"]
+        u_desc = ", ".join(f"{k}:{v}" for k, v in sorted(owners.items()))
+        fortified = space_is_fortified(sp)
+        if not fortified:
+            violations.append(f"UNFORTIFIED {sp_name} [{sp['controller']}]: {total} unit(s) ({u_desc}) must return home")
+        else:
+            if not sp["capital"] and total > 4:
+                violations.append(f"OVERSTACK {sp_name} [{sp['controller']}]: {total} > 4 unit(s) ({u_desc}) in non-capital fort")
+            ctrl_allies = diplo.allies_of(sp["controller"])
+            non_friendly = [k for k in owners if k not in ctrl_allies and diplo.major_controller(k) not in ctrl_allies]
+            if non_friendly:
+                violations.append(f"HOSTILE OCCUPANTS {sp_name} [ctrl={sp['controller']}]: enemy units ({u_desc}) must withdraw")
+    return violations
+
+
+def plan_winter_cleanup(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+) -> dict:
+    """
+    Build an atomic Winter Phase 19.5-19.8 cleanup plan:
+      - Remove all Major Power Alliance markers (`MajorPowerDiplomacy`) and sea-zone Piracy markers
+      - Add +1 regular to every controlled capital (reusing `plan_unit_adjustment(..., delta=+1)`
+        while tracking `used_pool` across multiple capitals like Hapsburgs Vienna + Valladolid).
+    """
+    decoded, _seas = decode_spaces(live_map, map_json)
+
+    major_allies: List[dict] = []
+    piracy_markers: List[dict] = []
+    for p in live_map.get("pieces") or []:
+        if p.get("deck"):
+            continue
+        zn = str(p.get("zone") or "")
+        bn = str(p.get("basicName") or "")
+        nm = str(p.get("name") or "")
+        if zn == "MajorPowerDiplomacy" and ("Allied" in bn or "Allied" in nm):
+            major_allies.append(p)
+        elif ("piracy" in bn.lower() or "piracy" in nm.lower()) and zn not in ("Ottoman Piracy",):
+            piracy_markers.append(p)
+
+    del_ids = [p["id"] for p in major_allies + piracy_markers]
+    actions: List[dict] = [{"op": "delete", "pieceId": pid, "actor": "GM"} for pid in del_ids]
+
+    cap_adds: List[dict] = []
+    cap_skips: List[str] = []
+    used_pool: Set[str] = set()
+    spaces_meta = map_json.get("spaces") or {}
+
+    for power, pmeta in POWERS.items():
+        caps = pmeta.get("capitals") or []
+        if not caps:
+            continue
+        adj = str(pmeta["adjective"]).lower()
+        for cap in caps:
+            sp = decoded.get(cap)
+            if not sp or sp["controller"] != power:
+                cap_skips.append(f"{cap} (controlled by {sp['controller'] if sp else '?'})")
+                continue
+            reg = (spaces_meta.get(cap) or {}).get("vassalRegion") or sp["vassalRegion"]
+            avail_pool = [pp for pp in pool_pieces if pp.get("id") not in used_pool]
+            try:
+                adj_plan = plan_unit_adjustment(
+                    sp,
+                    None,
+                    avail_pool,
+                    power,
+                    "regular",
+                    1,
+                    dest_payload={"map": "Map", "region": reg},
+                    actor=power,
+                )
+            except ValueError:
+                cap_skips.append(f"{cap} (no 1-{adj} regular free or making-change swap available — make change manually)")
+                continue
+
+            for act in adj_plan["actions"]:
+                if act.get("op") == "move" and act.get("map") == "Map":
+                    used_pool.add(act["pieceId"])
+            actions.extend(adj_plan["actions"])
+            cap_adds.append({
+                "power": power,
+                "capital": cap,
+                "region": reg,
+                "added": adj_plan["added"],
+                "removed": adj_plan["removed"],
+                "actions": adj_plan["actions"],
+            })
+
+    return {
+        "majorAlliances": [{"id": p["id"], "location": str(p.get("location") or "?")} for p in major_allies],
+        "piracyMarkers": [{"id": p["id"], "location": str(p.get("location") or "?")} for p in piracy_markers],
+        "deleteIds": del_ids,
+        "capitalAdds": cap_adds,
+        "capitalSkips": cap_skips,
+        "actions": actions,
+    }
