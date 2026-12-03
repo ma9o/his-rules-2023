@@ -1605,6 +1605,23 @@ class TestPyInfraAndSupervisor(unittest.TestCase):
             self.assertEqual(m_sess.call_count, 1)
             self.assertEqual(m_rt.call_count, 1)
             m_tmux.assert_called_once_with("send-keys", "-t", "test:2.3", "Enter")
+            # Retry suppressed within 15s cooldown
+            sup.tick()
+            self.assertEqual(m_tmux.call_count, 1)
+
+        # Below 8s threshold does not trigger dropped-Enter recovery
+        sup2 = chat_watcher.SessionSupervisor(cfg, self.cfg_path, lambda t, p: sent.append((t, p)))
+        his_infra.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "activePower": "France",
+            "activeSince": time.time() - 5.0,
+            "barriers": {},
+        })
+        with mock.patch("chat_watcher.extract_pane_prompt_draft", return_value="[REACT ESCALATION]"), \
+             mock.patch("chat_watcher.run_tmux") as m_tmux2:
+            sup2.tick()
+            m_tmux2.assert_not_called()
 
     def test_run_tmux_queues_and_bridge_common_facade(self):
         with mock.patch("his_cli.infra.tmux.subprocess.run") as mock_sub:
