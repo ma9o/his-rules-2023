@@ -8,11 +8,12 @@ by modular command handlers under `his_cli/commands/`:
                    refo, interceptors, path, reach, spring-targets, card,
                    discards, table [leaders], debaters, pool, piece, dialogs,
                    meta, screenshot, vp-audit, winter-check, audit-cards
-  - Actions:       play, deploy, march, sail, build, intercept, avoid, retreat, battle,
-                   assault, piracy, adjust/recruit, capture-key, flip, command,
-                   move, spawn, delete, prop, roll, chat, button, diplo-mark,
-                   activate-minor, draw, track, debate, debater, chateau,
-                   pregnancy, sort-stacks/tidy/sort
+  - Military:      march, sail, deploy, build, intercept, avoid, retreat, battle,
+                   assault, piracy, adjust/recruit
+  - Actions:       play, draw, capture-key, flip, diplo-mark, activate-minor,
+                   track, sort-stacks/tidy/sort, debate, debater, chateau,
+                   pregnancy, command, move, spawn, delete, prop, roll, chat,
+                   button
   - GM tools:      deal, deal-turn, transfer-random, purge-diplomacy, deck,
                    winter-cleanup, new-world [--launch|--riches], turn,
                    turn-advance, undo, save, load
@@ -39,6 +40,7 @@ from his_cli.commands import (  # noqa: E402
     build_destination_payload,
     register_action_subcommands,
     register_gm_subcommands,
+    register_military_subcommands,
     register_orchestration_subcommands,
     register_query_subcommands,
     resolve_base_url,
@@ -90,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[common_sub], **kwargs)
 
     register_query_subcommands(add_sub)
+    register_military_subcommands(add_sub)
     register_action_subcommands(add_sub)
     register_gm_subcommands(add_sub)
     register_orchestration_subcommands(add_sub)

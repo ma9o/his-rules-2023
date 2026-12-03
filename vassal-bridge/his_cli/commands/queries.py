@@ -17,7 +17,6 @@ from his_cli.domain import (
     POWERS,
     DiplomacyState,
     analyze_refo_space,
-    build_space_lookup,
     card_meta_index,
     check_winter_violations,
     compute_all_forces,
@@ -39,6 +38,7 @@ from his_cli.domain import (
     format_all_forces_lines,
     format_leader_badge,
     format_validation_lines,
+    get_space_lookup,
     infer_piece_owner,
     is_schmalkaldic_active,
     load_cards_json,
@@ -60,9 +60,9 @@ from his_cli.infra import (
     norm_key,
     normalize_power,
     normalize_role,
-    parse_dice_results,
     record_impulse_cp,
     repo_root,
+    roll_vassal_dice,
     split_csv_args,
     update_impulse_runtime,
 )
@@ -859,7 +859,7 @@ def cmd_space(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
     decoded, sea_pieces = decode_spaces(live_map, map_json)
-    space_idx, sea_idx = build_space_lookup(map_json)
+    space_idx, sea_idx = get_space_lookup()
 
     selected_spaces: List[str] = []
     selected_seas: List[str] = []
@@ -962,7 +962,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
     live_map = state["maps"]["Map"]
     decoded, _ = decode_spaces(live_map, map_json)
-    space_idx, _ = build_space_lookup(map_json)
+    space_idx, _ = get_space_lookup()
 
     rulers = extract_rulers(state["maps"].get("Power Cards"))
     english_ruler = rulers.get("England", "Henry VIII")
@@ -1128,11 +1128,9 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     d_att: List[int] = []
     d_def: List[int] = []
     if att_dice > 0:
-        r_att = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": att_side, "count": att_dice, "label": f"{lbl} — {att_side}"})
-        d_att = parse_dice_results(r_att.get("newLogLines") or [])
+        d_att = roll_vassal_dice(ctx.base_url, count=att_dice, actor=att_side, label=f"{lbl} — {att_side}")["dice"]
     if def_dice > 0:
-        r_def = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": def_side, "count": def_dice, "label": f"{lbl} — {def_side}"})
-        d_def = parse_dice_results(r_def.get("newLogLines") or [])
+        d_def = roll_vassal_dice(ctx.base_url, count=def_dice, actor=def_side, label=f"{lbl} — {def_side}")["dice"]
 
     hi_att = max(d_att) if d_att else 0
     hi_def = max(d_def) if d_def else 0
@@ -1235,7 +1233,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
 def cmd_interceptors(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
-    space_idx, sea_idx = build_space_lookup(map_json)
+    space_idx, sea_idx = get_space_lookup()
     sp_name, sea_name = resolve_space_name(args.dest, space_idx, sea_idx)
 
     if sea_name:
@@ -1300,7 +1298,7 @@ def cmd_path(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
     decoded, sea_pieces = decode_spaces(live_map, map_json)
-    space_idx, _sea_idx = build_space_lookup(map_json)
+    space_idx, _sea_idx = get_space_lookup()
 
     src, _ = resolve_space_name(args.origin, space_idx)
     dst, _ = resolve_space_name(args.dest, space_idx)
@@ -1353,7 +1351,7 @@ def cmd_reach(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
     decoded, _ = decode_spaces(live_map, map_json)
-    sp_idx, _ = build_space_lookup(map_json)
+    sp_idx, _ = get_space_lookup()
     origin, _ = resolve_space_name(args.space, sp_idx)
     if not origin:
         print(f"ERROR: Unknown space '{args.space}'.", file=sys.stderr)

@@ -12,12 +12,12 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from his_cli.domain import (
-    build_space_lookup,
     check_pass_legality,
     compute_battle_react_facts,
     compute_move_reactors,
     compute_piracy_info,
     extract_rulers,
+    get_space_lookup,
     load_map_json,
     resolve_space_name,
 )
@@ -1092,7 +1092,7 @@ def check_reactions(
             )
             if code == 200 and live_map.get("ok"):
                 live_map_checked = True
-                sp_idx, sea_idx = build_space_lookup(map_json)
+                sp_idx, sea_idx = get_space_lookup()
                 land_triggers = ("move", "assault", "field_battle_step1", "field_battle_combat")
                 naval_triggers = ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid")
 

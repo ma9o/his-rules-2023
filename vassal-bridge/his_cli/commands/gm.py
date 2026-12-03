@@ -15,7 +15,6 @@ from his_cli.domain import (
     compute_turn_draw_counts,
     evaluate_raider_roll,
     evaluate_riches_roll,
-    format_validation_lines,
     load_map_json,
     load_tables_json,
     make_validation,
@@ -30,14 +29,23 @@ from his_cli.infra import (
     norm_key,
     normalize_power,
     normalize_role,
-    parse_dice_results,
     record_impulse_cp,
+    roll_vassal_dice,
     split_csv_args,
     transition_runtime_phase,
     update_impulse_runtime,
 )
 
-from .context import CliContext, SubparserAdder, resolve_actor, resolve_checkpoint_path, run_debater_turn_setup
+from .context import (
+    CliContext,
+    SubparserAdder,
+    fetch_commands_by_id,
+    format_cp_summary,
+    print_validation_lines,
+    resolve_actor,
+    resolve_checkpoint_path,
+    run_debater_turn_setup,
+)
 from .orchestration import reset_panes
 
 
@@ -471,472 +479,457 @@ def _assign_nw_voyages(
     return assigned_exps, assigned_conqs
 
 
-def cmd_new_world(args: argparse.Namespace, ctx: CliContext) -> int:
-    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
-    commands_by_id: Dict[str, List[str]] = {}
-    try:
-        cmd_map = http_get_json(
-            ctx.base_url,
-            "/api/map",
-            {
-                "name": "Map",
-                "viewer": ctx.viewer,
-                "locations": "Crossing Atlantic,Seville,Corunna",
-                "includeCommands": "true",
-            },
-        )
-        for pc in cmd_map.get("pieces") or []:
-            pid = pc.get("id")
-            if pid:
-                commands_by_id[pid] = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
-    except Exception:
-        pass
+def _new_world_launch(
+    args: argparse.Namespace,
+    ctx: CliContext,
+    state: dict,
+    plan: dict,
+    launch_kind: str,
+) -> int:
+    """Handle Action-Phase `--launch explore|colonize|conquer` New World actions."""
+    if launch_kind not in ("explore", "colonize", "conquer"):
+        print("ERROR: --launch must be one of: explore, colonize, conquer.", file=sys.stderr)
+        return 2
+    pwr = normalize_role(args.power) if getattr(args, "power", None) else resolve_actor(args, ctx)
+    if pwr not in ("Hapsburgs", "England", "France"):
+        print("ERROR: Only Hapsburgs, England, or France can launch New World actions (pass --power).", file=sys.stderr)
+        return 2
+    actor = ctx.caller_role or pwr
+    live_pieces = (state.get("maps") or {}).get("Map", {}).get("pieces") or []
+    spawner = next((p for p in live_pieces if norm_key(str(p.get("basicName") or "")) == "crossing atlantic"), None)
+    adj = {"Hapsburgs": "Hapsburg", "England": "English", "France": "French"}[pwr]
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    action_desc = ""
+    cp_cost = 0
+    op_call: Optional[Tuple[str, dict]] = None
 
-    plan = compute_new_world_plan(state, commands_by_id=commands_by_id)
-    nw_tbl = plan["tables"]
-    has_smallpox = any("smallpox" in m.lower() for m in plan["modifiers"])
-    has_mercator = any("mercator" in m.lower() for m in plan["modifiers"]) or bool(getattr(args, "mercator", False))
-
-    # Action-Phase New World Launch (`--launch explore|colonize|conquer`)
-    launch_kind = (getattr(args, "launch", None) or "").strip().lower()
-    if launch_kind:
-        if launch_kind not in ("explore", "colonize", "conquer"):
-            print("ERROR: --launch must be one of: explore, colonize, conquer.", file=sys.stderr)
-            return 2
-        pwr = normalize_role(args.power) if getattr(args, "power", None) else resolve_actor(args, ctx)
-        if pwr not in ("Hapsburgs", "England", "France"):
-            print("ERROR: Only Hapsburgs, England, or France can launch New World actions (pass --power).", file=sys.stderr)
-            return 2
-        actor = ctx.caller_role or pwr
-        live_pieces = (state.get("maps") or {}).get("Map", {}).get("pieces") or []
-        spawner = next((p for p in live_pieces if norm_key(str(p.get("basicName") or "")) == "crossing atlantic"), None)
-        adj = {"Hapsburgs": "Hapsburg", "England": "English", "France": "French"}[pwr]
-        violations: List[str] = []
-        warnings: List[str] = []
-        notes: List[str] = []
-        action_desc = ""
-        cp_cost = 0
-        op_call: Optional[Tuple[str, dict]] = None
-
-        if launch_kind == "explore":
-            is_cabot = bool(getattr(args, "cabot", False))
-            cp_cost = 0 if (getattr(args, "free", False) or is_cabot or bool(getattr(args, "mercator", False))) else 2
-            avail = plan.get("availableExplorers", {}).get(pwr) or []
-            if not is_cabot and not avail:
-                violations.append(f"Rule 20.2: {pwr} has 0 remaining explorers in pool.")
-            if not is_cabot and any(e["power"] == pwr and not e.get("isCabot") for e in plan["explorations"]):
-                violations.append(f"Rule 20.2: {pwr} already has an Exploration underway in Crossing Atlantic this turn.")
-            if is_cabot:
-                cab = (plan.get("cabotPieces") or {}).get(pwr)
-                if not cab:
-                    print(f"ERROR: Could not find Cabot ({adj}) counter in Corunna.", file=sys.stderr)
-                    return 1
-                op_call = ("/api/pieces/move", {"pieceId": cab["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
-                action_desc = f"Moved {cab['displayName']} ({cab['id']}) -> Crossing Atlantic"
-                notes.append("Sebastian Cabot does not count against 1/turn explore limit")
-            else:
-                start_counts = {"Hapsburgs": 6, "England": 3, "France": 3}
-                already_explored = (
-                    any(normalize_power(str(v)) == pwr for v in plan["claimedDiscoveries"].values())
-                    or len(avail) < start_counts[pwr]
-                )
-                if getattr(args, "charted", False):
-                    is_uncharted = False
-                elif getattr(args, "uncharted", False):
-                    is_uncharted = True
-                else:
-                    is_uncharted = not already_explored
-                if not spawner:
-                    print("ERROR: Could not find 'Crossing Atlantic' spawner piece on Map.", file=sys.stderr)
-                    return 1
-                cmd_name = f"{adj} Exploration ({'Uncharted' if is_uncharted else 'Charted'})"
-                op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": cmd_name, "actor": actor})
-                action_desc = f"Placed {cmd_name} in Crossing Atlantic (spawner {spawner['id']})"
-                notes.append(f"{'Uncharted (-1)' if is_uncharted else 'Charts Available (0)'} | {len(avail)} explorer(s) in pool")
-
-        elif launch_kind == "conquer":
-            cp_cost = 0 if (getattr(args, "free", False) or bool(getattr(args, "smallpox", False))) else 4
-            avail = plan.get("availableConquistadors", {}).get(pwr) or []
-            if not avail:
-                violations.append(f"Rule 20.3: {pwr} has 0 remaining conquistadors/conquest counters in pool.")
-            if any(c["power"] == pwr for c in plan["conquests"]):
-                violations.append(f"Rule 20.3: {pwr} already has a Conquest underway in Crossing Atlantic this turn.")
-            if pwr == "Hapsburgs":
-                if not spawner:
-                    print("ERROR: Could not find 'Crossing Atlantic' spawner piece on Map.", file=sys.stderr)
-                    return 1
-                op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": "Hapsburg Conquest", "actor": actor})
-                action_desc = f"Placed Hapsburg Conquest in Crossing Atlantic (spawner {spawner['id']})"
-            else:
-                if not avail:
-                    print(f"ERROR: No available {adj} Conquest counter in Corunna.", file=sys.stderr)
-                    return 1
-                pick = avail[0]
-                op_call = ("/api/pieces/move", {"pieceId": pick["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
-                action_desc = f"Moved {pick['displayName']} ({pick['id']}) -> Crossing Atlantic"
-            notes.append(f"{len(avail)} conquest counter(s)/conquistador(s) available")
-
-        else:  # colonize
-            cp_cost = 0 if getattr(args, "free", False) else (2 if pwr == "Hapsburgs" else 3)
-            colony_names = {
-                "Hapsburgs": ("puerto rico", "hispaniola", "cuba"),
-                "England": ("roanoke", "jamestown"),
-                "France": ("montreal", "charlesbourg"),
-            }[pwr]
-            col_cap = 3 if pwr == "Hapsburgs" else 2
-            pool_cols = [
-                p for p in live_pieces
-                if str(p.get("location") or "") in ("Seville", "Corunna")
-                and norm_key(str(p.get("basicName") or "")) in colony_names
-            ]
-            crossing_cols = [
-                p for p in live_pieces
-                if (str(p.get("zone") or "") == "Crossing Atlantic" or str(p.get("location") or "") == "Crossing Atlantic")
-                and norm_key(str(p.get("basicName") or "")) in colony_names
-            ]
-            active_cols = [c for c in plan["colonies"] if norm_key(c["basicName"]) in colony_names]
-            if crossing_cols:
-                violations.append(f"Rule 20.1: {pwr} already launched a Colony this turn ({crossing_cols[0].get('name')}).")
-            if len(active_cols) + len(crossing_cols) >= col_cap:
-                violations.append(f"Rule 20.1: {pwr} is already at maximum colony limit ({col_cap}).")
-            if not pool_cols:
-                print(f"ERROR: No available {pwr} colony markers remaining in Seville/Corunna.", file=sys.stderr)
+    if launch_kind == "explore":
+        is_cabot = bool(getattr(args, "cabot", False))
+        cp_cost = 0 if (getattr(args, "free", False) or is_cabot or bool(getattr(args, "mercator", False))) else 2
+        avail = plan.get("availableExplorers", {}).get(pwr) or []
+        if not is_cabot and not avail:
+            violations.append(f"Rule 20.2: {pwr} has 0 remaining explorers in pool.")
+        if not is_cabot and any(e["power"] == pwr and not e.get("isCabot") for e in plan["explorations"]):
+            violations.append(f"Rule 20.2: {pwr} already has an Exploration underway in Crossing Atlantic this turn.")
+        if is_cabot:
+            cab = (plan.get("cabotPieces") or {}).get(pwr)
+            if not cab:
+                print(f"ERROR: Could not find Cabot ({adj}) counter in Corunna.", file=sys.stderr)
                 return 1
-            pick_col = pool_cols[0]
-            op_call = ("/api/pieces/move", {"pieceId": pick_col["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
-            action_desc = f"Moved Colony '{pick_col.get('name')}' ({pick_col['id']}) -> Crossing Atlantic"
-            notes.append(f"{len(active_cols) + 1}/{col_cap} colonies")
-
-        if getattr(args, "dry_run", False):
-            val = make_validation(violations, warnings, notes)
-            if ctx.as_json:
-                print(json.dumps({"dryRun": True, "launch": launch_kind, "power": pwr, "cpCost": cp_cost, "action": action_desc, "validation": val}, indent=2))
+            op_call = ("/api/pieces/move", {"pieceId": cab["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
+            action_desc = f"Moved {cab['displayName']} ({cab['id']}) -> Crossing Atlantic"
+            notes.append("Sebastian Cabot does not count against 1/turn explore limit")
+        else:
+            start_counts = {"Hapsburgs": 6, "England": 3, "France": 3}
+            already_explored = (
+                any(normalize_power(str(v)) == pwr for v in plan["claimedDiscoveries"].values())
+                or len(avail) < start_counts[pwr]
+            )
+            if getattr(args, "charted", False):
+                is_uncharted = False
+            elif getattr(args, "uncharted", False):
+                is_uncharted = True
             else:
-                print(f"[DRY-RUN] New World Launch ({launch_kind.upper()}) for {pwr} ({cp_cost} CP): {action_desc}")
-                for ln in format_validation_lines(val):
-                    print(ln)
-            return 0
+                is_uncharted = not already_explored
+            if not spawner:
+                print("ERROR: Could not find 'Crossing Atlantic' spawner piece on Map.", file=sys.stderr)
+                return 1
+            cmd_name = f"{adj} Exploration ({'Uncharted' if is_uncharted else 'Charted'})"
+            op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": cmd_name, "actor": actor})
+            action_desc = f"Placed {cmd_name} in Crossing Atlantic (spawner {spawner['id']})"
+            notes.append(f"{'Uncharted (-1)' if is_uncharted else 'Charts Available (0)'} | {len(avail)} explorer(s) in pool")
 
-        assert op_call is not None
-        http_post_json(ctx.base_url, op_call[0], op_call[1])
-        cp_summary = ""
-        if cp_cost > 0:
-            upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, pwr, cp_cost))
-            if upd:
-                imp, cp_warn = upd
-                if imp.get("cpBudget") is not None:
-                    cp_summary = f" | Impulse CP: {imp['cpSpent']}/{imp['cpBudget']} ({imp['cpBudget'] - imp['cpSpent']} left)"
-                if cp_warn:
-                    violations.append(cp_warn)
+    elif launch_kind == "conquer":
+        cp_cost = 0 if (getattr(args, "free", False) or bool(getattr(args, "smallpox", False))) else 4
+        avail = plan.get("availableConquistadors", {}).get(pwr) or []
+        if not avail:
+            violations.append(f"Rule 20.3: {pwr} has 0 remaining conquistadors/conquest counters in pool.")
+        if any(c["power"] == pwr for c in plan["conquests"]):
+            violations.append(f"Rule 20.3: {pwr} already has a Conquest underway in Crossing Atlantic this turn.")
+        if pwr == "Hapsburgs":
+            if not spawner:
+                print("ERROR: Could not find 'Crossing Atlantic' spawner piece on Map.", file=sys.stderr)
+                return 1
+            op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": "Hapsburg Conquest", "actor": actor})
+            action_desc = f"Placed Hapsburg Conquest in Crossing Atlantic (spawner {spawner['id']})"
+        else:
+            if not avail:
+                print(f"ERROR: No available {adj} Conquest counter in Corunna.", file=sys.stderr)
+                return 1
+            pick = avail[0]
+            op_call = ("/api/pieces/move", {"pieceId": pick["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
+            action_desc = f"Moved {pick['displayName']} ({pick['id']}) -> Crossing Atlantic"
+        notes.append(f"{len(avail)} conquest counter(s)/conquistador(s) available")
+
+    else:  # colonize
+        cp_cost = 0 if getattr(args, "free", False) else (2 if pwr == "Hapsburgs" else 3)
+        colony_names = {
+            "Hapsburgs": ("puerto rico", "hispaniola", "cuba"),
+            "England": ("roanoke", "jamestown"),
+            "France": ("montreal", "charlesbourg"),
+        }[pwr]
+        col_cap = 3 if pwr == "Hapsburgs" else 2
+        pool_cols = [
+            p for p in live_pieces
+            if str(p.get("location") or "") in ("Seville", "Corunna")
+            and norm_key(str(p.get("basicName") or "")) in colony_names
+        ]
+        crossing_cols = [
+            p for p in live_pieces
+            if (str(p.get("zone") or "") == "Crossing Atlantic" or str(p.get("location") or "") == "Crossing Atlantic")
+            and norm_key(str(p.get("basicName") or "")) in colony_names
+        ]
+        active_cols = [c for c in plan["colonies"] if norm_key(c["basicName"]) in colony_names]
+        if crossing_cols:
+            violations.append(f"Rule 20.1: {pwr} already launched a Colony this turn ({crossing_cols[0].get('name')}).")
+        if len(active_cols) + len(crossing_cols) >= col_cap:
+            violations.append(f"Rule 20.1: {pwr} is already at maximum colony limit ({col_cap}).")
+        if not pool_cols:
+            print(f"ERROR: No available {pwr} colony markers remaining in Seville/Corunna.", file=sys.stderr)
+            return 1
+        pick_col = pool_cols[0]
+        op_call = ("/api/pieces/move", {"pieceId": pick_col["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
+        action_desc = f"Moved Colony '{pick_col.get('name')}' ({pick_col['id']}) -> Crossing Atlantic"
+        notes.append(f"{len(active_cols) + 1}/{col_cap} colonies")
+
+    if getattr(args, "dry_run", False):
         val = make_validation(violations, warnings, notes)
         if ctx.as_json:
-            print(json.dumps({"launch": launch_kind, "power": pwr, "cpCost": cp_cost, "action": action_desc, "validation": val}, indent=2))
-            return 0
-        print(f"Launched {pwr} {launch_kind.upper()} ({cp_cost} CP){cp_summary}: {action_desc}")
-        for ln in format_validation_lines(val):
-            print(ln)
+            print(json.dumps({"dryRun": True, "launch": launch_kind, "power": pwr, "cpCost": cp_cost, "action": action_desc, "validation": val}, indent=2))
+        else:
+            print(f"[DRY-RUN] New World Launch ({launch_kind.upper()}) for {pwr} ({cp_cost} CP): {action_desc}")
+            print_validation_lines(val)
         return 0
 
-    # Phase 2 Card Draw New World Riches (`--riches [--apply]`)
-    if getattr(args, "riches", False):
-        riches_cmds: Dict[str, List[str]] = dict(commands_by_id)
-        try:
-            rc_map = http_get_json(
+    assert op_call is not None
+    http_post_json(ctx.base_url, op_call[0], op_call[1])
+    cp_summary = ""
+    if cp_cost > 0:
+        upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, pwr, cp_cost))
+        if upd:
+            imp, cp_warn = upd
+            cp_summary = format_cp_summary(imp)
+            if cp_warn:
+                violations.append(cp_warn)
+    val = make_validation(violations, warnings, notes)
+    if ctx.as_json:
+        print(json.dumps({"launch": launch_kind, "power": pwr, "cpCost": cp_cost, "action": action_desc, "validation": val}, indent=2))
+        return 0
+    print(f"Launched {pwr} {launch_kind.upper()} ({cp_cost} CP){cp_summary}: {action_desc}")
+    print_validation_lines(val)
+    return 0
+
+
+def _new_world_riches(
+    args: argparse.Namespace,
+    ctx: CliContext,
+    state: dict,
+    commands_by_id: Dict[str, List[str]],
+    nw_tbl: dict,
+) -> int:
+    """Handle Phase 2 Card Draw `--riches [--apply]` New World Riches + Raider rolls."""
+    riches_cmds: Dict[str, List[str]] = dict(commands_by_id)
+    riches_cmds.update(
+        fetch_commands_by_id(ctx.base_url, "Map", ctx.viewer, locations="New World Conquests,Colonies")
+    )
+    rplan = compute_new_world_riches_plan(state, commands_by_id=riches_cmds)
+    rolls_out: List[dict] = []
+    active_raiders = list(rplan["raiders"])
+    galleon_set = set(rplan["galleons"])
+    plant_set = set(rplan["plantations"])
+    gov_set = set(rplan["colonialGovernors"])
+    up_set = set(rplan["nativeUprisings"])
+
+    for ent in rplan["entries"]:
+        pwr = ent["power"]
+        mod = int(args.mod) + (1 if (ent["isColony"] and pwr in plant_set) else 0)
+        if pwr in up_set:
+            ev = {"raw": "Elim (Native Uprising)", "card": False, "depleted": False, "eliminated": True, "note": "Native Uprising exception -> Elim"}
+            dice: List[int] = []
+            total = 0
+        elif pwr in gov_set:
+            ev = {"raw": "Card (Colonial Governor)", "card": True, "depleted": False, "eliminated": False, "note": "Colonial Governor exception -> Card"}
+            dice = []
+            total = 0
+        else:
+            dice = roll_vassal_dice(
                 ctx.base_url,
-                "/api/map",
-                {"name": "Map", "viewer": ctx.viewer, "locations": "New World Conquests,Colonies", "includeCommands": "true"},
-            )
-            for pc in rc_map.get("pieces") or []:
-                pid = pc.get("id")
-                if pid:
-                    riches_cmds[pid] = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
-        except Exception:
-            pass
-        rplan = compute_new_world_riches_plan(state, commands_by_id=riches_cmds)
-        rolls_out: List[dict] = []
-        active_raiders = list(rplan["raiders"])
-        galleon_set = set(rplan["galleons"])
-        plant_set = set(rplan["plantations"])
-        gov_set = set(rplan["colonialGovernors"])
-        up_set = set(rplan["nativeUprisings"])
+                count=2,
+                actor=pwr if pwr in MAJOR_POWERS else "GM",
+                label=f"New World Riches — {pwr} ({ent['name']})",
+            )["dice"]
+            total = sum(dice[:2]) + mod
+            ev = evaluate_riches_roll(ent["column"], total, has_galleons=(pwr in galleon_set), tables={"newWorld": nw_tbl})
 
-        for ent in rplan["entries"]:
-            pwr = ent["power"]
-            mod = int(args.mod) + (1 if (ent["isColony"] and pwr in plant_set) else 0)
-            if pwr in up_set:
-                ev = {"raw": "Elim (Native Uprising)", "card": False, "depleted": False, "eliminated": True, "note": "Native Uprising exception -> Elim"}
-                dice: List[int] = []
-                total = 0
-            elif pwr in gov_set:
-                ev = {"raw": "Card (Colonial Governor)", "card": True, "depleted": False, "eliminated": False, "note": "Colonial Governor exception -> Card"}
-                dice = []
-                total = 0
-            else:
-                r = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Riches — {pwr} ({ent['name']})"})
-                dice = parse_dice_results(r.get("newLogLines") or [])
-                total = sum(dice[:2]) + mod
-                ev = evaluate_riches_roll(ent["column"], total, has_galleons=(pwr in galleon_set), tables={"newWorld": nw_tbl})
+        dep_cmd = next((c for c in ent["commands"] if "deplet" in c.lower()), "Depleted" if not ent["isColony"] else None)
+        applied_cmd: Optional[str] = None
+        if getattr(args, "apply", False) and (ev["depleted"] or (ev["eliminated"] and not ent["isColony"])) and dep_cmd:
+            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": ent["id"], "command": dep_cmd, "actor": "GM"})
+            applied_cmd = dep_cmd
 
-            dep_cmd = next((c for c in ent["commands"] if "deplet" in c.lower()), "Depleted" if not ent["isColony"] else None)
-            applied_cmd: Optional[str] = None
-            if getattr(args, "apply", False) and (ev["depleted"] or (ev["eliminated"] and not ent["isColony"])) and dep_cmd:
-                http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": ent["id"], "command": dep_cmd, "actor": "GM"})
-                applied_cmd = dep_cmd
-
-            raider_results: List[dict] = []
-            card_recipient = pwr if ev["card"] else None
-            if ev["card"] and pwr == "Hapsburgs" and active_raiders:
-                surviving_raiders: List[dict] = []
-                stolen = False
-                for rd in active_raiders:
-                    if stolen:
-                        surviving_raiders.append(rd)
-                        continue
-                    rr = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": rd["power"] if rd["power"] in MAJOR_POWERS else "GM", "count": 1, "label": f"Raider ({rd['power']}) vs Hapsburg {ent['name']}"})
-                    rdice = parse_dice_results(rr.get("newLogLines") or [])
-                    dval = rdice[0] if rdice else 3
-                    rev = evaluate_raider_roll(dval, has_galleons=("Hapsburgs" in galleon_set))
-                    raider_results.append({"raider": rd["power"], "id": rd["id"], "die": dval, **rev})
-                    if rev["stolen"]:
-                        card_recipient = rd["power"]
-                        stolen = True
-                    if not rev["eliminated"]:
-                        surviving_raiders.append(rd)
-                active_raiders = surviving_raiders
-
-            rolls_out.append({
-                "entry": ent,
-                "dice": dice[:2],
-                "mod": mod,
-                "total": total,
-                "eval": ev,
-                "cardRecipient": card_recipient,
-                "depCmd": dep_cmd,
-                "appliedCmd": applied_cmd,
-                "raiders": raider_results,
-            })
-
-        if ctx.as_json:
-            print(json.dumps({**rplan, "tables": None, "results": rolls_out}, indent=2))
-            return 0
-        print("=== Phase 2: New World Riches (Rule 20.4) ===")
-        if not rolls_out:
-            print("  No active Colonies or Conquests on New World display.")
-            return 0
-        for ro in rolls_out:
-            ent = ro["entry"]
-            ev = ro["eval"]
-            roll_s = f"2d6={ro['dice']} + mod({ro['mod']:+d}) = {ro['total']}" if ro["dice"] else "(exception override)"
-            print(f"  [{ent['column']}] {ent['power']} {ent['name']} (id={ent['id']}): {roll_s} -> {ev['raw']} ({ev['note']})")
-            for rd in ro["raiders"]:
-                print(f"    Raider ({rd['raider']}, id={rd['id']}): 1d6=[{rd['die']}] -> {rd['note']}")
-            if ro["cardRecipient"]:
-                print(f"    Card draw: `./his draw 1 --to {ro['cardRecipient']}`")
-            if ro["appliedCmd"]:
-                print(f"    Applied:   `{ro['appliedCmd']}` on {ent['id']}")
-            elif (ev["depleted"] or ev["eliminated"]) and ro["depCmd"]:
-                print(f"    Apply:     `./his command {ent['id']} \"{ro['depCmd']}\"`")
-        return 0
-
-    circ_spec = getattr(args, "circumnavigate", None)
-    if circ_spec:
-        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: transition_runtime_phase(rt, "newworld"))
-        if "=" in circ_spec:
-            raw_p, raw_nm = circ_spec.split("=", 1)
-            pwr = normalize_power(raw_p.strip()) or raw_p.strip()
-            exp_name = raw_nm.strip()
-        else:
-            pwr = ""
-            exp_name = circ_spec.strip()
-        piece_obj = next(
-            (
-                c
-                for c in (plan.get("explorerPieces") or [])
-                if norm_key(c["name"]) == norm_key(exp_name) and (not pwr or c["power"] == pwr)
-            ),
-            None,
-        )
-        if piece_obj:
-            pwr = piece_obj["power"]
-            exp_name = piece_obj["name"]
-            rating = int(piece_obj["rating"])
-            piece_id = piece_obj["id"]
-            piece_cmds = list(piece_obj.get("commands") or [])
-            if not piece_cmds and piece_id:
-                try:
-                    detail = http_get_json(ctx.base_url, "/api/piece", {"id": piece_id, "viewer": ctx.viewer})
-                    piece_cmds = [str(c.get("name") or "") for c in ((detail.get("piece") or detail).get("commands") or []) if c.get("name")]
-                except Exception:
-                    pass
-        else:
-            rating = 0
-            piece_id = None
-            piece_cmds = []
-            for mp, tbl_e in (nw_tbl.get("explorers") or {}).items():
-                if pwr and mp != pwr:
+        raider_results: List[dict] = []
+        card_recipient = pwr if ev["card"] else None
+        if ev["card"] and pwr == "Hapsburgs" and active_raiders:
+            surviving_raiders: List[dict] = []
+            stolen = False
+            for rd in active_raiders:
+                if stolen:
+                    surviving_raiders.append(rd)
                     continue
-                for k, v in tbl_e.items():
-                    if norm_key(k) == norm_key(exp_name):
-                        pwr = mp
-                        exp_name = k
-                        rating = int(v)
-                        break
+                rdice = roll_vassal_dice(
+                    ctx.base_url,
+                    count=1,
+                    actor=rd["power"] if rd["power"] in MAJOR_POWERS else "GM",
+                    label=f"Raider ({rd['power']}) vs Hapsburg {ent['name']}",
+                )["dice"]
+                dval = rdice[0] if rdice else 3
+                rev = evaluate_raider_roll(dval, has_galleons=("Hapsburgs" in galleon_set))
+                raider_results.append({"raider": rd["power"], "id": rd["id"], "die": dval, **rev})
+                if rev["stolen"]:
+                    card_recipient = rd["power"]
+                    stolen = True
+                if not rev["eliminated"]:
+                    surviving_raiders.append(rd)
+            active_raiders = surviving_raiders
 
-        mod = int(args.mod) + (2 if has_mercator else 0)
-        r = http_post_json(
+        rolls_out.append({
+            "entry": ent,
+            "dice": dice[:2],
+            "mod": mod,
+            "total": total,
+            "eval": ev,
+            "cardRecipient": card_recipient,
+            "depCmd": dep_cmd,
+            "appliedCmd": applied_cmd,
+            "raiders": raider_results,
+        })
+
+    if ctx.as_json:
+        print(json.dumps({**rplan, "tables": None, "results": rolls_out}, indent=2))
+        return 0
+    print("=== Phase 2: New World Riches (Rule 20.4) ===")
+    if not rolls_out:
+        print("  No active Colonies or Conquests on New World display.")
+        return 0
+    for ro in rolls_out:
+        ent = ro["entry"]
+        ev = ro["eval"]
+        roll_s = f"2d6={ro['dice']} + mod({ro['mod']:+d}) = {ro['total']}" if ro["dice"] else "(exception override)"
+        print(f"  [{ent['column']}] {ent['power']} {ent['name']} (id={ent['id']}): {roll_s} -> {ev['raw']} ({ev['note']})")
+        for rd in ro["raiders"]:
+            print(f"    Raider ({rd['raider']}, id={rd['id']}): 1d6=[{rd['die']}] -> {rd['note']}")
+        if ro["cardRecipient"]:
+            print(f"    Card draw: `./his draw 1 --to {ro['cardRecipient']}`")
+        if ro["appliedCmd"]:
+            print(f"    Applied:   `{ro['appliedCmd']}` on {ent['id']}")
+        elif (ev["depleted"] or ev["eliminated"]) and ro["depCmd"]:
+            print(f"    Apply:     `./his command {ent['id']} \"{ro['depCmd']}\"`")
+    return 0
+
+
+def _new_world_circumnavigate(
+    args: argparse.Namespace,
+    ctx: CliContext,
+    plan: dict,
+    nw_tbl: dict,
+    circ_spec: str,
+    *,
+    has_mercator: bool,
+) -> int:
+    """Handle `--circumnavigate [Power=]Explorer` roll and command hint."""
+    update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: transition_runtime_phase(rt, "newworld"))
+    if "=" in circ_spec:
+        raw_p, raw_nm = circ_spec.split("=", 1)
+        pwr = normalize_power(raw_p.strip()) or raw_p.strip()
+        exp_name = raw_nm.strip()
+    else:
+        pwr = ""
+        exp_name = circ_spec.strip()
+    piece_obj = next(
+        (
+            c
+            for c in (plan.get("explorerPieces") or [])
+            if norm_key(c["name"]) == norm_key(exp_name) and (not pwr or c["power"] == pwr)
+        ),
+        None,
+    )
+    if piece_obj:
+        pwr = piece_obj["power"]
+        exp_name = piece_obj["name"]
+        rating = int(piece_obj["rating"])
+        piece_id = piece_obj["id"]
+        piece_cmds = list(piece_obj.get("commands") or [])
+        if not piece_cmds and piece_id:
+            try:
+                detail = http_get_json(ctx.base_url, "/api/piece", {"id": piece_id, "viewer": ctx.viewer})
+                piece_cmds = [str(c.get("name") or "") for c in ((detail.get("piece") or detail).get("commands") or []) if c.get("name")]
+            except Exception:
+                pass
+    else:
+        rating = 0
+        piece_id = None
+        piece_cmds = []
+        for mp, tbl_e in (nw_tbl.get("explorers") or {}).items():
+            if pwr and mp != pwr:
+                continue
+            for k, v in tbl_e.items():
+                if norm_key(k) == norm_key(exp_name):
+                    pwr = mp
+                    exp_name = k
+                    rating = int(v)
+                    break
+
+    mod = int(args.mod) + (2 if has_mercator else 0)
+    dice = roll_vassal_dice(
+        ctx.base_url,
+        count=2,
+        actor=pwr if pwr in MAJOR_POWERS else "GM",
+        label=f"Circumnavigation — {pwr or '?'} ({exp_name})",
+    )["dice"]
+    total = sum(dice[:2]) + rating + mod
+    outcome = resolve_new_world_outcome(
+        "circumnavigation",
+        total,
+        set(plan["claimedDiscoveries"].keys()),
+        piece_commands=piece_cmds,
+        tables={"newWorld": nw_tbl},
+    )
+    res = {
+        "type": "circumnavigation",
+        "power": pwr or "?",
+        "leader": exp_name,
+        "pieceId": piece_id,
+        "dice": dice[:2],
+        "rating": rating,
+        "mod": mod,
+        "total": total,
+        "outcome": outcome,
+    }
+    if ctx.as_json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print("=== Circumnavigation Roll (Rule 20.2; never includes -1 Uncharted) ===")
+    print(f"  [CIRCUMNAV] {res['power']} ({exp_name}): 2d6={dice[:2]} + rating({rating:+d}) + mod({mod:+d}) = {total} -> {outcome['summary']}")
+    if piece_id and outcome.get("command"):
+        if outcome["status"] in ("circumnavigated", "circumnavigated_card"):
+            print(f"    Apply: `./his command {piece_id} \"{outcome['command']}\"`")
+        else:
+            print(f"    Apply (only if he did NOT claim Pacific Strait): `./his command {piece_id} \"{outcome['command']}\"`")
+    if outcome.get("drawCard") and pwr in MAJOR_POWERS:
+        print(f"    Spice cargo bonus: `./his draw 1 --to {pwr}`")
+    return 0
+
+
+def _new_world_roll(
+    args: argparse.Namespace,
+    ctx: CliContext,
+    plan: dict,
+    nw_tbl: dict,
+    assigned_exps: List[dict],
+    assigned_conqs: List[dict],
+    *,
+    has_mercator: bool,
+    has_smallpox: bool,
+) -> List[dict]:
+    """Roll native VASSAL 2d6 for assigned Phase 8 Exploration and Conquest voyages."""
+    roll_outputs: List[dict] = []
+    claimed_disc: Set[str] = set(plan["claimedDiscoveries"].keys())
+    claimed_conq: Set[str] = set(plan["claimedConquests"].keys())
+    flipped_uncharted: Set[str] = set()
+
+    for exp in assigned_exps:
+        pwr = exp["power"]
+        mod = int(args.mod)
+        uncharted_applies = bool(exp.get("uncharted")) and (pwr not in flipped_uncharted)
+        if uncharted_applies:
+            mod -= 1
+            flipped_uncharted.add(pwr)
+        if has_mercator:
+            mod += 2
+        rating = int(exp["rating"])
+        leader_lbl = exp["leader"]
+        dice = roll_vassal_dice(
             ctx.base_url,
-            "/api/dice/roll",
-            {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"Circumnavigation — {pwr or '?'} ({exp_name})"},
-        )
-        dice = parse_dice_results(r.get("newLogLines") or [])
+            count=2,
+            actor=pwr if pwr in MAJOR_POWERS else "GM",
+            label=f"New World Exploration — {pwr} ({leader_lbl})",
+        )["dice"]
         total = sum(dice[:2]) + rating + mod
         outcome = resolve_new_world_outcome(
-            "circumnavigation",
+            "exploration",
             total,
-            set(plan["claimedDiscoveries"].keys()),
-            piece_commands=piece_cmds,
+            claimed_disc,
+            piece_commands=exp.get("pieceCommands"),
             tables={"newWorld": nw_tbl},
         )
-        res = {
-            "type": "circumnavigation",
-            "power": pwr or "?",
-            "leader": exp_name,
-            "pieceId": piece_id,
+        if outcome.get("claimedProp"):
+            claimed_disc.add(str(outcome["claimedProp"]))
+        roll_outputs.append({
+            "type": "exploration",
+            "power": pwr,
+            "leader": leader_lbl,
+            "pieceId": exp.get("pieceId"),
+            "markerId": exp.get("id"),
+            "unchartedApplied": uncharted_applies,
+            "chartsCmd": exp.get("chartsCmd"),
             "dice": dice[:2],
             "rating": rating,
             "mod": mod,
             "total": total,
-            "outcome": outcome,
-        }
-        if ctx.as_json:
-            print(json.dumps(res, indent=2))
-            return 0
-        print("=== Circumnavigation Roll (Rule 20.2; never includes -1 Uncharted) ===")
-        print(f"  [CIRCUMNAV] {res['power']} ({exp_name}): 2d6={dice[:2]} + rating({rating:+d}) + mod({mod:+d}) = {total} -> {outcome['summary']}")
-        if piece_id and outcome.get("command"):
-            if outcome["status"] in ("circumnavigated", "circumnavigated_card"):
-                print(f"    Apply: `./his command {piece_id} \"{outcome['command']}\"`")
-            else:
-                print(f"    Apply (only if he did NOT claim Pacific Strait): `./his command {piece_id} \"{outcome['command']}\"`")
-        if outcome.get("drawCard") and pwr in MAJOR_POWERS:
-            print(f"    Spice cargo bonus: `./his draw 1 --to {pwr}`")
-        return 0
+            "outcome": outcome["summary"],
+            "detail": outcome,
+        })
 
-    exp_by_p, exp_bare = _parse_nw_assignments(getattr(args, "explorer", None))
-    conq_by_p, conq_bare = _parse_nw_assignments(getattr(args, "conquistador", None))
-    do_draw = bool(getattr(args, "draw", False))
-    do_roll = bool(args.roll)
-
-    if do_draw or do_roll:
-        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: transition_runtime_phase(rt, "newworld"))
-
-    assigned_exps: List[dict] = []
-    assigned_conqs: List[dict] = []
-    roll_outputs: List[dict] = []
-
-    if do_draw or do_roll:
-        assigned_exps, assigned_conqs = _assign_nw_voyages(
-            plan, exp_by_p, exp_bare, conq_by_p, conq_bare, auto_draw=True
+    for conq in assigned_conqs:
+        pwr = conq["power"]
+        mod = int(args.mod) + (2 if has_smallpox else 0)
+        rating = int(conq["rating"])
+        leader_lbl = conq["leader"]
+        dice = roll_vassal_dice(
+            ctx.base_url,
+            count=2,
+            actor=pwr if pwr in MAJOR_POWERS else "GM",
+            label=f"New World Conquest — {pwr} ({leader_lbl})",
+        )["dice"]
+        total = sum(dice[:2]) + rating + mod
+        outcome = resolve_new_world_outcome(
+            "conquest",
+            total,
+            claimed_conq,
+            piece_commands=conq.get("pieceCommands"),
+            tables={"newWorld": nw_tbl},
         )
+        if outcome.get("claimedProp"):
+            claimed_conq.add(str(outcome["claimedProp"]))
+        roll_outputs.append({
+            "type": "conquest",
+            "power": pwr,
+            "leader": leader_lbl,
+            "pieceId": conq.get("pieceId"),
+            "markerId": conq.get("id"),
+            "dice": dice[:2],
+            "rating": rating,
+            "mod": mod,
+            "total": total,
+            "outcome": outcome["summary"],
+            "detail": outcome,
+        })
 
-    if do_roll:
-        claimed_disc: Set[str] = set(plan["claimedDiscoveries"].keys())
-        claimed_conq: Set[str] = set(plan["claimedConquests"].keys())
-        flipped_uncharted: Set[str] = set()
+    return roll_outputs
 
-        for exp in assigned_exps:
-            pwr = exp["power"]
-            mod = int(args.mod)
-            uncharted_applies = bool(exp.get("uncharted")) and (pwr not in flipped_uncharted)
-            if uncharted_applies:
-                mod -= 1
-                flipped_uncharted.add(pwr)
-            if has_mercator:
-                mod += 2
-            rating = int(exp["rating"])
-            leader_lbl = exp["leader"]
-            r = http_post_json(
-                ctx.base_url,
-                "/api/dice/roll",
-                {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Exploration — {pwr} ({leader_lbl})"},
-            )
-            dice = parse_dice_results(r.get("newLogLines") or [])
-            total = sum(dice[:2]) + rating + mod
-            outcome = resolve_new_world_outcome(
-                "exploration",
-                total,
-                claimed_disc,
-                piece_commands=exp.get("pieceCommands"),
-                tables={"newWorld": nw_tbl},
-            )
-            if outcome.get("claimedProp"):
-                claimed_disc.add(str(outcome["claimedProp"]))
-            roll_outputs.append({
-                "type": "exploration",
-                "power": pwr,
-                "leader": leader_lbl,
-                "pieceId": exp.get("pieceId"),
-                "markerId": exp.get("id"),
-                "unchartedApplied": uncharted_applies,
-                "chartsCmd": exp.get("chartsCmd"),
-                "dice": dice[:2],
-                "rating": rating,
-                "mod": mod,
-                "total": total,
-                "outcome": outcome["summary"],
-                "detail": outcome,
-            })
 
-        for conq in assigned_conqs:
-            pwr = conq["power"]
-            mod = int(args.mod) + (2 if has_smallpox else 0)
-            rating = int(conq["rating"])
-            leader_lbl = conq["leader"]
-            r = http_post_json(
-                ctx.base_url,
-                "/api/dice/roll",
-                {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Conquest — {pwr} ({leader_lbl})"},
-            )
-            dice = parse_dice_results(r.get("newLogLines") or [])
-            total = sum(dice[:2]) + rating + mod
-            outcome = resolve_new_world_outcome(
-                "conquest",
-                total,
-                claimed_conq,
-                piece_commands=conq.get("pieceCommands"),
-                tables={"newWorld": nw_tbl},
-            )
-            if outcome.get("claimedProp"):
-                claimed_conq.add(str(outcome["claimedProp"]))
-            roll_outputs.append({
-                "type": "conquest",
-                "power": pwr,
-                "leader": leader_lbl,
-                "pieceId": conq.get("pieceId"),
-                "markerId": conq.get("id"),
-                "dice": dice[:2],
-                "rating": rating,
-                "mod": mod,
-                "total": total,
-                "outcome": outcome["summary"],
-                "detail": outcome,
-            })
-
-    if ctx.as_json:
-        print(
-            json.dumps(
-                {
-                    **plan,
-                    "tables": None,
-                    "drawnExplorations": assigned_exps if (do_draw or do_roll) else None,
-                    "drawnConquests": assigned_conqs if (do_draw or do_roll) else None,
-                    "rolls": roll_outputs,
-                },
-                indent=2,
-            )
-        )
-        return 0
-
+def _print_new_world_status(
+    plan: dict,
+    assigned_exps: List[dict],
+    assigned_conqs: List[dict],
+    roll_outputs: List[dict],
+    *,
+    do_draw: bool,
+    do_roll: bool,
+) -> None:
+    """Format human-readable Phase 8 New World status, draw order, or voyage roll outputs."""
     print("=== Phase 8: New World Status ===")
     print(
         "  Explorations underway: "
@@ -1017,7 +1010,97 @@ def cmd_new_world(args: argparse.Namespace, ctx: CliContext) -> int:
                 print("    Apply:  No discovery/conquest — explorer/conquistador stays in pool.")
     elif plan["explorations"] or plan["conquests"]:
         print("  Tip: run `./his new-world --draw` to randomly draw & sort voyages, or `--roll` to draw+roll in one step.")
+
+
+def _new_world_status(
+    args: argparse.Namespace,
+    ctx: CliContext,
+    plan: dict,
+    nw_tbl: dict,
+    *,
+    has_mercator: bool,
+    has_smallpox: bool,
+) -> int:
+    """Handle Phase 8 New World status, `--draw`, and `--roll` modes."""
+    exp_by_p, exp_bare = _parse_nw_assignments(getattr(args, "explorer", None))
+    conq_by_p, conq_bare = _parse_nw_assignments(getattr(args, "conquistador", None))
+    do_draw = bool(getattr(args, "draw", False))
+    do_roll = bool(args.roll)
+
+    if do_draw or do_roll:
+        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: transition_runtime_phase(rt, "newworld"))
+
+    assigned_exps: List[dict] = []
+    assigned_conqs: List[dict] = []
+    roll_outputs: List[dict] = []
+
+    if do_draw or do_roll:
+        assigned_exps, assigned_conqs = _assign_nw_voyages(
+            plan, exp_by_p, exp_bare, conq_by_p, conq_bare, auto_draw=True
+        )
+
+    if do_roll:
+        roll_outputs = _new_world_roll(
+            args,
+            ctx,
+            plan,
+            nw_tbl,
+            assigned_exps,
+            assigned_conqs,
+            has_mercator=has_mercator,
+            has_smallpox=has_smallpox,
+        )
+
+    if ctx.as_json:
+        print(
+            json.dumps(
+                {
+                    **plan,
+                    "tables": None,
+                    "drawnExplorations": assigned_exps if (do_draw or do_roll) else None,
+                    "drawnConquests": assigned_conqs if (do_draw or do_roll) else None,
+                    "rolls": roll_outputs,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    _print_new_world_status(
+        plan,
+        assigned_exps,
+        assigned_conqs,
+        roll_outputs,
+        do_draw=do_draw,
+        do_roll=do_roll,
+    )
     return 0
+
+
+def cmd_new_world(args: argparse.Namespace, ctx: CliContext) -> int:
+    """Inspect New World state or execute `--launch`, `--riches`, `--circumnavigate`, `--draw`, or `--roll`."""
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
+    commands_by_id = fetch_commands_by_id(
+        ctx.base_url,
+        "Map",
+        ctx.viewer,
+        locations="Crossing Atlantic,Seville,Corunna",
+    )
+
+    plan = compute_new_world_plan(state, commands_by_id=commands_by_id)
+    nw_tbl = plan["tables"]
+    has_smallpox = any("smallpox" in m.lower() for m in plan["modifiers"])
+    has_mercator = any("mercator" in m.lower() for m in plan["modifiers"]) or bool(getattr(args, "mercator", False))
+
+    launch_kind = (getattr(args, "launch", None) or "").strip().lower()
+    if launch_kind:
+        return _new_world_launch(args, ctx, state, plan, launch_kind)
+    if getattr(args, "riches", False):
+        return _new_world_riches(args, ctx, state, commands_by_id, nw_tbl)
+    circ_spec = getattr(args, "circumnavigate", None)
+    if circ_spec:
+        return _new_world_circumnavigate(args, ctx, plan, nw_tbl, circ_spec, has_mercator=has_mercator)
+    return _new_world_status(args, ctx, plan, nw_tbl, has_mercator=has_mercator, has_smallpox=has_smallpox)
 
 
 # ==================== Turn Control, Undo & Checkpoints ====================

@@ -7,9 +7,18 @@ from dataclasses import dataclass
 import os
 import re
 import time
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from his_cli.domain import card_meta_index, load_tables_json, plan_electorate_deploy
+from his_cli.domain import (
+    card_meta_index,
+    format_validation_lines,
+    get_space_lookup,
+    load_map_json,
+    load_tables_json,
+    plan_electorate_deploy,
+    resolve_space_name,
+    sea_zone_move_payload,
+)
 from his_cli.infra import (
     MAJOR_POWERS,
     diplomacy_remaining_seconds,
@@ -17,6 +26,7 @@ from his_cli.infra import (
     format_duration,
     http_get_json,
     http_post_json,
+    load_runtime,
     load_session,
     norm_key,
     normalize_power,
@@ -377,3 +387,102 @@ def run_debater_turn_setup(
         "entered": [x["name"] for x in enter_list],
         "skippedConditional": skipped_conditional,
     }
+
+
+def build_destination_payload(
+    dest_raw: str,
+    map_arg: Optional[str],
+    is_zone: bool,
+    is_deck: bool = False,
+    allow_shorthands: bool = False,
+) -> Dict[str, Any]:
+    """
+    Build destination fields for `/api/pieces/move` or `/api/pieces/spawn`.
+    Resolves sea zones on `Map` to open-water coordinates via `sea_zone_move_payload()`
+    so fleets never snap to adjacent ports, while letting the bridge's resolveDestination
+    handle exact/accent-insensitive land regions natively.
+    """
+    dest = dest_raw.strip()
+    dest_low = norm_key(dest)
+    if allow_shorthands:
+        if dest_low in ("pool", "forcepool", "force pool", "land/naval units"):
+            return {"map": "Land/Naval Units", "x": 200, "y": 200}
+        if dest_low in ("discard", "discard pile"):
+            return {"deck": "Discard Pile"}
+        if dest_low in ("removed", "removed from game"):
+            return {"deck": "Removed From Game"}
+    if is_deck:
+        return {"deck": dest}
+
+    target_map = map_arg or "Map"
+    if norm_key(target_map) != "map":
+        return {"map": target_map, "zone" if is_zone else "region": dest}
+
+    map_json = load_map_json()
+    space_idx, sea_idx = get_space_lookup()
+    if is_zone:
+        if dest_low in sea_idx:
+            return sea_zone_move_payload(sea_idx[dest_low], map_json)
+        _, sea_name = resolve_space_name(dest, {}, sea_idx)
+        if sea_name:
+            return sea_zone_move_payload(sea_name, map_json)
+        return {"map": "Map", "zone": dest}
+
+    if dest_low in space_idx:
+        return {"map": "Map", "region": dest}
+    if dest_low in sea_idx:
+        return sea_zone_move_payload(sea_idx[dest_low], map_json)
+    sp_name, sea_name = resolve_space_name(dest, space_idx, sea_idx)
+    if sp_name:
+        return {"map": "Map", "region": sp_name}
+    if sea_name:
+        return sea_zone_move_payload(sea_name, map_json)
+    return {"map": "Map", "region": dest}
+
+
+def fetch_commands_by_id(
+    base_url: str,
+    map_name: str,
+    viewer: str,
+    *,
+    locations: Optional[str] = None,
+) -> Dict[str, List[str]]:
+    """Best-effort fetch of piece right-click commands from `/api/map` keyed by piece ID."""
+    params: Dict[str, Any] = {"name": map_name, "viewer": viewer, "includeCommands": "true"}
+    if locations:
+        params["locations"] = locations
+    commands_by_id: Dict[str, List[str]] = {}
+    try:
+        cmd_map = http_get_json(base_url, "/api/map", params)
+        for pc in cmd_map.get("pieces") or []:
+            pid = pc.get("id")
+            if pid:
+                commands_by_id[pid] = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
+    except Exception:
+        pass
+    return commands_by_id
+
+
+def load_runtime_optional(ctx: CliContext, *, ignore_errors: bool = False) -> Optional[dict]:
+    """Load session runtime dict when configured, optionally suppressing read errors."""
+    if not (ctx.session_path and ctx.session):
+        return None
+    if not ignore_errors:
+        return load_runtime(ctx.session_path, ctx.session)
+    try:
+        return load_runtime(ctx.session_path, ctx.session)
+    except Exception:
+        return None
+
+
+def format_cp_summary(imp: dict) -> str:
+    """Format the inline impulse CP ledger suffix when a card CP budget is active."""
+    if imp.get("cpBudget") is None:
+        return ""
+    return f" | Impulse CP: {imp['cpSpent']}/{imp['cpBudget']} ({imp['cpBudget'] - imp['cpSpent']} left)"
+
+
+def print_validation_lines(val: dict) -> None:
+    """Print formatted post-hoc validation lines for a command."""
+    for ln in format_validation_lines(val):
+        print(ln)

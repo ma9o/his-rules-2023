@@ -31,6 +31,8 @@ import board
 import bridge_common
 import chat_watcher
 import his
+import his_cli.commands as his_commands
+import his_cli.commands.gm as gm_cmds
 import his_cli.commands.orchestration as orchestration
 import his_cli.infra as his_infra
 
@@ -3068,6 +3070,138 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertTrue(os.path.isfile(agents_path))
         self.assertTrue(os.path.isfile(cli_doc_path))
         self.assertLess(os.path.getsize(agents_path), 20000)
+
+
+class TestWave2PyCliConsolidation(unittest.TestCase):
+    """Regression tests for Wave 2 `his_cli/commands/` consolidation (military split, roll_vassal_dice, new-world)."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "claude", "Ottoman": "claude", "England": "agy", "France": "agy", "Papacy": "claude", "Protestant": "agy"},
+        }
+        bridge_common.atomic_write_json(self.cfg_path, self.session)
+        bridge_common.save_runtime_atomic(self.cfg_path, {"diplomacyOpen": False, "phase": "action", "barriers": {}})
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_military_subcommands_register_and_reexports_preserved(self):
+        import argparse
+
+        parser = his.build_parser()
+        sub_action = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        choices = sub_action.choices
+
+        military_cmds = (
+            "march", "sail", "deploy", "build", "intercept", "avoid",
+            "retreat", "battle", "assault", "piracy", "adjust", "recruit",
+        )
+        action_cmds = (
+            "play", "draw", "capture-key", "flip", "diplo-mark", "activate-minor",
+            "track", "sort-stacks", "tidy", "sort", "command", "move", "spawn",
+            "delete", "prop", "roll", "chat", "button", "debate", "debater",
+            "chateau", "pregnancy",
+        )
+        for name in military_cmds:
+            self.assertIn(name, choices)
+            self.assertEqual(choices[name].get_default("func").__module__, "his_cli.commands.military")
+        for name in action_cmds:
+            self.assertIn(name, choices)
+            self.assertEqual(choices[name].get_default("func").__module__, "his_cli.commands.actions")
+
+        self.assertIn("register_military_subcommands", his_commands.__all__)
+        self.assertEqual(len(his_commands.__all__), len(set(his_commands.__all__)))
+        self.assertEqual(len(his.__all__), len(set(his.__all__)))
+        self.assertIs(his.build_destination_payload, his_commands.build_destination_payload)
+        self.assertIs(his.build_destination_payload, his_commands.context.build_destination_payload)
+        self.assertIs(his.build_destination_payload, his_commands.actions.build_destination_payload)
+        self.assertIs(his.parse_dice_results, his_infra.parse_dice_results)
+
+        for mod in ("context", "queries", "military", "actions", "gm", "orchestration"):
+            proc = subprocess.run(
+                [sys.executable, "-c", f"import sys; sys.path.insert(0, {_SCRIPT_DIR!r}); import his_cli.commands.{mod}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_zero_raw_dice_roll_or_legacy_space_lookup_in_commands(self):
+        cmd_dir = os.path.join(_SCRIPT_DIR, "his_cli", "commands")
+        for fn in sorted(os.listdir(cmd_dir)):
+            if not fn.endswith(".py"):
+                continue
+            fp = os.path.join(cmd_dir, fn)
+            with open(fp, encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn("/api/dice/roll", src, f"Raw /api/dice/roll found in {fn}")
+            self.assertNotIn("parse_dice_results", src, f"Raw parse_dice_results found in {fn}")
+            self.assertNotIn("build_space_lookup", src, f"Legacy build_space_lookup found in {fn}")
+
+        self.bridge.dice_queue = [[6, 3], [5]]
+        rc, out, err = _run_his(
+            ["--config", self.cfg_path, "--json", "roll", "France:2", "GM:1", "--label", "Siege", "--siege-artillery"],
+            env_extra={"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out)
+        self.assertEqual(len(res), 2)
+        self.assertEqual(res[0]["dice"], [6, 3])
+        self.assertEqual(res[0]["hits36"], 2)
+        self.assertTrue(res[0]["newLogLines"])
+        self.assertEqual(res[1]["dice"], [5])
+        dice_reqs = [b for m, p, b in self.bridge.requests if m == "POST" and p == "/api/dice/roll"]
+        self.assertEqual(
+            dice_reqs,
+            [
+                {"actor": "France", "count": 2, "label": "Siege (France 2d6)"},
+                {"actor": "GM", "count": 1, "label": "Siege (GM 1d6)"},
+            ],
+        )
+
+    def test_new_world_helper_dispatch_and_circumnavigation(self):
+        with mock.patch.object(gm_cmds, "_new_world_launch", return_value=0) as m_launch, \
+             mock.patch.object(gm_cmds, "_new_world_riches", return_value=0) as m_riches, \
+             mock.patch.object(gm_cmds, "_new_world_circumnavigate", return_value=0) as m_circ, \
+             mock.patch.object(gm_cmds, "_new_world_status", return_value=0) as m_status:
+            self.assertEqual(_run_his(["--config", self.cfg_path, "new-world", "--launch", "explore"], {"HIS_ROLE": "France"})[0], 0)
+            self.assertEqual(_run_his(["--config", self.cfg_path, "new-world", "--riches"], {"HIS_ROLE": "GM"})[0], 0)
+            self.assertEqual(_run_his(["--config", self.cfg_path, "new-world", "--circumnavigate", "Hapsburgs=Magellan"], {"HIS_ROLE": "GM"})[0], 0)
+            self.assertEqual(_run_his(["--config", self.cfg_path, "new-world"], {"HIS_ROLE": "GM"})[0], 0)
+            self.assertEqual(m_launch.call_count, 1)
+            self.assertEqual(m_launch.call_args[0][4], "explore")
+            self.assertEqual(m_riches.call_count, 1)
+            self.assertEqual(m_circ.call_count, 1)
+            self.assertEqual(m_circ.call_args[0][4], "Hapsburgs=Magellan")
+            self.assertEqual(m_status.call_count, 1)
+
+        # End-to-end circumnavigation roll routed through roll_vassal_dice
+        self.bridge.dice_queue = [[6, 5]]
+        rc_c, out_c, err_c = _run_his(
+            ["--config", self.cfg_path, "--json", "new-world", "--circumnavigate", "Hapsburgs=Magellan"],
+            env_extra={"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_c, 0, err_c)
+        c_data = json.loads(out_c)
+        self.assertEqual(c_data["type"], "circumnavigation")
+        self.assertEqual(c_data["dice"], [6, 5])
+        self.assertEqual(c_data["total"], 15)
+        self.assertEqual(c_data["outcome"]["status"], "circumnavigated_card")
 
 
 if __name__ == "__main__":
