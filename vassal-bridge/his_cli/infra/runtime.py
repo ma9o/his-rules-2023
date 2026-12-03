@@ -460,6 +460,26 @@ def set_active_power(
         runtime["phase"] = phase
 
 
+def transition_runtime_phase(
+    runtime: dict,
+    phase: Optional[str] = None,
+    *,
+    clear_passes: bool = True,
+    clear_impulse: bool = True,
+    clear_active: bool = True,
+) -> None:
+    """Cleanly reset active baton / impulse / pass state across phase boundaries."""
+    if phase:
+        runtime["phase"] = phase
+    if clear_active:
+        set_active_power(runtime, None)
+    if clear_impulse:
+        reset_impulse_ledger(runtime)
+        runtime["impulsePassers"] = []
+    if clear_passes:
+        runtime["consecutivePasses"] = 0
+
+
 def reset_impulse_ledger(runtime: dict, active_power: Optional[str] = None, now: Optional[float] = None) -> None:
     runtime["impulse"] = default_impulse_ledger(active_power)
     if active_power is not None:
@@ -811,6 +831,8 @@ def record_barrier_reply(
 
     if not pending:
         barriers.pop(owner, None)
+        if kind == "react" and runtime.get("activePower") == owner:
+            runtime["activeSince"] = cur
         if raw_barrier.get("interrupted") and is_pass:
             if mask_secret:
                 status_msg = f"Recorded final [PASS] for reaction '{label}'."
@@ -825,6 +847,8 @@ def record_barrier_reply(
     if interrupt_on_action and not is_pass:
         raw_barrier["interrupted"] = True
         barriers[owner] = raw_barrier
+        if kind == "react" and runtime.get("activePower") == owner:
+            runtime["activeSince"] = cur
         interrupt_prefix = "REACT INTERRUPT" if kind == "react" else "POLL INTERRUPT"
         summary = format_barrier_summary(raw_barrier, prefix=interrupt_prefix)
         status_msg = f"Recorded reply for '{label}' — interrupt delivered to {owner}."

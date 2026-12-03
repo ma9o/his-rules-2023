@@ -3307,12 +3307,14 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
     rulers = extract_rulers(pc_map)
 
     # 1. Board space counts (excluding Unrest — Rule 12.4!)
+    sl_active = str(gp.get("SLeague") or "no").strip().lower() not in ("", "no", "false", "0", "none")
     keys_clean: Counter = Counter()
     keys_unrest: Counter = Counter()
     prot_spaces_clean = 0
     prot_spaces_unrest = 0
     prot_eng_clean = 0
     prot_electorates_clean = 0
+    haps_electorates_clean = 0
 
     for sp in decoded.values():
         if sp["key"]:
@@ -3320,6 +3322,8 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
                 keys_unrest[sp["controller"]] += 1
             else:
                 keys_clean[sp["controller"]] += 1
+        if sp["electorate"] and not sp["unrest"] and sp["controller"] == "Hapsburgs":
+            haps_electorates_clean += 1
         if sp["christian"] and sp["religion"] == "Protestant":
             if sp["unrest"]:
                 prot_spaces_unrest += 1
@@ -3364,9 +3368,9 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
             val = 2
         elif "war winner 1" in bn.lower() or "war winner" in bn.lower():
             val = 1
-        elif any(k in bn.lower() for k in ("edward", "elizabeth", "thomas more", "servetus", "gonzaga", "st. lawrence", "mississippi", "great lakes", "pacific")):
+        elif any(k in bn.lower() for k in ("edward", "elizabeth", "thomas more", "servetus", "gonzaga", "st. lawrence", "mississippi", "great lakes", "pacific", "maya")):
             val = 1
-        elif any(k in bn.lower() for k in ("amazon", "aztec", "inca", "maya")):
+        elif any(k in bn.lower() for k in ("amazon", "aztec", "inca")):
             val = 2
         elif "circumnav" in bn.lower():
             val = 3
@@ -3391,7 +3395,7 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
         ("StLawrenceDiscovery", 1, "st. lawrence"),
         ("AztecsConquered", 2, "aztec"),
         ("IncaConquered", 2, "inca"),
-        ("MayaConquered", 2, "maya"),
+        ("MayaConquered", 1, "maya"),
     ]
     for prop_name, val, kw in nw_checks:
         raw = str(gp.get(prop_name) or "none").strip()
@@ -3424,6 +3428,10 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
             parts["keys"] = _keys_vp_for_power(power, keys_clean[power], tbl)
         if power == "Ottoman":
             parts["piracy"] = int(gp.get("PiracyVP") or 0)
+        elif power == "Hapsburgs":
+            # Rule 23.2: 1 VP per unrest-free Hapsburg-controlled Electorate after Schmalkaldic League
+            if sl_active and haps_electorates_clean:
+                parts["electorates"] = haps_electorates_clean
         elif power == "England":
             parts["protEng"] = prot_eng_clean // 2
             if gp.get("EdwardBorn") and not any("edward" in x.lower() for x in bonus_items["England"]):
@@ -3439,7 +3447,8 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
                 parts["burntDebaters"] = burnt_vp
         elif power == "Protestant":
             parts["protTrack"] = prot_track_vp
-            parts["electorates"] = prot_electorates_clean
+            # Rule 23.2: 2 VP per unrest-free Electorate under both Protestant religion & political control
+            parts["electorates"] = 2 * prot_electorates_clean
             if bibles_gp_vp:
                 parts["bibles"] = bibles_gp_vp
             if disgraced_vp:
@@ -3492,9 +3501,11 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
 
     return {
         "turn": turn,
+        "sLeagueActive": sl_active,
         "protSpacesClean": prot_spaces_clean,
         "protSpacesUnrest": prot_spaces_unrest,
         "protElectoratesClean": prot_electorates_clean,
+        "hapsElectoratesClean": haps_electorates_clean,
         "breakdown": breakdown,
         "drifts": drifts,
         "victoryAlerts": victory_alerts,
@@ -3520,40 +3531,378 @@ def _match_nw_table_row(rows: List[dict], total: int) -> str:
     return "(no table match)"
 
 
-def compute_new_world_plan(state: dict, tables: Optional[dict] = None) -> dict:
-    """Scan live Map for Phase 7 New World expeditions (`Crossing Atlantic`), colonies, and conquests."""
+def _nw_match_piece_cmd(candidates: List[str], piece_commands: Optional[List[str]]) -> Optional[str]:
+    """Match a desired New World VASSAL right-click command against live enabled commands."""
+    if not piece_commands:
+        return None
+    norm_cmds = [(norm_key(c), c) for c in piece_commands if c]
+    for cand in candidates:
+        ck = norm_key(cand)
+        for nk, raw in norm_cmds:
+            if nk == ck:
+                return raw
+    for cand in candidates:
+        ck = norm_key(cand)
+        for nk, raw in norm_cmds:
+            if ck and (ck in nk or nk in ck):
+                return raw
+    return None
+
+
+def resolve_new_world_outcome(
+    kind: str,
+    total: int,
+    claimed: Set[str],
+    piece_commands: Optional[List[str]] = None,
+    tables: Optional[dict] = None,
+) -> dict:
+    """
+    Evaluate Rule 20.2 / 20.3 New World tables with exact cascade over already-claimed
+    discoveries/conquests and live VASSAL command resolution.
+    """
+    tbl = tables if tables is not None else load_tables_json()
+    nw_tbl = tbl.get("newWorld") or {}
+
+    if kind == "exploration":
+        if total <= 4:
+            return {
+                "status": "lost",
+                "summary": "Explorer is lost at sea (remove from game)",
+                "command": _nw_match_piece_cmd(["Lost at Sea"], piece_commands) or "Lost at Sea",
+                "choice": False,
+                "claimedProp": None,
+                "vp": 0,
+            }
+        if total <= 6:
+            return {
+                "status": "none",
+                "summary": "No new discovery (return explorer to pool)",
+                "command": None,
+                "choice": False,
+                "claimedProp": None,
+                "vp": 0,
+            }
+        ladder = [
+            (9, "MississippiDiscovery", "Mississippi River", 1, ["Mississippi River"]),
+            (8, "GreatLakesDiscovery", "Great Lakes", 1, ["Great Lakes"]),
+            (7, "StLawrenceDiscovery", "St. Lawrence River", 1, ["St. Lawrence River", "St Lawrence River"]),
+        ]
+        if total <= 9:
+            for req, prop_k, label, vp, aliases in ladder:
+                if req <= total and prop_k not in claimed:
+                    casc = " [cascaded]" if req < total else ""
+                    return {
+                        "status": "discovery",
+                        "summary": f"{label} (+{vp} VP){casc}",
+                        "command": _nw_match_piece_cmd(aliases, piece_commands) or aliases[0],
+                        "choice": False,
+                        "claimedProp": prop_k,
+                        "vp": vp,
+                    }
+            return {
+                "status": "none",
+                "summary": "No unclaimed discovery at or below roll (return explorer to pool)",
+                "command": None,
+                "choice": False,
+                "claimedProp": None,
+                "vp": 0,
+            }
+        # 10+: Explorer choice (Rule 20.2)
+        options: List[dict] = []
+        if "CircumnavDiscovery" not in claimed:
+            ps_unclaimed = "PacificDiscovery" not in claimed
+            ps_vp = " (+1 VP)" if ps_unclaimed else " (0 VP, Pacific Strait already claimed)"
+            options.append({
+                "label": f"Pacific Strait{ps_vp} & attempt Circumnavigation",
+                "command": (_nw_match_piece_cmd(["Pacific Strait"], piece_commands) or "Pacific Strait") if ps_unclaimed else None,
+                "circumnavigate": True,
+                "claimedProp": "PacificDiscovery" if ps_unclaimed else None,
+            })
+        if "AmazonDiscovery" not in claimed:
+            options.append({
+                "label": "Amazon River (+2 VP)",
+                "command": _nw_match_piece_cmd(["Amazon River"], piece_commands) or "Amazon River",
+                "circumnavigate": False,
+                "claimedProp": "AmazonDiscovery",
+            })
+        for _req, prop_k, label, vp, aliases in ladder:
+            if prop_k not in claimed:
+                options.append({
+                    "label": f"{label} (+{vp} VP)",
+                    "command": _nw_match_piece_cmd(aliases, piece_commands) or aliases[0],
+                    "circumnavigate": False,
+                    "claimedProp": prop_k,
+                })
+        opt_str = "; ".join(f"({i + 1}) {o['label']}" for i, o in enumerate(options)) or "all discoveries already claimed"
+        return {
+            "status": "choice",
+            "summary": f"10+ CHOICE: {opt_str}",
+            "command": None,
+            "choice": True,
+            "choices": options,
+            "claimedProp": None,
+            "vp": 0,
+        }
+
+    if kind == "conquest":
+        if total <= 6:
+            return {
+                "status": "killed",
+                "summary": "Conquistador/marker killed by natives (remove from game)",
+                "command": _nw_match_piece_cmd(["Killed by Natives"], piece_commands) or "Killed by Natives",
+                "choice": False,
+                "claimedProp": None,
+                "vp": 0,
+            }
+        if total <= 8:
+            return {
+                "status": "none",
+                "summary": "No conquest (return marker to pool)",
+                "command": None,
+                "choice": False,
+                "claimedProp": None,
+                "vp": 0,
+            }
+        conq_ladder = [
+            (11, "IncaConquered", "Inca", 2, ["Inca", "Incas"]),
+            (10, "AztecsConquered", "Aztecs", 2, ["Aztecs", "Aztec"]),
+            (9, "MayaConquered", "Maya", 1, ["Maya"]),
+        ]
+        cap_roll = min(total, 11)
+        for req, prop_k, label, vp, aliases in conq_ladder:
+            if req <= cap_roll and prop_k not in claimed:
+                casc = " [cascaded]" if req < cap_roll else ""
+                return {
+                    "status": "conquest",
+                    "summary": f"{label} (+{vp} VP){casc}",
+                    "command": _nw_match_piece_cmd(aliases, piece_commands) or aliases[0],
+                    "choice": False,
+                    "claimedProp": prop_k,
+                    "vp": vp,
+                }
+        return {
+            "status": "none",
+            "summary": "No unclaimed conquest at or below roll (return marker to pool)",
+            "command": None,
+            "choice": False,
+            "claimedProp": None,
+            "vp": 0,
+        }
+
+    # Circumnavigation (Rule 20.2)
+    row_txt = _match_nw_table_row(nw_tbl.get("circumnavigationTable") or [], total)
+    if total >= 12:
+        return {
+            "status": "circumnavigated_card",
+            "summary": row_txt,
+            "command": _nw_match_piece_cmd(["Circumnavigates!", "Circumnavigates"], piece_commands) or "Circumnavigates",
+            "choice": False,
+            "drawCard": True,
+            "claimedProp": "CircumnavDiscovery",
+            "vp": 3,
+        }
+    if total >= 10:
+        return {
+            "status": "circumnavigated",
+            "summary": row_txt,
+            "command": _nw_match_piece_cmd(["Circumnavigates!", "Circumnavigates"], piece_commands) or "Circumnavigates",
+            "choice": False,
+            "drawCard": False,
+            "claimedProp": "CircumnavDiscovery",
+            "vp": 3,
+        }
+    return {
+        "status": "lost",
+        "summary": f"{row_txt} (failed — explorer lost; leave on Pacific Strait if he claimed it, else Lost at Sea)",
+        "command": _nw_match_piece_cmd(["Lost at Sea"], piece_commands) or "Lost at Sea",
+        "choice": False,
+        "drawCard": False,
+        "claimedProp": None,
+        "vp": 0,
+    }
+
+
+def compute_new_world_plan(
+    state: dict,
+    tables: Optional[dict] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+) -> dict:
+    """
+    Scan live Map for Phase 8 New World expeditions (`Crossing Atlantic`), available
+    Explorer/Conquistador pools (`Seville` / `Corunna`), colonies, modifiers, and claimed items.
+    Detects `-1 Uncharted` from VASSAL's enabled `'Charts Available'` right-click command.
+    """
     tbl = tables if tables is not None else load_tables_json()
     nw_tbl = tbl.get("newWorld") or {}
     live_map = (state.get("maps") or {}).get("Map") or {}
     gp = state.get("globalProperties") or {}
+    cmds_lookup = commands_by_id or {}
+
+    nw_powers = ("Hapsburgs", "England", "France")
+    explorers_tbl = nw_tbl.get("explorers") or {}
+    conq_tbl = nw_tbl.get("conquistadors") or {}
+
+    exp_name_map: Dict[str, Tuple[str, str, int]] = {}
+    for mp in nw_powers:
+        for nm, val in (explorers_tbl.get(mp) or {}).items():
+            if norm_key(nm) != "cabot":
+                exp_name_map[norm_key(nm)] = (mp, nm, int(val))
+
+    conq_name_map: Dict[str, Tuple[str, str, int]] = {}
+    for mp in nw_powers:
+        for nm, val in (conq_tbl.get(mp) or {}).items():
+            conq_name_map[norm_key(nm)] = (mp, nm, int(val))
+
+    def _piece_owner(p: dict, low_text: str) -> Optional[str]:
+        nat = str((p.get("properties") or {}).get("Nationality") or "").strip()
+        if nat:
+            np = normalize_power(nat)
+            if np in nw_powers:
+                return np
+        for mp in nw_powers:
+            if any(v in low_text for v in POWERS[mp]["variants"]):
+                return mp
+        return None
+
+    def _piece_cmds(p: dict) -> List[str]:
+        pid = p.get("id")
+        if pid and pid in cmds_lookup:
+            return list(cmds_lookup[pid])
+        return [str(c.get("name") or "") for c in (p.get("commands") or []) if isinstance(c, dict) and c.get("name")]
 
     explorations: List[dict] = []
     conquests: List[dict] = []
     colonies: List[dict] = []
     modifiers: List[str] = []
+    available_explorers: Dict[str, List[dict]] = {p: [] for p in nw_powers}
+    available_conquistadors: Dict[str, List[dict]] = {p: [] for p in nw_powers}
+    cabot_pieces: Dict[str, dict] = {}
+    all_explorer_pieces: List[dict] = []
 
     for p in live_map.get("pieces") or []:
+        if p.get("deck"):
+            continue
         zn = str(p.get("zone") or "")
+        loc = str(p.get("location") or "")
         bn = str(p.get("basicName") or p.get("name") or "")
         nm = str(p.get("name") or bn)
         low = f"{bn} {nm}".lower()
-        if zn == "Crossing Atlantic" and norm_key(bn) != "crossing atlantic":
-            owner = None
-            for mp in ("Hapsburgs", "England", "France"):
-                if any(v in low for v in POWERS[mp]["variants"]):
-                    owner = mp
-                    break
-            if "explor" in low or "cabot" in low:
-                uncharted = "uncharted" in low or "-1" in low
-                explorations.append({"power": owner or "?", "name": nm, "basicName": bn, "id": p["id"], "uncharted": uncharted})
-            elif "conquest" in low:
-                conquests.append({"power": owner or "?", "name": nm, "basicName": bn, "id": p["id"]})
-            elif any(k in low for k in ("smallpox", "mercator")):
-                modifiers.append(f"{bn}@{zn}")
+        nk_bn = norm_key(bn)
+        nk_nm = norm_key(nm)
+        cmds = _piece_cmds(p)
+
+        # Index every Explorer piece anywhere on Map (for `--circumnavigate` piece lookup)
+        exp_hit = exp_name_map.get(nk_bn) or exp_name_map.get(nk_nm)
+        if exp_hit:
+            epwr, ecanon, erat = exp_hit
+            all_explorer_pieces.append({
+                "name": ecanon,
+                "displayName": nm,
+                "power": epwr,
+                "rating": erat,
+                "id": p["id"],
+                "location": loc,
+                "zone": zn,
+                "commands": cmds,
+            })
+        elif "cabot" in low:
+            cpwr = _piece_owner(p, low)
+            if cpwr:
+                entry = {
+                    "name": "Cabot",
+                    "displayName": nm,
+                    "power": cpwr,
+                    "rating": 1,
+                    "id": p["id"],
+                    "location": loc,
+                    "zone": zn,
+                    "commands": cmds,
+                }
+                all_explorer_pieces.append(entry)
+                if loc in ("Seville", "Corunna"):
+                    cabot_pieces[cpwr] = entry
+
+        if zn == "Crossing Atlantic" or loc == "Crossing Atlantic":
+            if nk_bn == "crossing atlantic":
+                continue
+            owner = _piece_owner(p, low)
+            if any(k in low for k in ("smallpox", "mercator")):
+                modifiers.append(f"{bn}@{zn or loc}")
+            elif "explor" in low or "cabot" in low or exp_hit:
+                charts_cmd = next((c for c in cmds if "charts available" in c.lower()), None)
+                uncharted = bool(charts_cmd) or ("uncharted" in low) or ("-1" in low)
+                is_cabot = "cabot" in low
+                item: Dict[str, Any] = {
+                    "power": (exp_hit[0] if exp_hit else owner) or "?",
+                    "name": nm,
+                    "basicName": bn,
+                    "id": p["id"],
+                    "uncharted": uncharted,
+                    "chartsCmd": charts_cmd,
+                    "isCabot": is_cabot,
+                    "commands": cmds,
+                }
+                if exp_hit:
+                    item["drawnExplorer"] = exp_hit[1]
+                    item["drawnRating"] = exp_hit[2]
+                    item["explorerPieceId"] = p["id"]
+                elif is_cabot:
+                    item["drawnExplorer"] = "Cabot"
+                    item["drawnRating"] = 1
+                    item["explorerPieceId"] = p["id"]
+                explorations.append(item)
+            elif "conquest" in low or (nk_bn in conq_name_map or nk_nm in conq_name_map):
+                conq_hit = conq_name_map.get(nk_bn) or conq_name_map.get(nk_nm)
+                c_owner = (conq_hit[0] if conq_hit else owner) or "?"
+                item = {
+                    "power": c_owner,
+                    "name": nm,
+                    "basicName": bn,
+                    "id": p["id"],
+                    "commands": cmds,
+                }
+                if conq_hit and (c_owner != "Hapsburgs" or "conquest" not in low):
+                    item["drawnConquistador"] = conq_hit[1]
+                    item["drawnRating"] = conq_hit[2]
+                    item["conqPieceId"] = p["id"]
+                elif c_owner in ("England", "France"):
+                    item["drawnConquistador"] = f"{'English' if c_owner == 'England' else 'French'} Conquest"
+                    item["drawnRating"] = 0
+                    item["conqPieceId"] = p["id"]
+                conquests.append(item)
+        elif loc in ("Seville", "Corunna"):
+            if exp_hit:
+                epwr, ecanon, erat = exp_hit
+                available_explorers[epwr].append({
+                    "name": ecanon,
+                    "displayName": nm,
+                    "power": epwr,
+                    "rating": erat,
+                    "id": p["id"],
+                    "location": loc,
+                    "commands": cmds,
+                })
+            else:
+                conq_hit = conq_name_map.get(nk_bn) or conq_name_map.get(nk_nm)
+                if conq_hit:
+                    cpwr, ccanon, crat = conq_hit
+                    available_conquistadors[cpwr].append({
+                        "name": ccanon,
+                        "displayName": nm,
+                        "power": cpwr,
+                        "rating": crat,
+                        "id": p["id"],
+                        "location": loc,
+                        "commands": cmds,
+                    })
         elif zn == "Colonies" and bn and bn not in ("France", "England", "Hapsburg"):
-            colonies.append({"name": nm, "basicName": bn, "location": p.get("location"), "id": p["id"]})
+            colonies.append({"name": nm, "basicName": bn, "location": loc, "id": p["id"]})
         elif zn == "Galleons" and bn:
             modifiers.append(f"Galleons:{bn}")
+
+    for mp in nw_powers:
+        available_explorers[mp].sort(key=lambda x: (-x["rating"], x["name"], x["id"]))
+        available_conquistadors[mp].sort(key=lambda x: (-x["rating"], x["name"], x["id"]))
 
     claimed_discoveries = {
         k: gp.get(k) for k in ("AmazonDiscovery", "PacificDiscovery", "CircumnavDiscovery", "MississippiDiscovery", "GreatLakesDiscovery", "StLawrenceDiscovery")
@@ -3569,6 +3918,10 @@ def compute_new_world_plan(state: dict, tables: Optional[dict] = None) -> dict:
         "conquests": conquests,
         "colonies": colonies,
         "modifiers": modifiers,
+        "availableExplorers": available_explorers,
+        "availableConquistadors": available_conquistadors,
+        "cabotPieces": cabot_pieces,
+        "explorerPieces": all_explorer_pieces,
         "claimedDiscoveries": claimed_discoveries,
         "claimedConquests": claimed_conquests,
         "tables": nw_tbl,

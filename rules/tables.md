@@ -112,7 +112,7 @@ Requires Francis I as French ruler (not captured or under siege). Roll `1d6` + c
 
 | Modified Roll | Result |
 | :---: | :--- |
-| **12** | Circumnavigates (3 VP) + draw 1 card immediately! |
+| **12+** | Circumnavigates (3 VP) + draw 1 card immediately! |
 | **10–11** | Circumnavigates! (3 VP) |
 | **9** | Speared by islanders |
 | **8** | Captured by Portuguese |
@@ -147,7 +147,7 @@ Requires Francis I as French ruler (not captured or under siege). Roll `1d6` + c
 
 ### Explorer & Conquistador Ratings
 
-- **Hapsburg Explorers:** Magellan (+4), Orellana (+3), DeSoto (+2), Leon (+1), Cabot (+1), Narvaez (-1)
+- **Hapsburg Explorers:** Magellan (+4), Orellana (+3), DeSoto (+2), Leon (+1), Cabot (+1), De Vaca (0), Narvaez (-1)
 - **English Explorers:** Chancellor (+1), Rut (+1), Cabot (+1), Willoughby (0)
 - **French Explorers:** Cartier (+3), Verrazano (+2), Cabot (+1), Roberval (0)
 - **Hapsburg Conquistadors:** Cortez (+4), Pizarro (+3), Montejo (+2), Cordova (+1), Coronado (+1)

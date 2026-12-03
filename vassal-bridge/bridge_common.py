@@ -117,6 +117,7 @@ from his_cli.infra import (
     split_csv_args,
     tmux_target_lock_path,
     tmux_targets_lock,
+    transition_runtime_phase,
     update_impulse_runtime,
     verify_tmux_pane,
 )
