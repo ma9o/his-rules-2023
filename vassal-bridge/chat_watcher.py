@@ -1,56 +1,61 @@
 #!/usr/bin/env python3
 """
-VASSAL Chat -> tmux event watcher for multi-agent Here I Stand games.
+VASSAL Chat -> tmux event watcher & self-healing session supervisor
+for multi-agent Here I Stand games.
 
-Long-polls the VASSAL HTTP JSON Bridge (/api/log/wait) and immediately pushes
-new VASSAL chat messages into the appropriate AI tmux panes via `bridge_common.deliver_tmux`
-so idle AIs wake up in real time without polling loops or wasted turns.
+Runs continuously alongside `./his`:
+  1. Long-polls `/api/log/wait` and pushes VASSAL Chatter lines into target AI panes
+     (respecting `@mentions`, silent `[ACT]`/`[INFO]`/`[LOG]` prefixes, and GM typing guard).
+  2. Supports Human quick commands in VASSAL chat (`/done`, `/pass`, `/pause`) routed straight
+     to the GM pane with recent VASSAL engine log lines attached (no AI wakeups).
+  3. Automatically manages the Diplomacy countdown timer (1m warning + automatic close at 0:00).
+  4. Runs a stuck-barrier & dropped-Enter watchdog over `.his-runtime.json` (`react` & `poll`).
+  5. Monitors `/api/dialogs` for unexpected modal Swing dialogs and alerts the GM once.
 
-Only reads public endpoints (/api/health, /api/log/wait) — never touches private hands.
-
-Usage examples:
-  # With inline pane map (auto-detects human power from VASSAL's seatedSide)
-  ./chat_watcher.py \
-    --pane GM=his:0.0 \
-    --pane Ottoman=his:0.1 \
-    --pane Hapsburgs=his:0.2 \
-    --pane England=his:0.3 \
-    --pane France=his:1.0 \
-    --pane Protestant=his:1.1
-
-  # With a JSON config file (hot-reloads automatically if edited)
-  ./chat_watcher.py --config /tmp/his-panes.json
+Only reads public endpoints (/api/health, /api/log/wait, /api/dialogs) — never touches private hands.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from bridge_common import (
+    ALL_POWERS,
     DEFAULT_URL,
     BridgeConnectionError,
     deliver_tmux,
+    diplomacy_remaining_seconds,
+    extract_pane_prompt_draft,
     flush_gm_queue as common_flush_gm_queue,
+    format_duration,
     gm_queue_has_items,
     gm_queue_path_for,
     http_get_json,
+    http_request_status,
+    is_pane_idle,
+    load_runtime,
     load_session,
     load_session_optional,
     normalize_role,
     parse_pane_spec,
+    runtime_lock,
     sanitize_single_line,
+    save_runtime_atomic,
     verify_tmux_pane,
+    _is_barrier_expired,
 )
 
 
@@ -63,6 +68,21 @@ CHAT_LINE_RE = re.compile(r"^(?:-\s*)?<([^<>]+)>\s*-\s*(.+)$")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_-]*)")
 
 SILENT_CHAT_PREFIX_RE = re.compile(r"^\[(?:act|action|info|log|silent)\b[^\]]*\]", re.IGNORECASE)
+
+# Human quick commands in VASSAL Chatter (routed straight to GM without waking idle AIs)
+HUMAN_QUICK_CMD_RE = re.compile(r"^/(done|pass|pass-impulse|pause)(?:\s+(.*))?$", re.IGNORECASE)
+
+# Unsubmitted message prefixes our own harness sends to AI panes (for dropped-Enter recovery)
+HARNESS_MSG_PREFIXES: Tuple[str, ...] = (
+    "[gm] ",
+    "[react ",
+    "[response check ",
+    "[secret diplo",
+    "[vassal chat ",
+    "[watchdog]",
+    "[diplomacy timer]",
+    "[pasted content",
+)
 
 
 def parse_chat_line(text: str) -> Optional[Tuple[str, str]]:
@@ -102,6 +122,12 @@ class WatcherConfig:
     report_debounce_sec: float = 2.0
     wait_timeout_ms: int = 45_000
     enter_delay_sec: Optional[float] = None
+    watchdog_enabled: bool = True
+    react_nudge_sec: float = 60.0
+    poll_nudge_sec: float = 150.0
+    escalate_after_sec: float = 60.0
+    dialog_watch_enabled: bool = True
+    dialog_poll_sec: float = 8.0
     dry_run: bool = False
     verbose: bool = False
 
@@ -159,29 +185,42 @@ def route_chat(
     raw_sender: str,
     message: str,
     cfg: WatcherConfig,
+    recent_engine_lines: Optional[List[str]] = None,
 ) -> Tuple[List[Tuple[str, str]], str]:
     """Compute (target_panes, formatted_payload) for a parsed VASSAL chat line."""
-    sender_role, _is_human, sender_label = resolve_sender(raw_sender, cfg)
+    sender_role, is_human, sender_label = resolve_sender(raw_sender, cfg)
+    stripped = message.strip()
+
+    # 0. Human VASSAL-chat quick commands (/done, /pass, /pass-impulse, /pause) -> GM only!
+    if is_human:
+        qm = HUMAN_QUICK_CMD_RE.match(stripped)
+        if qm and "GM" in cfg.panes:
+            cmd_word = qm.group(1).lower()
+            extra = (qm.group(2) or "").strip()
+            body = f"/{cmd_word}" + (f" {extra}" if extra else "")
+            log_tail = ""
+            if recent_engine_lines:
+                snippet = " | ".join(sanitize_single_line(x) for x in recent_engine_lines[-8:])
+                log_tail = f" | Recent VASSAL log: {snippet}"
+            formatted = f"[HUMAN /{cmd_word} #{seq}] <{sender_label}> {body}{log_tail}"
+            return [("GM", cfg.panes["GM"])], formatted
+
     mentioned_roles, has_broadcast = extract_mentions(message)
 
     recipient_roles: List[str] = []
     ai_power_roles = [r for r in cfg.panes if r != "GM"]
 
-    # 1. GM pane: only wake on explicit @GM by default (avoids colliding with human typing in GM pane)
+    # 1. GM pane: only wake on explicit @GM by default
     if "GM" in cfg.panes and sender_role != "GM":
         if cfg.gm_all_chat or ("GM" in mentioned_roles):
             recipient_roles.append("GM")
 
-    # 2. Power AI routing:
-    #    - @all -> all non-sender Power AIs
-    #    - @Power -> only the mentioned Power AI(s)
-    #    - Silent narration prefix ([ACT] / [INFO] / [LOG]) with no @mentions -> human-visible only, 0 AI wakeups
-    #    - No @mention -> all non-sender Power AIs (except <GM> lines, which stay silent unless @mentioned)
+    # 2. Power AI routing
     if has_broadcast:
         targets = ai_power_roles
     elif mentioned_roles:
         targets = [r for r in ai_power_roles if r in mentioned_roles]
-    elif SILENT_CHAT_PREFIX_RE.match(message.strip()):
+    elif SILENT_CHAT_PREFIX_RE.match(stripped):
         targets = []
     elif sender_role == "GM":
         targets = []
@@ -211,9 +250,219 @@ def log_warn(msg: str) -> None:
     print(f"[{ts()}] WARN: {msg}", file=sys.stderr, flush=True)
 
 
+class SessionSupervisor:
+    """
+    Lightweight supervisor ticked from chat_watcher's main loop:
+      - Diplomacy countdown (1m warning + automatic close at 0:00)
+      - Stuck-barrier watchdog (auto-Enter recovery, 1x idle nudge, GM escalation)
+      - Modal VASSAL Swing dialog alerts (`/api/dialogs`)
+    """
+
+    def __init__(self, cfg: WatcherConfig, config_path: Optional[str], send_fn) -> None:
+        self.cfg = cfg
+        self.config_path = config_path
+        self.send_fn = send_fn
+        self._nudged: Dict[Tuple[str, float, str], float] = {}
+        self._escalated: Set[Tuple[str, float, str]] = set()
+        self._enter_retried: Dict[Tuple[str, float, str], float] = {}
+        self._seen_dialogs: Set[Tuple[str, Tuple[str, ...]]] = set()
+        self._last_dialog_check: float = 0.0
+
+    def has_urgent_timers(self) -> bool:
+        if not self.config_path or not os.path.isfile(self.config_path):
+            return False
+        try:
+            session = load_session(self.config_path)
+            rt = load_runtime(self.config_path, session)
+        except Exception:
+            return False
+        if rt.get("diplomacyOpen") and rt.get("diplomacyDeadline") is not None:
+            return True
+        now = time.time()
+        for b in (rt.get("barriers") or {}).values():
+            if not _is_barrier_expired(b, now):
+                return True
+        return False
+
+    def tick(self) -> None:
+        if self.config_path and os.path.isfile(self.config_path):
+            self.check_diplomacy_timer()
+            if self.cfg.watchdog_enabled:
+                self.check_barrier_watchdog()
+        if self.cfg.dialog_watch_enabled:
+            self.check_dialogs()
+
+    def check_diplomacy_timer(self) -> None:
+        assert self.config_path is not None
+        now = time.time()
+        warn_targets: List[Tuple[str, str]] = []
+        closed_alert_gm: Optional[Tuple[str, str]] = None
+        post_chat_msg: Optional[str] = None
+
+        try:
+            with runtime_lock(self.config_path):
+                session = load_session(self.config_path)
+                rt = load_runtime(self.config_path, session)
+                if not rt.get("diplomacyOpen"):
+                    return
+                rem = diplomacy_remaining_seconds(rt, now=now)
+                if rem is None:
+                    return
+
+                if rem <= 0:
+                    rt["diplomacyOpen"] = False
+                    rt.pop("diplomacyDeadline", None)
+                    rt.pop("diplomacyDurationSec", None)
+                    rt["diplomacyDone"] = []
+                    rt["diplomacyWarned60"] = False
+                    if not self.cfg.dry_run:
+                        save_runtime_atomic(self.config_path, rt)
+                    post_chat_msg = "[INFO] Diplomacy Negotiation Segment CLOSED (timer expired)."
+                    if "GM" in self.cfg.panes:
+                        closed_alert_gm = ("GM", self.cfg.panes["GM"])
+                elif rem <= 60.0 and not rt.get("diplomacyWarned60"):
+                    rt["diplomacyWarned60"] = True
+                    if not self.cfg.dry_run:
+                        save_runtime_atomic(self.config_path, rt)
+                    done_set = set(rt.get("diplomacyDone") or [])
+                    for role, target in self.cfg.panes.items():
+                        if role != "GM" and role not in done_set:
+                            warn_targets.append((role, target))
+                    post_chat_msg = f"[INFO] Diplomacy timer: {format_duration(rem)} remaining!"
+        except Exception as e:
+            if self.cfg.verbose:
+                log_warn(f"Diplomacy timer check error: {e}")
+            return
+
+        if post_chat_msg and not self.cfg.dry_run:
+            try:
+                http_request_status("POST", self.cfg.url, "/api/chat", payload={"actor": "GM", "message": post_chat_msg})
+            except Exception:
+                pass
+
+        if warn_targets:
+            self.send_fn(
+                warn_targets,
+                "[DIPLOMACY TIMER] ~1m remaining (hard cap) — wrap up deals and run `./his diplomacy done`!",
+            )
+            log_info(f"Diplomacy 1-minute warning sent to {[r for r, _ in warn_targets]}")
+
+        if closed_alert_gm:
+            self.send_fn(
+                [closed_alert_gm],
+                "[DIPLOMACY CLOSED] Negotiation timer expired and diplomacyOpen auto-closed — proceed to public declarations.",
+            )
+            log_info("Diplomacy timer expired -> auto-closed and notified GM.")
+
+    def check_barrier_watchdog(self) -> None:
+        assert self.config_path is not None
+        now = time.time()
+        try:
+            session = load_session(self.config_path)
+            rt = load_runtime(self.config_path, session)
+        except Exception:
+            return
+
+        barriers = rt.get("barriers") or {}
+        if not barriers:
+            self._nudged.clear()
+            self._escalated.clear()
+            self._enter_retried.clear()
+            return
+
+        active_keys: Set[Tuple[str, float]] = set()
+        for owner, b in barriers.items():
+            if _is_barrier_expired(b, now):
+                continue
+            created = float(b.get("createdAt") or now)
+            active_keys.add((owner, created))
+            kind = str(b.get("kind") or "poll")
+            label = str(b.get("label") or kind)
+            age = now - created
+            nudge_threshold = self.cfg.react_nudge_sec if kind == "react" else self.cfg.poll_nudge_sec
+
+            for role in list(b.get("pending") or []):
+                if role == "GM" or role not in self.cfg.panes:
+                    continue
+                target = self.cfg.panes[role]
+                key = (owner, created, role)
+
+                # 1. Dropped-Enter auto-recovery after 12s
+                if age >= 12.0 and (now - self._enter_retried.get(key, 0.0)) >= 20.0:
+                    draft = extract_pane_prompt_draft(target)
+                    if draft and any(draft.lower().startswith(pref) for pref in HARNESS_MSG_PREFIXES):
+                        self._enter_retried[key] = now
+                        if not self.cfg.dry_run:
+                            subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
+                        log_info(f"[WATCHDOG] Detected unsubmitted harness prompt on {role} ({target}); sent Enter.")
+                        continue
+
+                # 2. Single polite nudge if pane is idle past threshold
+                if age >= nudge_threshold and key not in self._nudged:
+                    if is_pane_idle(target):
+                        self._nudged[key] = now
+                        nudge_msg = (
+                            f"[WATCHDOG] Still waiting on your reply to '{label}' — "
+                            f"please reply via `./his send --to {owner} ...` now."
+                        )
+                        self.send_fn([(role, target)], nudge_msg)
+                        log_info(f"[WATCHDOG] Nudged idle pane {role} on {kind} '{label}' ({format_duration(age)} elapsed).")
+
+                # 3. Escalate to GM if still stalled past threshold + escalate_after_sec
+                if age >= (nudge_threshold + self.cfg.escalate_after_sec) and key not in self._escalated:
+                    self._escalated.add(key)
+                    if "GM" in self.cfg.panes:
+                        esc_msg = (
+                            f"[WATCHDOG] {role} has not replied to {kind} '{label}' (owner={owner}) "
+                            f"after {format_duration(age)}. Inspect pane or run `./his {kind} flush`."
+                        )
+                        self.send_fn([("GM", self.cfg.panes["GM"])], esc_msg)
+                        log_info(f"[WATCHDOG] Escalated stalled {role} on {kind} '{label}' to GM.")
+
+        # Prune old tracking keys
+        self._nudged = {k: v for k, v in self._nudged.items() if (k[0], k[1]) in active_keys}
+        self._escalated = {k for k in self._escalated if (k[0], k[1]) in active_keys}
+        self._enter_retried = {k: v for k, v in self._enter_retried.items() if (k[0], k[1]) in active_keys}
+
+    def check_dialogs(self) -> None:
+        now = time.monotonic()
+        if (now - self._last_dialog_check) < self.cfg.dialog_poll_sec:
+            return
+        self._last_dialog_check = now
+        if "GM" not in self.cfg.panes:
+            return
+        try:
+            code, data = http_request_status("GET", self.cfg.url, "/api/dialogs", timeout=3.0)
+            if code != 200 or not data.get("ok"):
+                return
+        except Exception:
+            return
+
+        current_sigs: Set[Tuple[str, Tuple[str, ...]]] = set()
+        for d in data.get("dialogs") or []:
+            if not d.get("modal"):
+                continue
+            title = str(d.get("title") or "(untitled)")
+            btns = tuple(str(b) for b in (d.get("buttons") or []))
+            sig = (title, btns)
+            current_sigs.add(sig)
+            if sig not in self._seen_dialogs:
+                self._seen_dialogs.add(sig)
+                txt_preview = " / ".join(str(t) for t in (d.get("texts") or [])[:2])
+                txt_part = f" ({sanitize_single_line(txt_preview)})" if txt_preview else ""
+                alert = (
+                    f"[DIALOG ALERT] Modal VASSAL dialog open: '{title}'{txt_part} "
+                    f"buttons={list(btns)} — inspect/dismiss via `./his dialogs`."
+                )
+                self.send_fn([("GM", self.cfg.panes["GM"])], alert)
+                log_info(f"[DIALOG ALERT] Notified GM of modal dialog '{title}'.")
+
+        self._seen_dialogs &= current_sigs
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Watch VASSAL Chatter via /api/log/wait and push chat messages to AI tmux panes."
+        description="Watch VASSAL Chatter via /api/log/wait, push chat to AI panes, and supervise barriers/diplomacy/dialogs."
     )
     p.add_argument("--url", default=None, help=f"VASSAL bridge base URL (default: {DEFAULT_URL})")
     p.add_argument("--config", default=None, help="Path to JSON pane-map config file (auto-reloaded on change)")
@@ -226,42 +475,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--human", default=None, help="Human-controlled power (auto-detected from /api/health if omitted)")
     p.add_argument("--human-name", default=None, help="Human's VASSAL player nickname (optional, for sender tagging)")
-    p.add_argument(
-        "--gm-all-chat",
-        action="store_true",
-        help="Push all non-GM VASSAL chat into the GM pane (default: only explicit @GM mentions).",
-    )
-    p.add_argument(
-        "--gm-reports",
-        action="store_true",
-        help="Also forward debounced non-chat VASSAL engine reports (* ...) to the GM pane.",
-    )
-    p.add_argument(
-        "--report-debounce",
-        type=float,
-        default=None,
-        help="Seconds to batch non-chat reports before delivering to GM when --gm-reports is set (default: 2.0).",
-    )
-    p.add_argument(
-        "--since",
-        type=int,
-        default=None,
-        help="Starting log seq (default: current latestSeq from /api/health so history isn't replayed).",
-    )
-    p.add_argument(
-        "--wait-ms",
-        type=int,
-        default=45_000,
-        help="Long-poll timeoutMs per /api/log/wait call (default: 45000, max 55000).",
-    )
-    p.add_argument(
-        "--enter-delay",
-        type=float,
-        default=None,
-        help="Seconds between literal text input and Enter in tmux (default: auto per harness — codex 0.60s, claude 0.20s, agy 0.15s).",
-    )
-    p.add_argument("--dry-run", action="store_true", help="Print routed deliveries without calling tmux.")
-    p.add_argument("--verbose", action="store_true", help="Log ignored non-chat lines and poll diagnostics.")
+    p.add_argument("--gm-all-chat", action="store_true", help="Push all non-GM VASSAL chat into the GM pane")
+    p.add_argument("--gm-reports", action="store_true", help="Forward debounced non-chat VASSAL engine reports to GM")
+    p.add_argument("--report-debounce", type=float, default=None, help="Seconds to batch engine reports when --gm-reports is set (default: 2.0)")
+    p.add_argument("--since", type=int, default=None, help="Starting log seq (default: current latestSeq)")
+    p.add_argument("--wait-ms", type=int, default=45_000, help="Long-poll timeoutMs per /api/log/wait call (default: 45000)")
+    p.add_argument("--enter-delay", type=float, default=None, help="Override tmux text-to-Enter delay")
+    p.add_argument("--no-watchdog", action="store_true", help="Disable stuck-barrier / dropped-Enter watchdog")
+    p.add_argument("--react-nudge-sec", type=float, default=60.0, help="Seconds before nudging an idle AI on a react barrier (default: 60)")
+    p.add_argument("--poll-nudge-sec", type=float, default=150.0, help="Seconds before nudging an idle AI on a poll barrier (default: 150)")
+    p.add_argument("--escalate-after-sec", type=float, default=60.0, help="Seconds after nudge before escalating to GM (default: 60)")
+    p.add_argument("--no-dialog-watch", action="store_true", help="Disable /api/dialogs modal popup alerts")
+    p.add_argument("--dialog-poll-sec", type=float, default=8.0, help="Seconds between /api/dialogs checks (default: 8)")
+    p.add_argument("--dry-run", action="store_true", help="Print routed deliveries without calling tmux")
+    p.add_argument("--verbose", action="store_true", help="Log ignored lines and diagnostics")
     return p
 
 
@@ -299,6 +526,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.enter_delay is not None:
             cfg.enter_delay_sec = max(0.0, args.enter_delay)
         cfg.wait_timeout_ms = max(1_000, min(args.wait_ms, 55_000))
+        cfg.watchdog_enabled = not args.no_watchdog
+        cfg.react_nudge_sec = max(15.0, float(args.react_nudge_sec))
+        cfg.poll_nudge_sec = max(30.0, float(args.poll_nudge_sec))
+        cfg.escalate_after_sec = max(15.0, float(args.escalate_after_sec))
+        cfg.dialog_watch_enabled = not args.no_dialog_watch
+        cfg.dialog_poll_sec = max(2.0, float(args.dialog_poll_sec))
         cfg.dry_run = args.dry_run
         cfg.verbose = args.verbose
 
@@ -311,7 +544,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not cfg.panes:
         print(
             "ERROR: Provide at least one tmux pane via --pane ROLE=TARGET, --config, "
-            "or initialize .his-session.json via vassal-bridge/msg.py init.",
+            "or initialize .his-session.json via `./his init`.",
             file=sys.stderr,
         )
         return 2
@@ -342,8 +575,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 since = int(health.get("logSeq", 0))
             log_info(
                 f"Connected to VASSAL bridge at {cfg.url} | "
-                f"gmAllChat={cfg.gm_all_chat} | human={cfg.human_power or 'unknown'} | "
-                f"startSeq={since} | panes={cfg.panes}"
+                f"human={cfg.human_power or 'unknown'} | watchdog={cfg.watchdog_enabled} | "
+                f"dialogs={cfg.dialog_watch_enabled} | startSeq={since} | panes={cfg.panes}"
             )
             break
         except Exception as e:
@@ -355,6 +588,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     assert since is not None
 
     pending_reports: List[Tuple[int, str]] = []
+    recent_engine_lines: Deque[str] = deque(maxlen=12)
     last_report_time: float = 0.0
     qpath = gm_queue_path_for(config_path)
 
@@ -400,24 +634,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         send_targets([("GM", cfg.panes["GM"])], f"[VASSAL LOG {seq_tag}] {joined}")
         pending_reports = []
 
+    supervisor = SessionSupervisor(cfg, config_path, send_targets)
+
     while running:
         if config_path:
             try:
                 st = os.stat(config_path)
                 if config_mtime is None or st.st_mtime != config_mtime:
                     load_all_config()
-                    log_info(
-                        f"Reloaded config from {config_path} | "
-                        f"gmAllChat={cfg.gm_all_chat} | panes={cfg.panes}"
-                    )
+                    log_info(f"Reloaded config from {config_path} | panes={cfg.panes}")
             except Exception as e:
                 log_warn(f"Failed reloading config {config_path}: {e}")
 
         flush_gm_queue()
+        supervisor.tick()
 
         wait_ms = cfg.wait_timeout_ms
         if gm_queue_has_items(qpath):
             wait_ms = min(wait_ms, 800)
+        if supervisor.has_urgent_timers():
+            wait_ms = min(wait_ms, 5_000)
+        elif cfg.dialog_watch_enabled:
+            wait_ms = min(wait_ms, int(cfg.dialog_poll_sec * 1000))
         if pending_reports:
             rem = cfg.report_debounce_sec - (time.monotonic() - last_report_time)
             if rem <= 0:
@@ -474,7 +712,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             parsed = parse_chat_line(text)
             if parsed is not None:
                 raw_sender, message = parsed
-                target_panes, formatted = route_chat(seq, raw_sender, message, cfg)
+                target_panes, formatted = route_chat(
+                    seq, raw_sender, message, cfg, list(recent_engine_lines)
+                )
+                if formatted.startswith("[HUMAN /"):
+                    recent_engine_lines.clear()
                 if not target_panes:
                     if cfg.verbose:
                         log_info(f"Ignored chat #{seq} (no recipients): {text}")
@@ -485,6 +727,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     grouped_chats.append((key, [formatted]))
             else:
+                recent_engine_lines.append(text)
                 if cfg.gm_reports and "GM" in cfg.panes:
                     pending_reports.append((seq, text))
                     last_report_time = time.monotonic()

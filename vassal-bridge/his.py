@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Concise CLI helper over the VASSAL HTTP JSON Bridge + rules/map.json + rules/cards.json.
+Unified Here I Stand multi-agent CLI (`./his`).
 
-Replaces repetitive inline Python/curl one-liners for the Game Master and Power AIs:
-  - Stateful VASSAL log tailing (`his.py log`)
-  - Compact board/VP/hand/deck/diplomacy summary (`his.py status`)
-  - Accent-insensitive space inspection with decoded control/religion/unrest (`his.py space Basel Zurich`)
-  - Rule 18.3/18.4 Reformation & Counter-Reformation dice breakdown (`his.py refo Basel`)
-  - Shortest land / LOC / sea path checking (`his.py path Vienna Belgrade --power Hapsburgs --loc`)
-  - Card reference search (`his.py card "Papal Bull"`, `his.py card --category Response`)
-  - Debaters, Force Pool, Piece commands, and Card Reconciliation audits
-  - Shorthand dice rolling, chat, and .vsav checkpoint saving
+Single agent-facing interface for both Power AIs and the Game Master:
+  - Queries:    sitrep, hand, status, log, space, refo, interceptors, path, card, table,
+                debaters, pool, piece, dialogs, meta, screenshot
+  - Actions:    play, move, adjust (recruit), command, flip, capture-key, spawn, delete,
+                prop, roll, chat, button
+  - Multi-AI:   send, react, watch, next, diplomacy, poll, memory, strategy, reset,
+                session, init, tag, bootstrap, flush-gm
+  - GM tools:   deal, deal-turn, transfer-random, purge-diplomacy, deck, debate,
+                winter-check, winter-cleanup, audit-cards, turn, undo, save, load
 
-Respects fog-of-war: defaults to `--viewer gm` (never uses `viewer=omni`).
+Auto-detects caller identity from `HIS_ROLE` or `$TMUX_PANE` + `.his-session.json`,
+enforces fog-of-war & GM-only guardrails, and namespaces log cursors per role.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import os
 import re
 import secrets
 import sys
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,11 +37,19 @@ from bridge_common import (
     DEFAULT_SESSION_NAME,
     DEFAULT_URL,
     MAJOR_POWERS,
+    cursor_path_for,
+    detect_caller_role,
+    diplomacy_remaining_seconds,
+    enforce_role_guardrails,
+    find_live_barrier_by_kind,
+    format_duration,
     http_get_json,
     http_post_json,
+    load_runtime,
     load_session_optional,
     norm_key,
     normalize_power,
+    normalize_role,
     repo_root,
     split_csv_args,
 )
@@ -51,6 +61,8 @@ from board import (
     build_space_lookup,
     compute_move_reactors,
     compute_piracy_info,
+    compute_power_forces,
+    compute_turn_draw_counts,
     debater_bonus_map,
     decode_spaces,
     exact_refo_win_prob,
@@ -61,10 +73,13 @@ from board import (
     load_map_json,
     load_tables_json,
     piece_display_name,
+    plan_key_capture,
+    plan_unit_adjustment,
     resolve_space_name,
     space_has_jesuit,
     space_is_fortified,
 )
+from orchestrator import register_orchestrator_subcommands
 
 
 def resolve_base_url(args: argparse.Namespace, session: dict) -> str:
@@ -75,21 +90,109 @@ def resolve_base_url(args: argparse.Namespace, session: dict) -> str:
     return DEFAULT_URL
 
 
-def resolve_viewer(args: argparse.Namespace) -> str:
-    v = getattr(args, "viewer", None) or "gm"
-    if norm_key(v) == "omni":
-        raise ValueError("Refusing to use viewer=omni from his.py (respect fog-of-war).")
-    return v
+def resolve_viewer(args: argparse.Namespace, caller_role: Optional[str]) -> str:
+    explicit = getattr(args, "viewer", None)
+    if explicit:
+        if norm_key(explicit) == "omni":
+            raise PermissionError("Refusing to use viewer=omni from ./his (respect fog-of-war).")
+        norm = normalize_role(explicit)
+        return norm or explicit
+    if caller_role and caller_role in MAJOR_POWERS:
+        return caller_role
+    return "gm"
 
 
-# ==================== Subcommand Handlers ====================
+def resolve_actor(args: argparse.Namespace, caller_role: Optional[str], fallback: str = "GM") -> str:
+    explicit = getattr(args, "actor", None)
+    if explicit:
+        return normalize_power(explicit) or explicit
+    if caller_role:
+        return caller_role
+    return fallback
 
-def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
-    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards"})
-    if args.json:
-        print(json.dumps(state, indent=2))
-        return 0
 
+# ==================== Hand & Status Formatting Helpers ====================
+
+def _card_meta_index() -> Tuple[Dict[int, dict], Dict[str, dict]]:
+    try:
+        cards = load_cards_json()
+    except Exception:
+        return {}, {}
+    by_num: Dict[int, dict] = {}
+    by_title: Dict[str, dict] = {}
+    for c in cards:
+        if isinstance(c.get("number"), int):
+            by_num[c["number"]] = c
+        if c.get("title"):
+            by_title[norm_key(c["title"])] = c
+    return by_num, by_title
+
+
+def _extract_hand_card_info(piece: dict, by_num: Dict[int, dict], by_title: Dict[str, dict]) -> dict:
+    props = piece.get("properties") or {}
+    img = str(piece.get("image") or "")
+    m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
+    num = int(m.group(1)) if m else None
+    raw_name = str(piece.get("name") or piece.get("basicName") or "(unnamed)").strip()
+    meta = (by_num.get(num) if num is not None else None) or by_title.get(norm_key(raw_name)) or {}
+
+    title = meta.get("title") or raw_name
+    if num is None and isinstance(meta.get("number"), int):
+        num = meta["number"]
+    cp = props.get("CP")
+    if cp is None or cp == "":
+        cp = meta.get("cp")
+    category = meta.get("category")
+    if not category:
+        if str(props.get("Home")) == "1":
+            category = "Home"
+        else:
+            cmds_low = " ".join(str(c.get("name") or "").lower() for c in (piece.get("commands") or []))
+            if "mandatory" in cmds_low:
+                category = "Mandatory"
+            elif "combat" in cmds_low:
+                category = "Combat"
+            elif "response" in cmds_low:
+                category = "Response"
+            else:
+                category = "Event"
+    cmds = [
+        str(c.get("name") or "")
+        for c in (piece.get("commands") or [])
+        if str(c.get("name") or "") and str(c.get("name") or "") != "Flip"
+    ]
+    text = meta.get("text") or str(piece.get("cardText") or "")
+    return {
+        "id": piece.get("id"),
+        "number": num,
+        "title": title,
+        "cp": cp,
+        "category": category,
+        "removeAfterPlay": bool(meta.get("removeAfterPlay", False)),
+        "commands": cmds,
+        "text": text,
+    }
+
+
+def _print_hand_cards(side: str, pieces: List[dict], *, brief: bool = False) -> None:
+    by_num, by_title = _card_meta_index()
+    infos = [_extract_hand_card_info(p, by_num, by_title) for p in pieces]
+    infos.sort(key=lambda x: (0 if x["category"] == "Home" else (1 if x["category"] == "Mandatory" else 2), -(int(x["cp"]) if str(x["cp"]).isdigit() else 0), x["title"]))
+    print(f"=== {side} Hand ({len(infos)} card(s)) ===")
+    if not infos:
+        print("  (empty hand)")
+        return
+    for c in infos:
+        num_s = f"#{c['number']:>3}" if c["number"] is not None else "  #?"
+        cp_s = f"{c['cp']} CP" if c["cp"] is not None else "no CP"
+        rem_s = " [REM]" if c["removeAfterPlay"] else ""
+        cmd_s = ", ".join(c["commands"]) if c["commands"] else "(none)"
+        print(f"  {num_s} {c['title']:<26} ({cp_s}, {c['category']}{rem_s}) id={c['id']} | {cmd_s}")
+        if not brief and c["text"]:
+            print(f"       {c['text']}")
+
+
+def _print_status_from_state(state: dict, session: dict, session_path: Optional[str]) -> Tuple[dict, dict, DiplomacyState]:
     turn = (state.get("turn") or {}).get("turn", "?")
     seated = state.get("seatedSide") or "?"
     log_seq = state.get("logSeq", 0)
@@ -101,6 +204,7 @@ def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, _session: d
     pc_map = maps.get("Power Cards") or {}
     rulers = extract_rulers(pc_map)
     wars, allies = extract_diplomacy(live_map)
+    diplo = DiplomacyState(wars, allies)
 
     print(f"=== HIS Turn {turn} | Human: {seated} | LogSeq: #{log_seq} ===")
     vp_pairs = [(p, gp.get(POWERS[p]["vpProp"])) for p in MAJOR_POWERS]
@@ -110,10 +214,11 @@ def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, _session: d
     hand_parts = [f"{p} {(hands.get(p) or {}).get('count', '?')}" for p in MAJOR_POWERS]
     print("Hands:     " + " | ".join(hand_parts))
 
-    # Key counts & Jesuit Universities / active markers from decoded Map
+    decoded: Dict[str, dict] = {}
+    sea_pieces: Dict[str, List[dict]] = {}
     try:
         map_json = load_map_json()
-        decoded, _seas = decode_spaces(live_map, map_json)
+        decoded, sea_pieces = decode_spaces(live_map, map_json)
         key_counts: Counter = Counter()
         elec_prot = 0
         jesuits: List[str] = []
@@ -143,7 +248,6 @@ def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, _session: d
     ]
     print("Tracks:    " + " | ".join(rel_bits))
 
-    # Captives & special markers on Power Cards and Map
     captives: List[str] = []
     minus_cards: List[str] = []
     for p in pc_map.get("pieces") or []:
@@ -200,63 +304,228 @@ def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, _session: d
     print("Decks:     " + " | ".join(key_decks))
     print("At War:    " + (", ".join(wars) if wars else "(none)"))
     print("Allied:    " + (", ".join(allies) if allies else "(none)"))
+
+    if session_path and session:
+        try:
+            rt = load_runtime(session_path, session)
+            sb: List[str] = [f"phase={rt.get('phase', 'action')}"]
+            if rt.get("diplomacyOpen"):
+                rem = diplomacy_remaining_seconds(rt)
+                sb.append(f"Diplo=OPEN({format_duration(rem)} left)" if (rem is not None and rem > 0) else "Diplo=OPEN")
+            else:
+                sb.append("Diplo=closed")
+            if rt.get("consecutivePasses"):
+                sb.append(f"Passes={rt['consecutivePasses']}/6")
+            pf = find_live_barrier_by_kind(rt, "poll")
+            if pf:
+                sb.append(f"Poll='{pf[1].get('label') or 'active'}'(pending={len(pf[1].get('pending') or [])})")
+            rf = find_live_barrier_by_kind(rt, "react")
+            if rf:
+                sb.append(f"React='{rf[1].get('label') or 'active'}'(owner={rf[0]})")
+            print("Session:   " + " | ".join(sb))
+        except Exception:
+            pass
+
+    return decoded, sea_pieces, diplo
+
+
+# ==================== Subcommand Handlers ====================
+
+def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards"})
+    if args.json:
+        print(json.dumps(state, indent=2))
+        return 0
+    _print_status_from_state(state, session, sp)
     return 0
 
 
-def resolve_cursor_path(args: argparse.Namespace, session_path: Optional[str]) -> str:
-    if args.cursor_file:
-        return os.path.abspath(args.cursor_file)
-    base_dir = os.path.dirname(session_path) if session_path else repo_root()
-    return os.path.join(base_dir, DEFAULT_CURSOR_NAME)
+def resolve_cursor_path(args: argparse.Namespace, viewer: str, session_path: Optional[str]) -> str:
+    explicit = getattr(args, "cursor_file", None)
+    if explicit:
+        return os.path.abspath(explicit)
+    return cursor_path_for(viewer, session_path)
 
 
-def cmd_log(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, session_path: Optional[str]) -> int:
-    cursor_path = resolve_cursor_path(args, session_path)
-    stored_since = 0
-    if os.path.isfile(cursor_path):
+def _fetch_log_delta(
+    base_url: str,
+    viewer: str,
+    session_path: Optional[str],
+    *,
+    since: Optional[int] = None,
+    last: Optional[int] = None,
+    read_all: bool = False,
+    limit: int = 200,
+    advance: bool = True,
+    cursor_file: Optional[str] = None,
+    first_run_tail: Optional[int] = None,
+) -> Tuple[int, int, List[dict], dict]:
+    cpath = os.path.abspath(cursor_file) if cursor_file else cursor_path_for(viewer, session_path)
+    stored_since: Optional[int] = None
+    if os.path.isfile(cpath):
         try:
-            with open(cursor_path, "r", encoding="utf-8") as f:
+            with open(cpath, "r", encoding="utf-8") as f:
                 stored_since = int(f.read().strip() or "0")
         except Exception:
             stored_since = 0
+    elif norm_key(viewer) == "gm":
+        # Backward compat: seed GM cursor from legacy `.his-log-cursor` if present
+        base_dir = os.path.dirname(session_path) if session_path else repo_root()
+        legacy = os.path.join(base_dir, DEFAULT_CURSOR_NAME)
+        if os.path.isfile(legacy):
+            try:
+                with open(legacy, "r", encoding="utf-8") as f:
+                    stored_since = int(f.read().strip() or "0")
+            except Exception:
+                stored_since = 0
 
-    if args.all:
-        since = 0
-    elif args.since is not None:
-        since = max(0, int(args.since))
-    elif args.last is not None:
+    if read_all:
+        eff_since = 0
+    elif since is not None:
+        eff_since = max(0, int(since))
+    elif last is not None:
         health = http_get_json(base_url, "/api/health")
         latest = int(health.get("logSeq", 0))
-        since = max(0, latest - int(args.last))
+        eff_since = max(0, latest - int(last))
+    elif stored_since is not None:
+        eff_since = stored_since
+    elif first_run_tail is not None:
+        health = http_get_json(base_url, "/api/health")
+        latest = int(health.get("logSeq", 0))
+        eff_since = max(0, latest - int(first_run_tail))
     else:
-        since = stored_since
+        eff_since = 0
 
-    data = http_get_json(base_url, "/api/log", {"since": since, "limit": args.limit})
-    latest_seq = int(data.get("latestSeq", since))
+    data = http_get_json(base_url, "/api/log", {"since": eff_since, "limit": limit})
+    latest_seq = int(data.get("latestSeq", eff_since))
 
-    # Handle VASSAL restart where latestSeq dropped below stored cursor
-    if not args.all and args.since is None and args.last is None and latest_seq < since:
-        since = 0
-        data = http_get_json(base_url, "/api/log", {"since": 0, "limit": args.limit})
+    if not read_all and since is None and last is None and latest_seq < eff_since:
+        eff_since = 0
+        data = http_get_json(base_url, "/api/log", {"since": 0, "limit": limit})
         latest_seq = int(data.get("latestSeq", 0))
 
     entries = data.get("entries") or []
-    if args.json:
-        print(json.dumps(data, indent=2))
-    else:
-        if not entries:
-            print(f"(no new log entries after #{since}; latestSeq=#{latest_seq})")
-        else:
-            for e in entries:
-                print(f"#{e.get('seq')}: {e.get('text', '')}")
-
-    if not args.no_advance and args.last is None and args.since is None:
+    if advance and last is None and since is None:
         new_cursor = max(latest_seq, max((int(e.get("seq", 0)) for e in entries), default=latest_seq))
         try:
-            with open(cursor_path, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(os.path.abspath(cpath)), exist_ok=True)
+            with open(cpath, "w", encoding="utf-8") as f:
                 f.write(f"{new_cursor}\n")
         except OSError:
             pass
+    return eff_since, latest_seq, entries, data
+
+
+def cmd_log(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, session_path: Optional[str]) -> int:
+    since, latest_seq, entries, data = _fetch_log_delta(
+        base_url,
+        viewer,
+        session_path,
+        since=args.since,
+        last=args.last,
+        read_all=bool(args.all),
+        limit=args.limit,
+        advance=not args.no_advance,
+        cursor_file=args.cursor_file,
+    )
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if not entries:
+        print(f"(no new log entries for {viewer} after #{since}; latestSeq=#{latest_seq})")
+    else:
+        for e in entries:
+            print(f"#{e.get('seq')}: {e.get('text', '')}")
+    return 0
+
+
+def cmd_hand(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    side = normalize_role(args.side) if args.side else (viewer if viewer in MAJOR_POWERS else None)
+    if not side or side not in MAJOR_POWERS:
+        print("ERROR: Specify --side <MajorPower> (or run inside a power pane / pass --viewer <Power>).", file=sys.stderr)
+        return 2
+    data = http_get_json(base_url, "/api/hand", {"side": side, "viewer": viewer})
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    _print_hand_cards(side, data.get("pieces") or [], brief=bool(args.brief))
+    return 0
+
+
+def cmd_sitrep(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
+    """
+    One-call impulse startup digest:
+      1. Compact status (VP, hands, keys, rulers, tracks, flags, decks, wars/allies, session)
+      2. Recent VASSAL log delta since this viewer's last check (advances per-viewer cursor)
+      3. Own private hand (if viewer is a Major Power)
+      4. Own on-map armies, leaders, fleets, sieges, unrest, and force-pool summary
+    """
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards,Land/Naval Units"})
+    since, latest_seq, entries, _log_raw = _fetch_log_delta(
+        base_url,
+        viewer,
+        sp,
+        limit=args.log_limit,
+        advance=not args.no_advance,
+        first_run_tail=25,
+    )
+
+    target_power = normalize_role(args.power) if args.power else (viewer if viewer in MAJOR_POWERS else None)
+
+    if args.json:
+        out: Dict[str, Any] = {"state": state, "logSince": since, "latestSeq": latest_seq, "logEntries": entries}
+        if target_power and target_power in MAJOR_POWERS:
+            map_json = load_map_json()
+            live_map = (state.get("maps") or {}).get("Map") or {}
+            pool_map = (state.get("maps") or {}).get("Land/Naval Units") or {}
+            decoded, sea_pieces = decode_spaces(live_map, map_json)
+            diplo = DiplomacyState.from_map(live_map)
+            out["forces"] = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_map.get("pieces") or [])
+        print(json.dumps(out, indent=2))
+        return 0
+
+    decoded, sea_pieces, diplo = _print_status_from_state(state, session, sp)
+
+    print(f"\n=== Recent Log (#{since + 1}..#{latest_seq}, {len(entries)} line(s)) ===")
+    if not entries:
+        print("  (no new entries since last check)")
+    else:
+        for e in entries[-args.log_limit:]:
+            print(f"  #{e.get('seq')}: {e.get('text', '')}")
+
+    if target_power and target_power in MAJOR_POWERS:
+        hands = state.get("hands") or {}
+        hdata = hands.get(target_power) or {}
+        if hdata.get("accessible") and "pieces" in hdata:
+            print()
+            _print_hand_cards(target_power, hdata["pieces"], brief=bool(args.brief_hand))
+
+        pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
+        forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_pieces)
+        print(f"\n=== {target_power} Forces ===")
+        if forces["armies"]:
+            for a in forces["armies"]:
+                u_str = ", ".join(f"{v} {k}" for k, v in a["units"].items())
+                ldr_s = f" + {', '.join(a['leaders'])}" if a["leaders"] else ""
+                fort_s = " [fort]" if a["fortified"] else ""
+                ctrl_s = f" (ctrl={a['controller']})" if a["controller"] != target_power else ""
+                print(f"  {a['space']:<16} {u_str or 'leader only'}{ldr_s}{fort_s}{ctrl_s}")
+        else:
+            print("  Armies: (none)")
+        nav_parts = [f"{n['space']}({n['count']})" for n in forces["navalPorts"]] + [
+            f"[{n['seaZone']}]({n['count']})" for n in forces["navalSeas"]
+        ]
+        if nav_parts:
+            print("  Naval:  " + ", ".join(nav_parts))
+        if forces["sieges"]:
+            print("  Sieges: " + ", ".join(forces["sieges"]))
+        if forces["unrestSpaces"]:
+            print("  Unrest: " + ", ".join(forces["unrestSpaces"]))
+        pool_s = forces.get("pool") or {}
+        if pool_s:
+            denoms = ", ".join(f"{v}x{k}" for k, v in pool_s.get("landCounters", {}).items()) or "none"
+            print(f"  Pool:   {pool_s.get('landStrength', 0)} land ({denoms}) | {pool_s.get('squadrons', 0)} ship(s)")
+
     return 0
 
 
@@ -1139,8 +1408,7 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
             actions_done.append(f"controller already {want_ctrl}")
         elif sp["key"]:
             print(
-                f"ERROR: {sp_name} is a Key space — key control swaps require moving Key markers between Map and Power Cards. "
-                "Inspect markers with `his.py space` and move the appropriate Key counter.",
+                f"ERROR: {sp_name} is a Key space — use `./his capture-key {sp_name} --by {want_ctrl}` instead.",
                 file=sys.stderr,
             )
             return 2
@@ -1602,14 +1870,528 @@ def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _se
     return 0
 
 
+# ==================== New Unified Harness Verbs ====================
+
+def _match_hand_card(query: str, pieces: List[dict]) -> dict:
+    by_num, by_title = _card_meta_index()
+    enriched = [(_extract_hand_card_info(p, by_num, by_title), p) for p in pieces]
+    q = query.strip()
+    q_norm = norm_key(q)
+    if not q_norm:
+        raise ValueError("Provide a card title, substring, or card number.")
+
+    if q_norm.isdigit():
+        num = int(q_norm)
+        for info, pc in enriched:
+            if info["number"] == num:
+                return {"info": info, "piece": pc}
+        raise ValueError(f"Card #{num} not found in hand.")
+
+    # Exact pieceId match
+    for info, pc in enriched:
+        if str(pc.get("id")) == q:
+            return {"info": info, "piece": pc}
+
+    # Exact title match
+    exact = [(info, pc) for info, pc in enriched if norm_key(info["title"]) == q_norm]
+    if len(exact) == 1:
+        return {"info": exact[0][0], "piece": exact[0][1]}
+
+    # Prefix match
+    pref = [(info, pc) for info, pc in enriched if norm_key(info["title"]).startswith(q_norm)]
+    if len(pref) == 1:
+        return {"info": pref[0][0], "piece": pref[0][1]}
+
+    # Substring match
+    sub = [(info, pc) for info, pc in enriched if q_norm in norm_key(info["title"])]
+    if len(sub) == 1:
+        return {"info": sub[0][0], "piece": sub[0][1]}
+    if len(sub) > 1:
+        names = ", ".join(info["title"] for info, _ in sub)
+        raise ValueError(f"Ambiguous card query '{query}' — matches: {names}")
+    raise ValueError(f"Card '{query}' not found in hand.")
+
+
+def cmd_play(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    side = normalize_role(args.actor) if args.actor and args.actor != "GM" else (viewer if viewer in MAJOR_POWERS else None)
+    if not side or side not in MAJOR_POWERS:
+        print("ERROR: Specify a Major Power via HIS_ROLE or --actor <Power>.", file=sys.stderr)
+        return 2
+
+    hand_resp = http_get_json(base_url, "/api/hand", {"side": side, "viewer": viewer})
+    pieces = hand_resp.get("pieces") or []
+    matched = _match_hand_card(args.card, pieces)
+    info = matched["info"]
+    pc = matched["piece"]
+    cmds = info["commands"]
+
+    if args.give:
+        target_p = normalize_role(args.give)
+        if not target_p or target_p not in MAJOR_POWERS:
+            print(f"ERROR: Unknown --give power '{args.give}'.", file=sys.stderr)
+            return 2
+        give_cmd = next((c for c in cmds if "give" in c.lower() and target_p.lower()[:4] in c.lower()), None)
+        if not give_cmd:
+            print(f"ERROR: No 'Give to {target_p}' command enabled on {info['title']} (available: {cmds}).", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            print(f"[DRY-RUN] {side}: {give_cmd} on #{info['number']} {info['title']} ({pc['id']})")
+            return 0
+        resp = http_post_json(base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": give_cmd, "actor": side})
+        if args.json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"{side} gave #{info['number']} {info['title']} -> {target_p} via '{give_cmd}'")
+        return 0
+
+    mode = (args.mode or "").strip().lower()
+    if not mode:
+        print("ERROR: Specify --as <cp|event|mandatory|combat|response|discard> or --give <Power>.", file=sys.stderr)
+        return 2
+
+    if mode == "discard":
+        disc_cmd = next((c for c in cmds if "discard" in c.lower()), None)
+        if args.dry_run:
+            print(f"[DRY-RUN] {side}: discard #{info['number']} {info['title']} ({pc['id']})")
+            return 0
+        if disc_cmd:
+            resp = http_post_json(base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": disc_cmd, "actor": side})
+        else:
+            resp = http_post_json(base_url, "/api/pieces/move", {"pieceId": pc["id"], "deck": "Discard Pile", "actor": side})
+        if args.json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"{side} discarded #{info['number']} {info['title']} ({info['cp']} CP)")
+        return 0
+
+    def find_cmd(needles: Tuple[str, ...]) -> Optional[str]:
+        for nd in needles:
+            for c in cmds:
+                if nd in c.lower():
+                    return c
+        return None
+
+    chosen_cmd: Optional[str] = None
+    if mode == "cp":
+        chosen_cmd = find_cmd(("play for cp", "cp"))
+    elif mode == "mandatory":
+        chosen_cmd = find_cmd(("play mandatory", "mandatory"))
+    elif mode == "event":
+        chosen_cmd = find_cmd(("play as event", "play mandatory", "event"))
+    elif mode == "combat":
+        chosen_cmd = find_cmd(("play as combat", "combat"))
+    elif mode == "response":
+        chosen_cmd = find_cmd(("play as response", "response"))
+    else:
+        print(f"ERROR: Unknown --as mode '{mode}'. Choose: cp, event, mandatory, combat, response, discard.", file=sys.stderr)
+        return 2
+
+    if not chosen_cmd:
+        print(
+            f"ERROR: Command for --as {mode} not enabled on #{info['number']} {info['title']} (available: {cmds}).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.dry_run:
+        print(f"[DRY-RUN] {side}: '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, id={pc['id']})")
+        return 0
+
+    resp = http_post_json(base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": chosen_cmd, "actor": side})
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"{side} executed '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, logSeq=#{resp.get('logSeq', '?')})")
+    for ln in resp.get("newLogLines") or []:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_adjust(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    actor = normalize_power(args.actor) or args.actor
+    power = normalize_power(args.power) if args.power else (actor if actor in MAJOR_POWERS else (viewer if viewer in MAJOR_POWERS else None))
+    if not power:
+        print("ERROR: Specify --power <Power> (or run inside a power pane).", file=sys.stderr)
+        return 2
+
+    delta = int(args.delta) if getattr(args, "delta", None) is not None else int(getattr(args, "count", 0))
+    if delta == 0:
+        print("ERROR: Provide non-zero --delta (e.g. +2 or -1) or --count.", file=sys.stderr)
+        return 2
+
+    map_json = load_map_json()
+    sp_idx, sea_idx = build_space_lookup(map_json)
+    sp_name, sea_name = resolve_space_name(args.space, sp_idx, sea_idx)
+    if not sp_name and not sea_name:
+        print(f"ERROR: Unknown space or sea zone '{args.space}'.", file=sys.stderr)
+        return 2
+
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Land/Naval Units"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+
+    commands_by_id: Dict[str, List[str]] = {}
+    if sp_name:
+        dest_payload: Dict[str, Any] = {"map": "Map", "region": decoded[sp_name]["vassalRegion"]}
+        # Fetch exact right-click commands for pieces in target space so flip commands are never guessed
+        try:
+            cmd_map = http_get_json(
+                base_url,
+                "/api/map",
+                {"name": "Map", "viewer": viewer, "locations": decoded[sp_name]["vassalRegion"], "includeCommands": "true"},
+            )
+            for pc in cmd_map.get("pieces") or []:
+                commands_by_id[pc["id"]] = [c.get("name", "") for c in (pc.get("commands") or [])]
+        except Exception:
+            pass
+    else:
+        dest_payload = {"map": "Map", "zone": sea_name}
+
+    plan = plan_unit_adjustment(
+        decoded[sp_name] if sp_name else None,
+        sea_pieces.get(sea_name, []) if sea_name else None,
+        pool_pieces,
+        power,
+        args.type,
+        delta,
+        dest_payload=dest_payload,
+        actor=actor,
+        eliminated_ships=bool(getattr(args, "eliminated", False)),
+        commands_by_id=commands_by_id,
+    )
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(plan, indent=2))
+            return 0
+        loc_lbl = sp_name or sea_name
+        print(f"[DRY-RUN] Adjust {power} {plan['kind']} at {loc_lbl} (delta={delta:+d}):")
+        print(f"  Remove: {plan['removed'] or '(none)'}")
+        print(f"  Add:    {plan['added'] or '(none)'}")
+        print(f"  Batch:  {len(plan['actions'])} step(s)")
+        return 0
+
+    resp = http_post_json(base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+    if args.json:
+        print(json.dumps({"plan": plan, "response": resp}, indent=2))
+        return 0
+    loc_lbl = sp_name or sea_name
+    tot_s = f" ({plan['currentTotal']} -> {plan['targetTotal']})" if "currentTotal" in plan else ""
+    print(
+        f"Adjusted {power} {plan['kind']} at {loc_lbl} ({delta:+d}){tot_s}: "
+        f"removed={len(plan['removed'])}, added={len(plan['added'])} (logSeq=#{resp.get('logSeq', '?')})"
+    )
+    return 0
+
+
+def cmd_capture_key(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    actor = normalize_power(args.actor) or args.actor
+    target_p = normalize_power(args.by) if args.by else (actor if actor in MAJOR_POWERS else None)
+    if not target_p:
+        print("ERROR: Specify --by <Power>.", file=sys.stderr)
+        return 2
+
+    map_json = load_map_json()
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+
+    plan = plan_key_capture(live_map, pc_map, map_json, args.space, target_p, actor=actor)
+    if plan.get("alreadyControlled"):
+        print(f"{plan['space']} is already controlled by {target_p}.")
+        return 0
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(plan, indent=2))
+            return 0
+        print(f"[DRY-RUN] Capture Key {plan['space']}: {plan['oldController']} -> {plan['newController']}")
+        for n in plan.get("notes") or []:
+            print(f"  - {n}")
+        return 0
+
+    resp = http_post_json(base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+    if args.json:
+        print(json.dumps({"plan": plan, "response": resp}, indent=2))
+        return 0
+    print(f"Captured Key {plan['space']}: {plan['oldController']} -> {plan['newController']} (logSeq=#{resp.get('logSeq', '?')})")
+    for n in plan.get("notes") or []:
+        print(f"  - {n}")
+    return 0
+
+
+def cmd_deal_turn(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    map_json = load_map_json()
+    tables_json = load_tables_json()
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Power Cards"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+
+    calc = compute_turn_draw_counts(live_map, pc_map, map_json, tables_json)
+    overrides: Dict[str, int] = {}
+    for spec in split_csv_args(args.override):
+        if ":" not in spec:
+            print(f"ERROR: Expected --override Power:Count (e.g. Ottoman:6), got '{spec}'.", file=sys.stderr)
+            return 2
+        rp, rc = spec.split(":", 1)
+        p = normalize_power(rp)
+        if not p or p not in MAJOR_POWERS:
+            print(f"ERROR: Unknown power '{rp}' in --override.", file=sys.stderr)
+            return 2
+        overrides[p] = int(rc)
+
+    for row in calc["draws"]:
+        if row["power"] in overrides:
+            row["totalDraw"] = overrides[row["power"]]
+            row["overridden"] = True
+
+    if args.json and args.dry_run:
+        print(json.dumps(calc, indent=2))
+        return 0
+
+    print("=== Phase 2 Card Draw Calculation ===")
+    for row in calc["draws"]:
+        rb = f" +{row['rulerBonus']} ({row['ruler']})" if row["rulerBonus"] else f" ({row['ruler']})"
+        mods = f" mods={row['cardModifiers']}" if row["cardModifiers"] else ""
+        unr = f" [UNREST skipped: {','.join(row['unrestSkipped'])}]" if row["unrestSkipped"] else ""
+        ovr = " [OVERRIDE]" if row.get("overridden") else ""
+        print(f"  {row['power']:<11} -> {row['totalDraw']} card(s)  [{row['basis']} -> {row['baseCards']}{rb}{mods}{unr}]{ovr}")
+
+    if calc["unreturnedHomes"]:
+        print("WARN: Unreturned played Home Cards on Power Cards: " + ", ".join(calc["unreturnedHomes"]))
+        if not args.dry_run and not args.force:
+            print("Refusing to deal while Home Cards remain unreturned (pass --force or return them first).", file=sys.stderr)
+            return 1
+
+    if args.dry_run:
+        print("[DRY-RUN] Re-run without --dry-run to purge stray (D) cards and deal.")
+        return 0
+
+    actor = normalize_power(args.actor) or args.actor
+    purge_resp = http_post_json(base_url, "/api/decks/purge-diplomacy", {"deck": args.deck, "actor": actor})
+    if purge_resp.get("purgedCount"):
+        print(f"Purged {purge_resp['purgedCount']} stray (D) card(s) back to Diplomacy Deck.")
+
+    dealt = []
+    for row in calc["draws"]:
+        cnt = int(row["totalDraw"])
+        if cnt <= 0:
+            continue
+        resp = http_post_json(base_url, "/api/decks/draw", {"deck": args.deck, "count": cnt, "toSide": row["power"], "actor": actor})
+        dealt.append({"power": row["power"], "count": resp.get("drawnCount", 0), "remaining": resp.get("remainingInDeck")})
+
+    if args.json:
+        print(json.dumps({"calc": calc, "dealt": dealt}, indent=2))
+        return 0
+    rem = dealt[-1]["remaining"] if dealt else "?"
+    print("Dealt: " + " | ".join(f"{r['power']} +{r['count']}" for r in dealt) + f" (Cards remaining={rem})")
+    return 0
+
+
+def cmd_command(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    piece_ids = split_csv_args(args.piece_ids)
+    if not piece_ids:
+        print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
+        return 2
+    actor = normalize_power(args.actor) or args.actor
+    payload: Dict[str, Any] = {"pieceIds": piece_ids, "command": args.cmd_name, "actor": actor}
+    resp = http_post_json(base_url, "/api/pieces/command", payload)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Executed '{args.cmd_name}' on {len(piece_ids)} piece(s) (logSeq=#{resp.get('logSeq', '?')})")
+    for ln in resp.get("newLogLines") or []:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    piece_ids = split_csv_args(args.piece_ids)
+    if not piece_ids:
+        print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
+        return 2
+    actor = normalize_power(args.actor) or args.actor
+    resp = http_post_json(base_url, "/api/pieces/delete", {"pieceIds": piece_ids, "actor": actor})
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Deleted {len(piece_ids)} piece(s) (logSeq=#{resp.get('logSeq', '?')})")
+    return 0
+
+
+def cmd_deck(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    actor = normalize_power(args.actor) or args.actor
+    if args.deck_action == "shuffle":
+        resp = http_post_json(base_url, "/api/decks/shuffle", {"deck": args.name, "actor": actor})
+        if args.json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"Shuffled deck '{args.name}' (logSeq=#{resp.get('logSeq', '?')})")
+        return 0
+    payload: Dict[str, Any] = {"deck": args.name, "actor": actor}
+    if args.to:
+        payload["toDeck"] = args.to
+    if args.force:
+        payload["force"] = True
+    resp = http_post_json(base_url, "/api/decks/send", payload)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(f"Sent deck '{args.name}' -> '{resp.get('toDeck', args.to or 'target')}' (moved={resp.get('movedCount', '?')})")
+    return 0
+
+
+def cmd_button(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    actor = normalize_power(args.actor) or args.actor
+    payload: Dict[str, Any] = {"name": args.name, "actor": actor}
+    if args.map:
+        payload["map"] = args.map
+    resp = http_post_json(base_url, "/api/buttons/trigger", payload)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Triggered button '{args.name}' (logSeq=#{resp.get('logSeq', '?')})")
+    for ln in resp.get("newLogLines") or []:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_turn(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    actor = normalize_power(args.actor) or args.actor
+    payload: Dict[str, Any] = {"action": args.turn_action, "actor": actor}
+    if args.value is not None:
+        payload["value"] = str(args.value)
+    resp = http_post_json(base_url, "/api/turn", payload)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    t_info = resp.get("turn") or {}
+    print(f"Turn action '{args.turn_action}' complete -> Turn {t_info.get('turn', '?')} (logSeq=#{resp.get('logSeq', '?')})")
+    return 0
+
+
+def cmd_undo(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    resp = http_post_json(base_url, "/api/undo", {"count": int(args.count)})
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Undid {resp.get('undone', args.count)} VASSAL command(s) (logSeq=#{resp.get('logSeq', '?')})")
+    return 0
+
+
+def cmd_load(args: argparse.Namespace, base_url: str, _viewer: str, session: dict, session_path: Optional[str]) -> int:
+    raw = args.name.strip()
+    if os.path.isabs(raw) or os.sep in raw:
+        in_path = os.path.abspath(raw)
+    else:
+        saves_dir = session.get("savesDir") or "saves"
+        base_dir = os.path.dirname(session_path) if session_path else repo_root()
+        fname = raw if raw.endswith(".vsav") else f"{raw}.vsav"
+        in_path = os.path.abspath(os.path.join(base_dir, saves_dir, fname))
+    payload: Dict[str, Any] = {"path": in_path}
+    if args.side:
+        payload["side"] = normalize_role(args.side) or args.side
+    resp = http_post_json(base_url, "/api/game/load", payload)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Loaded checkpoint: {in_path} (logSeq=#{resp.get('logSeq', '?')})")
+    return 0
+
+
+def cmd_dialogs(args: argparse.Namespace, base_url: str, _viewer: str, session: dict, _sp: Optional[str]) -> int:
+    if args.dialog_action == "respond":
+        caller_role, _ = detect_caller_role(session)
+        if caller_role and caller_role != "GM":
+            print("ERROR: Only GM can respond to VASSAL dialogs.", file=sys.stderr)
+            return 2
+        payload: Dict[str, Any] = {}
+        if args.title:
+            payload["title"] = args.title
+        if args.button:
+            payload["button"] = args.button
+        if args.select:
+            payload["select"] = args.select
+        if args.text is not None:
+            payload["text"] = args.text
+        if args.dismiss:
+            payload["dismiss"] = True
+        resp = http_post_json(base_url, "/api/dialogs/respond", payload)
+        if args.json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"Dialog '{resp.get('title', '')}' responded: button={resp.get('clickedButton')} dismissed={resp.get('dismissed', False)}")
+        return 0
+
+    data = http_get_json(base_url, "/api/dialogs")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    dlgs = data.get("dialogs") or []
+    if not dlgs:
+        print("No showing VASSAL dialogs.")
+        return 0
+    for i, d in enumerate(dlgs, start=1):
+        modal = "MODAL" if d.get("modal") else "non-modal"
+        print(f"Dialog #{i} [{modal}] title={d.get('title')!r} buttons={d.get('buttons')}")
+        for txt in d.get("texts") or []:
+            print(f"  text: {txt}")
+        for cb in d.get("combos") or []:
+            print(f"  combo (selected={cb.get('selected')!r}): {cb.get('items')}")
+    return 0
+
+
+def cmd_meta(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    data = http_get_json(base_url, "/api/meta", {"includeRegions": "true" if args.regions else "false"})
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if args.buttons:
+        print("=== Buttons ===")
+        for b in data.get("buttons") or []:
+            print(f"  {b}")
+    elif args.slots:
+        q = norm_key(args.search or "")
+        print("=== Spawnable Palette Slots ===")
+        for s in data.get("pieceSlots") or []:
+            name = s.get("name") if isinstance(s, dict) else str(s)
+            if not q or q in norm_key(name):
+                print(f"  {name}")
+    else:
+        print("Maps:   ", ", ".join(m.get("name", "") for m in (data.get("maps") or [])))
+        print("Buttons:", len(data.get("buttons") or []), "(pass --buttons to list)")
+        print("Slots:  ", len(data.get("pieceSlots") or []), "(pass --slots [--search ...] to list)")
+    return 0
+
+
+def cmd_screenshot(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+    params: Dict[str, Any] = {"map": args.map, "viewer": viewer, "maxSize": args.max_size}
+    if args.region:
+        params["region"] = args.region
+    if args.zone:
+        params["zone"] = args.zone
+    if args.save_to:
+        params["saveTo"] = os.path.abspath(args.save_to)
+    else:
+        out_dir = os.path.join(repo_root(), "saves")
+        os.makedirs(out_dir, exist_ok=True)
+        params["saveTo"] = os.path.join(out_dir, f"screenshot-{int(time.time())}.png")
+    resp = http_get_json(base_url, "/api/screenshot", params)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(f"Saved screenshot: {resp.get('path')} ({resp.get('width')}x{resp.get('height')}, {resp.get('bytes')} bytes)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     def make_common_parser(suppress_defaults: bool) -> argparse.ArgumentParser:
         cp = argparse.ArgumentParser(add_help=False)
         d_none = argparse.SUPPRESS if suppress_defaults else None
-        d_gm = argparse.SUPPRESS if suppress_defaults else "gm"
         d_false = argparse.SUPPRESS if suppress_defaults else False
         cp.add_argument("--url", default=d_none, help="VASSAL bridge URL (default: from .his-session.json or 127.0.0.1:18421)")
-        cp.add_argument("--viewer", default=d_gm, help="Visibility viewer (default: gm; Power AIs pass their own power)")
+        cp.add_argument("--viewer", default=d_none, help="Visibility viewer (auto-detected via HIS_ROLE / TMUX_PANE; default: gm)")
         cp.add_argument("--config", default=d_none, help="Path to .his-session.json")
         cp.add_argument("--json", action="store_true", default=d_false, help="Output raw JSON")
         return cp
@@ -1618,7 +2400,8 @@ def build_parser() -> argparse.ArgumentParser:
     common_sub = make_common_parser(suppress_defaults=True)
 
     p = argparse.ArgumentParser(
-        description="Concise CLI helper for Here I Stand VASSAL bridge + map/card/table references.",
+        prog="./his",
+        description="Unified Here I Stand multi-agent CLI (sole interface for Power AIs & GM).",
         parents=[common],
     )
     sub = p.add_subparsers(dest="command", required=True)
@@ -1626,15 +2409,28 @@ def build_parser() -> argparse.ArgumentParser:
     def add_sub(name: str, **kwargs: Any) -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[common_sub], **kwargs)
 
-    p_st = add_sub("status", help="Compact Turn, VP, Hands, Keys, Rulers, Tracks, Flags, Decks, and Diplomacy overview.")
+    # --- Queries ---
+    p_sit = add_sub("sitrep", help="1-call impulse startup: status + per-role log delta + own hand + own forces/pool.")
+    p_sit.add_argument("--power", default=None, help="Power whose forces to summarize (defaults to own role)")
+    p_sit.add_argument("--log-limit", type=int, default=40, help="Max recent log lines to print (default: 40)")
+    p_sit.add_argument("--brief-hand", action="store_true", help="Omit verbatim card text in hand section")
+    p_sit.add_argument("--no-advance", action="store_true", help="Do not advance per-viewer log cursor")
+    p_sit.set_defaults(func=cmd_sitrep)
+
+    p_hnd = add_sub("hand", help="Inspect own private hand (card #, CP, category, piece ID, enabled commands, text).")
+    p_hnd.add_argument("--side", default=None, help="Power hand to read (defaults to own role)")
+    p_hnd.add_argument("--brief", action="store_true", help="Omit verbatim card text")
+    p_hnd.set_defaults(func=cmd_hand)
+
+    p_st = add_sub("status", help="Compact Turn, VP, Hands, Keys, Rulers, Tracks, Flags, Decks, Diplomacy & Session overview.")
     p_st.set_defaults(func=cmd_status)
 
-    p_log = add_sub("log", help="Tail new VASSAL log lines (auto-advances persistent cursor).")
+    p_log = add_sub("log", help="Tail new VASSAL log lines (uses per-viewer cursor under .his-cursors/).")
     p_log.add_argument("--since", type=int, default=None, help="Read entries after this sequence number")
-    p_log.add_argument("--last", "--tail", dest="last", type=int, default=None, help="Read the last N entries without moving stored cursor")
+    p_log.add_argument("--last", "--tail", dest="last", type=int, default=None, help="Read last N entries without moving cursor")
     p_log.add_argument("--all", action="store_true", help="Read from sequence 0")
     p_log.add_argument("--limit", type=int, default=200, help="Max entries to fetch (default: 200)")
-    p_log.add_argument("--no-advance", action="store_true", help="Do not update the stored log cursor")
+    p_log.add_argument("--no-advance", action="store_true", help="Do not advance stored log cursor")
     p_log.add_argument("--cursor-file", default=None, help="Custom cursor file path")
     p_log.set_defaults(func=cmd_log)
 
@@ -1645,15 +2441,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--language", default=None, help="Filter spaces by language zone (German, French, English, Italian, Spanish)")
     p_sp.add_argument("--unrest", action="store_true", help="Filter spaces currently in unrest")
     p_sp.add_argument("--keys", action="store_true", help="Filter to Key spaces only")
-    p_sp.add_argument("--commands", action="store_true", help="Also fetch enabled right-click commands for markers/units in listed spaces")
-    p_sp.add_argument("--verbose", action="store_true", help="Print full multi-line blocks even when >15 spaces match")
+    p_sp.add_argument("--commands", action="store_true", help="Also fetch enabled right-click commands")
+    p_sp.add_argument("--verbose", action="store_true", help="Print full blocks even when >15 spaces match")
     p_sp.set_defaults(func=cmd_space)
 
     p_refo = add_sub("refo", help="Compute Rule 18.3 Reformation (or --counter 18.4) for one space or ranked --zone scan.")
-    p_refo.add_argument("space", nargs="?", default=None, help="Target space name (omit with --zone to scan & rank all eligible spaces)")
-    p_refo.add_argument("--zone", default=None, help="Scan & rank all eligible spaces in a zone (German, French, English, All)")
-    p_refo.add_argument("--counter", action="store_true", help="Compute Counter Reformation (Rule 18.4) instead of Reformation")
-    p_refo.add_argument("--target-zone", default=None, help="Target language zone of the action/event (German, French, English, All)")
+    p_refo.add_argument("space", nargs="?", default=None, help="Target space name (omit with --zone for ranked scan)")
+    p_refo.add_argument("--zone", default=None, help="Scan & rank eligible spaces in a zone (German, French, English, All)")
+    p_refo.add_argument("--counter", action="store_true", help="Compute Counter Reformation (Rule 18.4)")
+    p_refo.add_argument("--target-zone", default=None, help="Target language zone of the action/event")
     p_refo.add_argument("--limit", type=int, default=20, help="Max ranked targets in --zone scan (default: 20)")
     p_refo.set_defaults(func=cmd_refo)
 
@@ -1667,7 +2463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_path = add_sub("path", help="Find shortest land path and optional friendly/LOC path (with sea zones).")
     p_path.add_argument("origin", help="Origin space name")
     p_path.add_argument("dest", help="Destination space name")
-    p_path.add_argument("--power", default=None, help="Also trace friendly/LOC path (including friendly naval sea zones) for this power")
+    p_path.add_argument("--power", default=None, help="Also trace friendly/LOC path for this power")
     p_path.add_argument("--no-passes", action="store_true", help="Exclude mountain passes from shortest land path")
     p_path.set_defaults(func=cmd_path)
 
@@ -1695,31 +2491,69 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("ids", nargs="+", help="Piece ID(s), space- or comma-separated")
     p_pc.set_defaults(func=cmd_piece)
 
-    p_aud = add_sub("audit-cards", help="Reconcile hands, draw/discard/removed/future decks, played Home Cards, and loose Map cards.")
-    p_aud.set_defaults(func=cmd_audit_cards)
+    p_dlg = add_sub("dialogs", help="Inspect showing VASSAL dialogs (or [GM] `dialogs respond --button OK`).")
+    p_dlg.add_argument("dialog_action", nargs="?", default="list", choices=["list", "respond"], help="list (default) or respond (GM)")
+    p_dlg.add_argument("--title", default=None, help="Filter dialog by title substring")
+    p_dlg.add_argument("--button", default=None, help="Button text to click (e.g. OK, Yes, No)")
+    p_dlg.add_argument("--select", default=None, help="ComboBox option to select")
+    p_dlg.add_argument("--text", default=None, help="Text to type into dialog input")
+    p_dlg.add_argument("--dismiss", action="store_true", help="Dismiss/close the dialog")
+    p_dlg.set_defaults(func=cmd_dialogs)
 
-    p_roll = add_sub("roll", help="Roll native VASSAL dice (e.g. `his.py roll England:5 GM:4 --label 'Edinburgh'`).")
-    p_roll.add_argument("specs", nargs="+", help="One or more `Actor:Count` specs (or bare `Count` with --actor)")
-    p_roll.add_argument("--actor", default="GM", help="Default actor when bare count is passed (default: GM)")
-    p_roll.add_argument("--label", default="", help="Label included in VASSAL roll report")
-    p_roll.add_argument("--siege-artillery", action="store_true", help="Also report 3-6 hit count")
-    p_roll.set_defaults(func=cmd_roll)
+    p_meta = add_sub("meta", help="Inspect VASSAL module catalog (maps, buttons, spawnable palette slots).")
+    p_meta.add_argument("--buttons", action="store_true", help="List GlobalKeyCommand / MultiAction buttons")
+    p_meta.add_argument("--slots", action="store_true", help="List spawnable PieceWindow palette slots")
+    p_meta.add_argument("--search", default=None, help="Substring filter for --slots")
+    p_meta.add_argument("--regions", action="store_true", help="Include all named regions in --json output")
+    p_meta.set_defaults(func=cmd_meta)
 
-    p_chat = add_sub("chat", help="Post a message to VASSAL Chatter.")
-    p_chat.add_argument("--actor", default="GM", help="Sender attribution (default: GM)")
-    p_chat.add_argument("message", nargs="+", help="Chat message text")
-    p_chat.set_defaults(func=cmd_chat)
+    p_ss = add_sub("screenshot", help="Render a VASSAL map PNG screenshot.")
+    p_ss.add_argument("--map", default="Map", help="Map name (default: Map)")
+    p_ss.add_argument("--region", default=None, help="Focus around a named region")
+    p_ss.add_argument("--zone", default=None, help="Focus around a named zone")
+    p_ss.add_argument("--max-size", type=int, default=1600, help="Max image dimension in px (default: 1600)")
+    p_ss.add_argument("--save-to", default=None, help="Output PNG path (default: saves/screenshot-<ts>.png)")
+    p_ss.set_defaults(func=cmd_screenshot)
 
-    p_save = add_sub("save", help="Save a .vsav checkpoint into savesDir (e.g. `his.py save t3-action`).")
-    p_save.add_argument("name", help="Checkpoint name (saved to <savesDir>/<name>.vsav) or explicit path")
-    p_save.set_defaults(func=cmd_save)
+    # --- Board Actions ---
+    p_play = add_sub("play", help="Play/discard/give a card from your hand by title or number.")
+    p_play.add_argument("card", help="Card title, unique substring, card #, or piece ID")
+    p_play.add_argument("--as", dest="mode", default=None, choices=["cp", "event", "mandatory", "combat", "response", "discard"], help="How to play the card")
+    p_play.add_argument("--give", default=None, help="Give card to another major power (e.g. --give France)")
+    p_play.add_argument("--actor", default=None, help="Power playing the card (auto-detected via HIS_ROLE)")
+    p_play.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
+    p_play.set_defaults(func=cmd_play)
+
+    p_adj = add_sub("adjust", aliases=["recruit"], help="Add/remove units at a space with automatic 1/2/4/6 denomination making-change.")
+    p_adj.add_argument("space", help="Target space (or sea zone for naval units)")
+    p_adj.add_argument("--type", required=True, help="Unit type: regular, merc, cavalry, squadron, corsair")
+    p_adj.add_argument("--delta", type=int, default=None, help="Signed change (e.g. +2 to recruit, -1 for casualty)")
+    p_adj.add_argument("--count", type=int, default=None, help="Positive count to recruit (alias for --delta +N)")
+    p_adj.add_argument("--power", default=None, help="Unit owner power (defaults to own role)")
+    p_adj.add_argument("--eliminated", action="store_true", help="For removed ships, send to next Turn Track via 'Eliminated'")
+    p_adj.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_adj.add_argument("--dry-run", action="store_true", help="Preview counter swap plan without mutating")
+    p_adj.set_defaults(func=cmd_adjust)
+
+    p_ck = add_sub("capture-key", help="Transfer a Key space cleanly (swaps Map <-> Power Cards keys, preserves religion/unrest).")
+    p_ck.add_argument("space", help="Key space name (accent-insensitive)")
+    p_ck.add_argument("--by", required=True, help="Capturing power (e.g. France, Hapsburgs, Ottoman, England, Papacy, Protestant)")
+    p_ck.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_ck.add_argument("--dry-run", action="store_true", help="Preview Key swap without mutating")
+    p_ck.set_defaults(func=cmd_capture_key)
+
+    p_cmd = add_sub("command", help="Invoke a right-click command on 1+ piece IDs (e.g. `./his command <id> Commit`).")
+    p_cmd.add_argument("piece_ids", nargs="+", help="Piece ID(s) followed by the command name as the last argument — OR pass --cmd")
+    p_cmd.add_argument("--cmd", dest="cmd_name", default=None, help="Exact right-click command name (if omitted, last positional arg is used)")
+    p_cmd.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_cmd.set_defaults(func=cmd_command)
 
     p_flip = add_sub("flip", help="Flip space religion, non-key control, or unrest cleanly.")
     p_flip.add_argument("space", help="Space name (accent-insensitive)")
     p_flip.add_argument("--religion", default=None, help="Catholic or Protestant")
     p_flip.add_argument("--controller", default=None, help="New controller for non-Key space")
     p_flip.add_argument("--unrest", default=None, help="on or off")
-    p_flip.add_argument("--actor", default="GM", help="Actor attribution")
+    p_flip.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_flip.set_defaults(func=cmd_flip)
 
     p_mv = add_sub("move", help="Move one or more piece IDs to a space, sea zone, pool, or deck.")
@@ -1728,7 +2562,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mv.add_argument("--map", default=None, help="Target map (default: Map)")
     p_mv.add_argument("--zone", action="store_true", help="Treat --to as a VASSAL zone name")
     p_mv.add_argument("--deck", action="store_true", help="Treat --to as a VASSAL deck name")
-    p_mv.add_argument("--actor", default="GM", help="Actor attribution")
+    p_mv.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_mv.set_defaults(func=cmd_move)
 
     p_spn = add_sub("spawn", help="Spawn a palette piece (Jesuit University, Allied, At War, Fortress, etc.).")
@@ -1736,53 +2570,118 @@ def build_parser() -> argparse.ArgumentParser:
     p_spn.add_argument("--to", required=True, help="Destination space, zone, or region")
     p_spn.add_argument("--map", default="Map", help="Target map (default: Map)")
     p_spn.add_argument("--zone", action="store_true", help="Treat --to as a zone name")
-    p_spn.add_argument("--actor", default="GM", help="Actor attribution")
+    p_spn.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_spn.set_defaults(func=cmd_spawn)
 
-    p_pr = add_sub("prop", help="Set a GlobalProperty (e.g. `his.py prop StPetersCP 3`).")
+    p_del = add_sub("delete", help="Delete 1+ piece IDs (e.g. temporary markers).")
+    p_del.add_argument("piece_ids", nargs="+", help="Piece ID(s), space- or comma-separated")
+    p_del.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_del.set_defaults(func=cmd_delete)
+
+    p_pr = add_sub("prop", help="Set a GlobalProperty (e.g. `./his prop StPetersCP 3`).")
     p_pr.add_argument("name", help="GlobalProperty name")
     p_pr.add_argument("value", help="New value")
-    p_pr.add_argument("--actor", default="GM", help="Actor attribution")
+    p_pr.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_pr.set_defaults(func=cmd_prop)
 
-    p_dl = add_sub("deal", help="Deal cards to 1+ powers (e.g. `his.py deal Ottoman:5 Hapsburgs:7`).")
+    p_roll = add_sub("roll", help="Roll native VASSAL dice (e.g. `./his roll England:5 GM:4 --label 'Edinburgh'`).")
+    p_roll.add_argument("specs", nargs="+", help="One or more `Actor:Count` specs (or bare `Count` with --actor)")
+    p_roll.add_argument("--actor", default=None, help="Default actor when bare count is passed")
+    p_roll.add_argument("--label", default="", help="Label included in VASSAL roll report")
+    p_roll.add_argument("--siege-artillery", action="store_true", help="Also report 3-6 hit count")
+    p_roll.set_defaults(func=cmd_roll)
+
+    p_chat = add_sub("chat", help="Post a public message to VASSAL Chatter.")
+    p_chat.add_argument("--actor", default=None, help="Sender attribution (auto-detected via HIS_ROLE)")
+    p_chat.add_argument("message", nargs="+", help="Chat message text")
+    p_chat.set_defaults(func=cmd_chat)
+
+    p_btn = add_sub("button", help="Trigger a VASSAL GlobalKeyCommand / MultiAction button.")
+    p_btn.add_argument("name", help="Button name (discover via `./his meta --buttons`)")
+    p_btn.add_argument("--map", default=None, help="Map name if button lives on a specific map")
+    p_btn.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_btn.set_defaults(func=cmd_button)
+
+    # --- GM Bookkeeping & Game Lifecycle ---
+    p_aud = add_sub("audit-cards", help="[GM] Reconcile hands, decks, played Home Cards, and loose Map cards.")
+    p_aud.set_defaults(func=cmd_audit_cards)
+
+    p_dl = add_sub("deal", help="[GM] Deal cards to 1+ powers (e.g. `./his deal Ottoman:5 Hapsburgs:7`).")
     p_dl.add_argument("specs", nargs="+", help="Power:Count specs")
     p_dl.add_argument("--deck", default="Cards", help="Source deck (default: Cards)")
-    p_dl.add_argument("--actor", default="GM", help="Actor attribution")
+    p_dl.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_dl.set_defaults(func=cmd_deal)
 
-    p_tr = add_sub("transfer-random", help="Transfer/discard random non-Home card(s) via bridge v1.1+.")
+    p_dlt = add_sub("deal-turn", help="[GM] Auto-calculate Phase 2 Card Draw counts (keys+rulers+mods), purge (D), and deal.")
+    p_dlt.add_argument("--deck", default="Cards", help="Source deck (default: Cards)")
+    p_dlt.add_argument("--override", action="append", default=[], help="Override Power:Count (e.g. --override France:5)")
+    p_dlt.add_argument("--force", action="store_true", help="Deal even if played Home Cards are still on Power Cards")
+    p_dlt.add_argument("--dry-run", action="store_true", help="Preview calculation without mutating VASSAL")
+    p_dlt.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
+    p_dlt.set_defaults(func=cmd_deal_turn)
+
+    p_tr = add_sub("transfer-random", help="[GM] Transfer/discard random non-Home card(s) cleanly.")
     p_tr.add_argument("--from", dest="from_power", required=True, help="Source major power")
     p_tr.add_argument("--to", required=True, help="Destination major power or 'Discard Pile'")
     p_tr.add_argument("--count", type=int, default=1, help="Number of cards (default: 1)")
     p_tr.add_argument("--allow-home", action="store_true", help="Allow Home Cards to be picked")
     p_tr.add_argument("--exclude-mandatory", action="store_true", help="Exclude Mandatory Events from pool")
-    p_tr.add_argument("--actor", default="GM", help="Actor attribution")
+    p_tr.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_tr.set_defaults(func=cmd_transfer_random)
 
-    p_pg = add_sub("purge-diplomacy", help="Purge stray 2-player (D) cards from Cards back to Diplomacy Deck (bridge v1.1+).")
+    p_pg = add_sub("purge-diplomacy", help="[GM] Purge stray 2-player (D) cards from Cards back to Diplomacy Deck.")
     p_pg.add_argument("--deck", default="Cards", help="Deck to purge (default: Cards)")
-    p_pg.add_argument("--actor", default="GM", help="Actor attribution")
+    p_pg.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_pg.set_defaults(func=cmd_purge_diplomacy)
 
-    p_dbt = add_sub("debate", help="Resolve a Theological Debate round (random/named debaters, bonuses, dice, commit).")
+    p_dk = add_sub("deck", help="[GM] Shuffle a deck (`deck shuffle Cards`) or bulk-send (`deck send 'Turn 3'`).")
+    p_dk.add_argument("deck_action", choices=["shuffle", "send"], help="shuffle or send")
+    p_dk.add_argument("name", help="Source deck name")
+    p_dk.add_argument("--to", default=None, help="Explicit target deck for `send`")
+    p_dk.add_argument("--force", action="store_true", help="Allow sending 2P Diplomacy decks")
+    p_dk.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
+    p_dk.set_defaults(func=cmd_deck)
+
+    p_dbt = add_sub("debate", help="[GM] Resolve a Theological Debate round (draw, bonuses, roll, commit).")
     p_dbt.add_argument("--zone", required=True, help="Language zone (German, French, English)")
-    p_dbt.add_argument("--target", default="uncommitted", choices=["uncommitted", "committed"], help="Target defender commitment pool")
-    p_dbt.add_argument("--side", default="Papacy", help="Attacking power (Papacy or Protestant; default: Papacy)")
-    p_dbt.add_argument("--attacker", default=None, help="Named attacker debater (e.g. Eck for Leipzig Debate)")
+    p_dbt.add_argument("--target", default="uncommitted", choices=["uncommitted", "committed"], help="Defender commitment pool")
+    p_dbt.add_argument("--side", default="Papacy", help="Attacking power (Papacy or Protestant)")
+    p_dbt.add_argument("--attacker", default=None, help="Named attacker debater (e.g. Eck)")
     p_dbt.add_argument("--defender", default=None, help="Named defender debater")
-    p_dbt.add_argument("--exclude", action="append", default=[], help="Debater name(s) excluded from draw (comma-separated or repeatable)")
-    p_dbt.add_argument("--papal-mod", type=int, default=0, help="Modifier to Papal dice (e.g. -1 Augsburg Confession, +2 Papal Inquisition)")
+    p_dbt.add_argument("--exclude", action="append", default=[], help="Excluded debater name(s)")
+    p_dbt.add_argument("--papal-mod", type=int, default=0, help="Modifier to Papal dice")
     p_dbt.add_argument("--prot-mod", type=int, default=0, help="Modifier to Protestant dice")
-    p_dbt.add_argument("--dry-run", action="store_true", help="Preview selected debaters and dice without rolling or committing")
+    p_dbt.add_argument("--dry-run", action="store_true", help="Preview without rolling or committing")
     p_dbt.set_defaults(func=cmd_debate)
 
-    p_wc = add_sub("winter-check", help="Audit board for Rule 19.3 Winter violations (sea units, unfortified stacks, overstacks).")
+    p_wc = add_sub("winter-check", help="Audit board for Rule 19.3 Winter violations (sea units, unfortified, overstacks).")
     p_wc.set_defaults(func=cmd_winter_check)
 
-    p_wcl = add_sub("winter-cleanup", help="Execute Rules 19.5-19.8 Winter cleanup (clear major alliances/piracy, +1 capital regulars).")
+    p_wcl = add_sub("winter-cleanup", help="[GM] Execute Rules 19.5-19.8 Winter cleanup (clear alliances/piracy, +1 capital regulars).")
     p_wcl.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without mutating VASSAL")
     p_wcl.set_defaults(func=cmd_winter_cleanup)
+
+    p_trn = add_sub("turn", help="[GM] Advance/retreat/set VASSAL TurnTracker (note: `next` fires End Turn automatically!).")
+    p_trn.add_argument("turn_action", choices=["next", "prev", "set"], help="next, prev, or set")
+    p_trn.add_argument("--value", default=None, help="Target turn number when using `set`")
+    p_trn.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
+    p_trn.set_defaults(func=cmd_turn)
+
+    p_und = add_sub("undo", help="[GM] Undo the last 1..20 VASSAL commands.")
+    p_und.add_argument("count", nargs="?", type=int, default=1, help="Number of commands to undo (default: 1)")
+    p_und.set_defaults(func=cmd_undo)
+
+    p_save = add_sub("save", help="[GM] Save a .vsav checkpoint into savesDir (e.g. `./his save t3-action`).")
+    p_save.add_argument("name", help="Checkpoint name (saved to <savesDir>/<name>.vsav) or explicit path")
+    p_save.set_defaults(func=cmd_save)
+
+    p_load = add_sub("load", help="[GM] Load a .vsav checkpoint from savesDir (e.g. `./his load t3-action`).")
+    p_load.add_argument("name", help="Checkpoint name or explicit path")
+    p_load.add_argument("--side", default=None, help="Seated side to assume on load")
+    p_load.set_defaults(func=cmd_load)
+
+    # --- Multi-Agent Orchestration (session, init, tag, bootstrap, send, diplomacy, poll, react, watch, next, ...) ---
+    register_orchestrator_subcommands(add_sub)
 
     return p
 
@@ -1792,9 +2691,35 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     session, session_path = load_session_optional(args.config)
     base_url = resolve_base_url(args, session)
+    caller_role, _ = detect_caller_role(session)
+
+    # Convenience for `./his command <id1> [id2...] "<Cmd Name>"` when --cmd is omitted
+    if args.command == "command" and not args.cmd_name:
+        if len(args.piece_ids) < 2:
+            print("ERROR: Usage: `./his command <pieceId...> \"<Command Name>\"` (or pass --cmd).", file=sys.stderr)
+            return 2
+        args.cmd_name = args.piece_ids[-1]
+        args.piece_ids = args.piece_ids[:-1]
+
     try:
-        viewer = resolve_viewer(args)
+        explicit_viewer = getattr(args, "viewer", None)
+        explicit_actor = getattr(args, "actor", None)
+        explicit_sender = getattr(args, "sender", None)
+        enforce_role_guardrails(
+            args.command,
+            caller_role,
+            viewer=explicit_viewer,
+            sender=explicit_sender,
+            actor=explicit_actor,
+            strict_actor=(args.command in {"play", "chat"}),
+        )
+        viewer = resolve_viewer(args, caller_role)
+        if hasattr(args, "actor") and not args.actor:
+            args.actor = caller_role or "GM"
         return args.func(args, base_url, viewer, session, session_path)
+    except PermissionError as e:
+        print(f"FORBIDDEN: {e}", file=sys.stderr)
+        return 3
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1

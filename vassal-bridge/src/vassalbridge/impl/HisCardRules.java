@@ -95,10 +95,11 @@ public final class HisCardRules {
   }
 
   /**
-   * Fog-of-war-safe server-side Response/Combat card gate for `msg.py react`.
+   * Fog-of-war-safe server-side Response/Combat card gate for `./his react`.
    * Inspects ONLY non-locked AI hands internally and returns ONLY side names that hold at least
    * one trigger-matching card — never card names, IDs, or counts, and NEVER inspects the human hand.
    */
+  @SuppressWarnings("unchecked")
   public static java.util.Map<String, Object> checkReactionEligibility(
       BridgeService bridge, java.util.Map<String, Object> body) {
     String trigger = PieceSerializer.normalizeKey(BridgeService.str(body, "trigger"));
@@ -114,17 +115,57 @@ public final class HisCardRules {
     boolean isNonPapalHome = BridgeService.bool(body, "isNonPapalHome", false);
     boolean includeAttacker = BridgeService.bool(body, "includeAttacker", false);
     boolean includeHalleys = BridgeService.bool(body, "includeHalleys", false);
+    boolean hasMercs = BridgeService.bool(body, "hasMercs", true);
+    boolean hasHapsburgRegulars3 = BridgeService.bool(body, "hasHapsburgRegulars3", true);
+    boolean checkMercResponses = BridgeService.bool(body, "checkMercResponses", true);
 
     Set<String> combatSides = new LinkedHashSet<>();
     for (String s : BridgeService.readIdList(body, "combatSides", "combatSide")) {
       String r = bridge.resolveSideName(s);
       if (r != null) combatSides.add(r);
     }
+    Set<String> defenderSides = new LinkedHashSet<>();
+    for (String s : BridgeService.readIdList(body, "defenderSides", "defenderSide")) {
+      String r = bridge.resolveSideName(s);
+      if (r != null) defenderSides.add(r);
+    }
+    Set<String> threatenedSides = new LinkedHashSet<>();
+    for (String s : BridgeService.readIdList(body, "threatenedSides", "threatenedSide")) {
+      String r = bridge.resolveSideName(s);
+      if (r != null) threatenedSides.add(r);
+    }
     Set<String> onlySides = new LinkedHashSet<>();
     for (String s : BridgeService.readIdList(body, "sides", "side")) {
       String r = bridge.resolveSideName(s);
       if (r != null) onlySides.add(r);
     }
+
+    // Optional private per-side muted card titles from `.his-runtime.json` standing watch rules
+    java.util.Map<String, Set<String>> excludedCardsBySide = new LinkedHashMap<>();
+    Object rawExcl = body.get("excludeCardsBySide");
+    if (rawExcl instanceof java.util.Map<?, ?>) {
+      for (java.util.Map.Entry<?, ?> entry : ((java.util.Map<?, ?>) rawExcl).entrySet()) {
+        String sideName = bridge.resolveSideName(entry.getKey() == null ? null : String.valueOf(entry.getKey()));
+        if (sideName == null) continue;
+        Set<String> muted = new LinkedHashSet<>();
+        Object val = entry.getValue();
+        if (val instanceof List<?>) {
+          for (Object item : (List<?>) val) {
+            if (item != null) {
+              String norm = PieceSerializer.normalizeKey(String.valueOf(item));
+              if (!norm.isEmpty()) muted.add(norm);
+            }
+          }
+        }
+        if (!muted.isEmpty()) {
+          excludedCardsBySide.put(sideName.toLowerCase(Locale.ROOT), muted);
+        }
+      }
+    }
+
+    boolean combatHasOttoman = BridgeService.containsIgnoreCase(combatSides, "Ottoman");
+    boolean combatHasHapsburgs = BridgeService.containsIgnoreCase(combatSides, "Hapsburgs");
+    boolean lutherAlive = isLutherAlive();
 
     String seated = bridge.getSeatedSide();
     List<String> eligibleSides = new ArrayList<>();
@@ -141,13 +182,29 @@ public final class HisCardRules {
       }
       if (!onlySides.isEmpty() && !BridgeService.containsIgnoreCase(onlySides, handSide)) continue;
 
+      Set<String> mutedCards = excludedCardsBySide.get(handSide.toLowerCase(Locale.ROOT));
+      if (mutedCards != null && (mutedCards.contains("*") || mutedCards.contains("all"))) {
+        continue;
+      }
+
       boolean isActor = (actorSide != null && actorSide.equalsIgnoreCase(handSide));
       boolean inCombat = combatSides.isEmpty() || BridgeService.containsIgnoreCase(combatSides, handSide);
+      boolean isDefender = defenderSides.isEmpty()
+          ? (!isActor && inCombat)
+          : BridgeService.containsIgnoreCase(defenderSides, handSide);
+      boolean isThreatened = threatenedSides.isEmpty()
+          || BridgeService.containsIgnoreCase(threatenedSides, handSide);
 
       boolean matched = false;
       for (GamePiece p : PieceSerializer.collectHandPieces(m)) {
-        if (pieceMatchesReactionTrigger(p, handSide, trigger, isActor, hasLeader,
-            isMandatory, isNonPapalHome, includeAttacker, inCombat, includeHalleys)) {
+        if (mutedCards != null && isCardMuted(p, mutedCards)) {
+          continue;
+        }
+        if (pieceMatchesReactionTrigger(
+            p, handSide, trigger, isActor, hasLeader,
+            isMandatory, isNonPapalHome, includeAttacker, inCombat, includeHalleys,
+            hasMercs, hasHapsburgRegulars3, checkMercResponses, isDefender,
+            isThreatened, combatHasOttoman, combatHasHapsburgs, lutherAlive)) {
           matched = true;
           break;
         }
@@ -165,10 +222,43 @@ public final class HisCardRules {
     return out;
   }
 
+  private static boolean isCardMuted(GamePiece p, Set<String> mutedCards) {
+    String normTitle = PieceSerializer.normalizeKey(PieceSerializer.safeName(p, true));
+    if (!normTitle.isEmpty() && mutedCards.contains(normTitle)) return true;
+    int num = extractCardNumber(p);
+    if (num > 0 && mutedCards.contains(String.valueOf(num))) return true;
+    return false;
+  }
+
+  private static boolean isLutherAlive() {
+    Map relMap = null;
+    for (Map m : BridgeService.getAllMaps()) {
+      if ("Religion".equalsIgnoreCase(m.getMapName())) {
+        relMap = m;
+        break;
+      }
+    }
+    if (relMap == null) return true; // safe fallback if map name differs
+    for (GamePiece p : relMap.getAllPieces()) {
+      GamePiece inner = Decorator.getInnermost(p);
+      String bn = inner != null ? inner.getName() : PieceSerializer.strProp(p, "BasicName");
+      if (bn != null && "Luther".equalsIgnoreCase(bn.trim())) {
+        String loc = PieceSerializer.strProp(p, "LocationName");
+        if (loc == null || !"offboard".equalsIgnoreCase(loc.trim())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   public static boolean pieceMatchesReactionTrigger(
       GamePiece p, String side, String trigger, boolean isActor, boolean hasLeader,
       boolean isMandatory, boolean isNonPapalHome, boolean includeAttacker,
-      boolean inCombat, boolean includeHalleys) {
+      boolean inCombat, boolean includeHalleys,
+      boolean hasMercs, boolean hasHapsburgRegulars3, boolean checkMercResponses,
+      boolean isDefender, boolean isThreatened, boolean combatHasOttoman,
+      boolean combatHasHapsburgs, boolean lutherAlive) {
     int num = extractCardNumber(p);
     String normTitle = PieceSerializer.normalizeKey(PieceSerializer.safeName(p, true));
 
@@ -198,7 +288,9 @@ public final class HisCardRules {
         if (isActor) return false;
         if (isFoulWeather) return true;
         if (hasLeader && isGout) return true;
-        if (isLandsknechts || isSwissMercs) return true;
+        // Only wake Landsknechts / Swiss Mercenaries on moves with contested/threatened targets;
+        // field_battle_step1 & assault still check them directly.
+        if (checkMercResponses && isThreatened && (isLandsknechts || isSwissMercs)) return true;
         return false;
       case "charles_transfer":
         return !isActor && isGout;
@@ -221,7 +313,7 @@ public final class HisCardRules {
         }
         if (isFoulWeather || isLandsknechts || isSwissMercs) return true;
         if (hasLeader && isGout) return true;
-        if (inCombat && isMercRestless) return true;
+        if (isDefender && hasMercs && isMercRestless) return true;
         return false;
       case "assault_post":
         return isSiegeArt;
@@ -230,19 +322,26 @@ public final class HisCardRules {
       case "field_battle_combat":
         if (!inCombat) return false;
         if (isActor && !includeAttacker) return false;
-        return isArquebusiers || isFieldArt || isMercBribed || isSurprise || isTercios;
+        if (isArquebusiers || isFieldArt || isSurprise) return true;
+        if (isMercBribed) {
+          return hasMercs && !"Ottoman".equalsIgnoreCase(side) && !combatHasOttoman;
+        }
+        if (isTercios) {
+          return "Hapsburgs".equalsIgnoreCase(side) || (combatHasHapsburgs && hasHapsburgRegulars3);
+        }
+        return false;
       case "field_battle_post":
         return inCombat && "Ottoman".equalsIgnoreCase(side) && isJanissaries;
       case "event":
         if (isActor || isMandatory || isNonPapalHome) return false;
-        return "Protestant".equalsIgnoreCase(side) && isWartburg;
+        return lutherAlive && "Protestant".equalsIgnoreCase(side) && isWartburg;
       case "papal_bull_cranmer":
         if (isActor) return false;
-        if ("Protestant".equalsIgnoreCase(side) && isWartburg) return true;
+        if (lutherAlive && "Protestant".equalsIgnoreCase(side) && isWartburg) return true;
         if ("England".equalsIgnoreCase(side) && isCromwell) return true;
         return false;
       case "debate_german":
-        return "Protestant".equalsIgnoreCase(side) && isHereIStand;
+        return lutherAlive && "Protestant".equalsIgnoreCase(side) && isHereIStand;
       case "halleys_comet":
         return !isActor && isHalleys;
       default:

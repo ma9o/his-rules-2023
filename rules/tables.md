@@ -1,6 +1,6 @@
 # Here I Stand — Reference Tables & Debater Bonuses
 
-Verified verbatim against *Here I Stand (500th Anniversary Edition)* VASSAL 3.5.0 boards, charts, and counter SVGs. Also available in machine-readable form at [`rules/tables.json`](tables.json) and via `python3 vassal-bridge/his.py table <name>`.
+Verified verbatim against *Here I Stand (500th Anniversary Edition)* VASSAL 3.5.0 boards, charts, and counter SVGs. Also available in machine-readable form at [`rules/tables.json`](tables.json) and via `./his table <name>`.
 
 ---
 

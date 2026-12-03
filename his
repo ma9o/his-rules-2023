@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Unified Here I Stand multi-agent CLI entrypoint (`./his`)."""
+
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.realpath(__file__))
+_BRIDGE_DIR = os.path.join(_ROOT, "vassal-bridge")
+if _BRIDGE_DIR not in sys.path:
+    sys.path.insert(0, _BRIDGE_DIR)
+
+from his import main
+
+if __name__ == "__main__":
+    sys.exit(main())

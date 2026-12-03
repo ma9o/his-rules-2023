@@ -12,4 +12,4 @@ Organize and format `strategy.md` however best helps you play. Good topics to we
 - **Diplomatic direction:** Target allies, enemies to isolate, concrete deals to pursue or avoid (informed by your `turn-*.md` trust reads, including the Human).
 - **Current turn plan:** How your current hand (Events, CPs, Responses/Combats, Mandatories) connects to Spring Deployment, priority impulses, and fallback options if Plan A breaks.
 
-Skip raw `/api/state` or verbatim card-text dumps — focus on judgment, priorities, and intent.
+Skip raw `./his sitrep` or verbatim card-text dumps — focus on judgment, priorities, and intent.

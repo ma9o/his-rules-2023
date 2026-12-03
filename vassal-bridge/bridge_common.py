@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Shared configuration, HTTP client, file locking, and tmux delivery helpers
-for Here I Stand multi-agent scripts (`msg.py`, `chat_watcher.py`, `board.py`, `his.py`).
+for Here I Stand multi-agent scripts (`his.py`, `orchestrator.py`, `chat_watcher.py`, `board.py`).
 """
 
 from __future__ import annotations
@@ -29,7 +29,44 @@ DEFAULT_SESSION_NAME = ".his-session.json"
 DEFAULT_RUNTIME_NAME = ".his-runtime.json"
 DEFAULT_GM_QUEUE_NAME = ".his-gm-queue.json"
 DEFAULT_CURSOR_NAME = ".his-log-cursor"
+DEFAULT_CURSORS_DIR = ".his-cursors"
 DEFAULT_MEMORY_DIR = ".his-memories"
+
+GM_ONLY_COMMANDS: Set[str] = {
+    "init",
+    "tag",
+    "bootstrap",
+    "flush-gm",
+    "poll",
+    "memory",
+    "strategy",
+    "reset",
+    "deal",
+    "deal-turn",
+    "transfer-random",
+    "purge-diplomacy",
+    "deck",
+    "debate",
+    "winter-cleanup",
+    "audit-cards",
+    "turn",
+    "undo",
+    "save",
+    "load",
+}
+
+PASS_REPLY_RE = re.compile(
+    r"^\s*\[?(?:pass(?:\s+(?:impulse|all|rest))?|no\s+response|no\s+combat\s+card|decline|none)\]?(?:\b|\s|$)",
+    re.IGNORECASE,
+)
+IMPULSE_PASS_RE = re.compile(
+    r"\[?\bpass\s+(?:impulse|all(?:\s+this\s+impulse)?|rest(?:\s+of\s+impulse)?)\b\]?",
+    re.IGNORECASE,
+)
+NON_PASS_TAG_RE = re.compile(
+    r"\[(?:response|play|declare|intercept|avoid|withdraw|reaction|react|commit|pause|fight)\b",
+    re.IGNORECASE,
+)
 
 MAJOR_POWERS: Tuple[str, ...] = (
     "Ottoman",
@@ -225,7 +262,7 @@ def load_session(path: str) -> dict:
     if not os.path.isfile(path):
         raise FileNotFoundError(
             f"Session manifest not found at {path}. "
-            "Have the GM run `python3 vassal-bridge/msg.py init --pane GM=... ...` first."
+            "Have the GM run `./his init --pane GM=... ...` (or `./his bootstrap`) first."
         )
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -789,3 +826,523 @@ def flush_gm_queue(
         quiet_set = {"GM"} if quiet else set()
         errors = _send_locked_deliveries([("GM", gm_target, combined)], enter_delay_sec, quiet_set, log_fn)
         return len(queued), errors
+
+
+# ==================== Role Identity, Guardrails & Per-Viewer Cursors ====================
+
+def get_pane_id(target: str) -> str:
+    """Return tmux's immutable pane ID (e.g. '%12') for `target`, or '' on failure."""
+    proc = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", target, "#{pane_id}"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def detect_caller_role(session: Optional[dict] = None) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Auto-detect the calling agent's role:
+      1. Explicit `HIS_ROLE` env var (exported by `./his bootstrap` / `./his reset`).
+      2. Current `$TMUX_PANE` matched against `.his-session.json` (`paneIds` or `panes`).
+    Returns (canonical_role_or_None, source_or_None).
+    """
+    raw_env = (os.environ.get("HIS_ROLE") or "").strip()
+    if raw_env:
+        role = normalize_role(raw_env)
+        if role:
+            return role, "env"
+
+    tmux_pane = (os.environ.get("TMUX_PANE") or "").strip()
+    if tmux_pane and isinstance(session, dict):
+        pane_ids = session.get("paneIds")
+        if isinstance(pane_ids, dict):
+            for k, v in pane_ids.items():
+                if str(v).strip() == tmux_pane:
+                    role = normalize_role(str(k))
+                    if role:
+                        return role, "tmux"
+        panes = normalize_panes(session)
+        if panes:
+            proc = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", tmux_pane, "#{session_name}:#{window_index}.#{pane_index}"],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0:
+                cur_target = proc.stdout.strip()
+                for role, target in panes.items():
+                    if target == cur_target or target == tmux_pane:
+                        return role, "tmux"
+    return None, None
+
+
+def enforce_role_guardrails(
+    command: str,
+    caller_role: Optional[str],
+    *,
+    viewer: Optional[str] = None,
+    sender: Optional[str] = None,
+    actor: Optional[str] = None,
+    strict_actor: bool = False,
+) -> None:
+    """
+    Enforce fog-of-war and GM-tool boundaries when a Major Power invokes `./his`.
+    Raises PermissionError on violation.
+    """
+    if viewer and norm_key(viewer) == "omni":
+        raise PermissionError("Refusing to use viewer=omni (respect fog-of-war).")
+
+    if not caller_role or caller_role == "GM":
+        return
+
+    if command in GM_ONLY_COMMANDS:
+        raise PermissionError(
+            f"Command '{command}' is GM-only (detected role: {caller_role}). "
+            "Ask the GM to run it instead."
+        )
+
+    if viewer:
+        v_role = normalize_role(viewer)
+        if v_role != caller_role:
+            raise PermissionError(
+                f"Fog-of-war violation: role '{caller_role}' cannot query with --viewer '{viewer}'."
+            )
+
+    if sender:
+        s_role = normalize_role(sender)
+        if s_role != caller_role:
+            raise PermissionError(
+                f"Role mismatch: '{caller_role}' cannot send or act --from '{sender}'."
+            )
+
+    if strict_actor and actor:
+        a_role = normalize_role(actor)
+        if a_role != caller_role:
+            raise PermissionError(
+                f"Role mismatch: '{caller_role}' cannot execute '{command}' as --actor '{actor}'."
+            )
+
+
+def cursor_path_for(role: str, session_path: Optional[str]) -> str:
+    """Return per-viewer log cursor file under `<base>/.his-cursors/<role>.cursor`."""
+    base_dir = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (role or "gm").strip().lower())
+    return os.path.join(base_dir, DEFAULT_CURSORS_DIR, f"{safe}.cursor")
+
+
+BUSY_PANE_MARKERS: Tuple[str, ...] = (
+    "esc to interrupt",
+    "esc to cancel",
+    "working…",
+    "working...",
+    "thinking…",
+    "thinking...",
+    "running…",
+    "running...",
+    "thought for ",
+)
+BRAILLE_SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]")
+
+
+def is_pane_idle(target: str) -> bool:
+    """
+    Best-effort check whether an interactive CLI pane (claude / codex / agy) is idle
+    waiting for input rather than mid-turn generating/executing tools.
+    """
+    proc = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-t", target],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return False
+    raw_lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    tail = raw_lines[-18:]
+    joined_low = "\n".join(tail).lower()
+    if any(tok in joined_low for tok in BUSY_PANE_MARKERS):
+        return False
+    if any(BRAILLE_SPINNER_RE.search(ln) for ln in tail):
+        return False
+    return any(re.match(r"^\s*[>❯›](\s|$)", ln) for ln in tail)
+
+
+# ==================== Shared Runtime, Diplomacy & Barrier Helpers ====================
+
+def is_pass_reply(text: str) -> bool:
+    if NON_PASS_TAG_RE.search(text):
+        return False
+    return bool(PASS_REPLY_RE.match(text))
+
+
+def is_impulse_pass_reply(text: str) -> bool:
+    if NON_PASS_TAG_RE.search(text):
+        return False
+    return bool(IMPULSE_PASS_RE.search(text))
+
+
+def runtime_lock(session_path: str):
+    return file_lock(f"{os.path.abspath(runtime_path_for(session_path))}.lock")
+
+
+def _legacy_barrier_from_poll(raw: dict) -> dict:
+    owner = normalize_role(raw.get("owner")) or "GM"
+    order = list(raw.get("order") or [])
+    return {
+        "kind": "poll",
+        "owner": owner,
+        "label": str(raw.get("label") or ""),
+        "trigger": None,
+        "explicitTargets": list(order),
+        "secretTargets": [],
+        "maskSecretPasses": False,
+        "order": order,
+        "pending": list(raw.get("pending") or []),
+        "replies": dict(raw.get("replies") or {}),
+        "interruptOnAction": bool(raw.get("interruptOnAction", False)),
+        "interrupted": bool(raw.get("interrupted", False)),
+        "createdAt": raw.get("createdAt"),
+        "expiresAt": raw.get("expiresAt"),
+    }
+
+
+def _legacy_barrier_from_react(raw: dict) -> dict:
+    owner = normalize_role(raw.get("owner")) or "GM"
+    return {
+        "kind": "react",
+        "owner": owner,
+        "label": str(raw.get("label") or ""),
+        "trigger": raw.get("trigger"),
+        "explicitTargets": list(raw.get("explicitTargets") or []),
+        "secretTargets": list(raw.get("secretTargets") or []),
+        "maskSecretPasses": True,
+        "order": list(raw.get("order") or []),
+        "pending": list(raw.get("pending") or []),
+        "replies": dict(raw.get("replies") or {}),
+        "interruptOnAction": bool(raw.get("interruptOnAction", False)),
+        "interrupted": bool(raw.get("interrupted", False)),
+        "createdAt": raw.get("createdAt"),
+        "expiresAt": raw.get("expiresAt"),
+    }
+
+
+def load_runtime(session_path: str, session: dict) -> dict:
+    """
+    Load mutable runtime state from `.his-runtime.json`.
+    If `.his-runtime.json` does not exist yet, seed cleanly from any legacy runtime
+    keys in `.his-session.json` without mutating `.his-session.json`.
+    """
+    rt_path = runtime_path_for(session_path)
+    if os.path.isfile(rt_path):
+        with open(rt_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid runtime state in {rt_path}: expected JSON object")
+        rt = dict(data)
+    else:
+        rt = {
+            "diplomacyOpen": bool(session.get("diplomacyOpen", False)),
+            "consecutivePasses": int(session.get("consecutivePasses", 0) or 0),
+            "barriers": {},
+        }
+        if session.get("diplomacyDeadline") is not None:
+            rt["diplomacyDeadline"] = session["diplomacyDeadline"]
+        if session.get("diplomacyDurationSec") is not None:
+            rt["diplomacyDurationSec"] = session["diplomacyDurationSec"]
+        if isinstance(session.get("activePoll"), dict):
+            b = _legacy_barrier_from_poll(session["activePoll"])
+            rt["barriers"][b["owner"]] = b
+        if isinstance(session.get("activeReact"), dict):
+            b = _legacy_barrier_from_react(session["activeReact"])
+            rt["barriers"][b["owner"]] = b
+
+    rt["diplomacyOpen"] = bool(rt.get("diplomacyOpen", False))
+    rt["consecutivePasses"] = int(rt.get("consecutivePasses", 0) or 0)
+    barriers = rt.get("barriers")
+    rt["barriers"] = dict(barriers) if isinstance(barriers, dict) else {}
+    imp_pass = rt.get("impulsePassers")
+    rt["impulsePassers"] = list(imp_pass) if isinstance(imp_pass, list) else []
+    watch = rt.get("watchRules")
+    rt["watchRules"] = dict(watch) if isinstance(watch, dict) else {}
+    ddone = rt.get("diplomacyDone")
+    rt["diplomacyDone"] = list(ddone) if isinstance(ddone, list) else []
+    rt["diplomacyWarned60"] = bool(rt.get("diplomacyWarned60", False))
+    rt.setdefault("phase", "action")
+    return rt
+
+
+def save_runtime_atomic(session_path: str, runtime: dict) -> None:
+    atomic_write_json(runtime_path_for(session_path), runtime, prefix=".his-runtime.")
+
+
+def effective_memory_dir(session: dict, runtime: dict, explicit: Optional[str] = None) -> str:
+    raw = explicit or runtime.get("memoryDir") or session.get("memoryDir") or DEFAULT_MEMORY_DIR
+    return str(raw).strip().rstrip("/")
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    if mins > 0:
+        return f"{mins}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def diplomacy_remaining_seconds(runtime: dict, now: Optional[float] = None) -> Optional[float]:
+    deadline = runtime.get("diplomacyDeadline")
+    if deadline is None:
+        return None
+    try:
+        deadline_f = float(deadline)
+    except (TypeError, ValueError):
+        return None
+    return deadline_f - (time.time() if now is None else now)
+
+
+def _is_barrier_expired(barrier: Any, now: float) -> bool:
+    if not isinstance(barrier, dict):
+        return True
+    expires = barrier.get("expiresAt")
+    if expires is not None:
+        try:
+            if now > float(expires):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def get_live_barrier(runtime: dict, owner: str, now: Optional[float] = None) -> Optional[dict]:
+    barriers = runtime.get("barriers")
+    if not isinstance(barriers, dict):
+        return None
+    barrier = barriers.get(owner)
+    cur = time.time() if now is None else now
+    if _is_barrier_expired(barrier, cur):
+        return None
+    return barrier
+
+
+def find_live_barrier_by_kind(
+    runtime: dict,
+    kind: str,
+    now: Optional[float] = None,
+) -> Optional[Tuple[str, dict]]:
+    barriers = runtime.get("barriers")
+    if not isinstance(barriers, dict):
+        return None
+    cur = time.time() if now is None else now
+    matches: List[Tuple[float, str, dict]] = []
+    for owner, barrier in barriers.items():
+        if _is_barrier_expired(barrier, cur):
+            continue
+        if barrier.get("kind") == kind:
+            created = float(barrier.get("createdAt") or 0.0)
+            matches.append((created, owner, barrier))
+    if not matches:
+        return None
+    matches.sort(key=lambda x: x[0], reverse=True)
+    _, owner, barrier = matches[0]
+    return owner, barrier
+
+
+def prune_expired_barriers(runtime: dict, kind: Optional[str] = None, now: Optional[float] = None) -> bool:
+    barriers = runtime.get("barriers")
+    if not isinstance(barriers, dict):
+        return False
+    cur = time.time() if now is None else now
+    to_remove = [
+        owner
+        for owner, b in barriers.items()
+        if _is_barrier_expired(b, cur) and (kind is None or (isinstance(b, dict) and b.get("kind") == kind))
+    ]
+    for owner in to_remove:
+        barriers.pop(owner, None)
+    return bool(to_remove)
+
+
+def open_barrier(
+    runtime: dict,
+    *,
+    kind: str,
+    owner: str,
+    label: str,
+    order: List[str],
+    timeout_sec: float,
+    trigger: Optional[str] = None,
+    explicit_targets: Optional[List[str]] = None,
+    secret_targets: Optional[List[str]] = None,
+    mask_secret_passes: bool = False,
+    interrupt_on_action: bool = False,
+    now: Optional[float] = None,
+) -> Tuple[dict, Optional[dict]]:
+    cur = time.time() if now is None else now
+    prune_expired_barriers(runtime, now=cur)
+    barriers = runtime.setdefault("barriers", {})
+    replaced = get_live_barrier(runtime, owner, now=cur)
+    barrier = {
+        "kind": kind,
+        "owner": owner,
+        "label": label,
+        "trigger": trigger,
+        "explicitTargets": list(explicit_targets if explicit_targets is not None else order),
+        "secretTargets": list(secret_targets or []),
+        "maskSecretPasses": bool(mask_secret_passes),
+        "order": list(order),
+        "pending": list(order),
+        "replies": {},
+        "interruptOnAction": bool(interrupt_on_action),
+        "interrupted": False,
+        "createdAt": cur,
+        "expiresAt": cur + timeout_sec,
+    }
+    barriers[owner] = barrier
+    return barrier, replaced
+
+
+def format_barrier_summary(barrier: dict, prefix: Optional[str] = None) -> str:
+    """
+    Format a barrier summary. When `maskSecretPasses` is True (e.g., `react`), strictly preserves
+    fog-of-war:
+    - Replies from `explicitTargets` are always shown.
+    - Replies from `secretTargets` are ONLY shown if the power actually acted (`not is_pass_reply`);
+      secret passes collapse into an opaque `Responses: all passed`.
+    """
+    kind = barrier.get("kind", "poll")
+    if prefix is None:
+        prefix = "REACT COMPLETE" if kind == "react" else "POLL COMPLETE"
+    label = sanitize_single_line(str(barrier.get("label") or "")).strip()
+    header = f"[{prefix}: {label}]" if label else f"[{prefix}]"
+    order = barrier.get("order") or list((barrier.get("replies") or {}).keys())
+    replies = barrier.get("replies") or {}
+
+    parts: List[str] = []
+    if barrier.get("maskSecretPasses"):
+        explicit = set(barrier.get("explicitTargets") or [])
+        secret = set(barrier.get("secretTargets") or [])
+        any_secret_action = False
+        for role in order:
+            if role not in replies:
+                continue
+            txt = replies[role]
+            if role in explicit:
+                parts.append(f"{role}: {txt}")
+            elif role in secret:
+                if not is_pass_reply(txt):
+                    any_secret_action = True
+                    parts.append(f"{role}: {txt}")
+            else:
+                parts.append(f"{role}: {txt}")
+        if not any_secret_action:
+            parts.append("Responses: all passed")
+    else:
+        for role in order:
+            if role in replies:
+                parts.append(f"{role}: {replies[role]}")
+        for role, text in replies.items():
+            if role not in order:
+                parts.append(f"{role}: {text}")
+        pending = barrier.get("pending") or []
+        if pending:
+            parts.append(f"(still waiting: {', '.join(pending)})")
+
+    return f"{header} " + " | ".join(parts)
+
+
+def record_barrier_reply(
+    runtime: dict,
+    owner: str,
+    sender: str,
+    message: str,
+    now: Optional[float] = None,
+) -> Tuple[bool, Optional[Tuple[str, str]], Optional[str], bool]:
+    """
+    Record `sender`'s reply to `owner`'s active barrier.
+    Also records `[PASS IMPULSE]` opt-outs for the remainder of the current impulse.
+    Returns (handled, delivery_tuple_or_None, neutral_status_msg, runtime_dirty).
+    """
+    cur = time.time() if now is None else now
+    barriers = runtime.setdefault("barriers", {})
+    raw_barrier = barriers.get(owner)
+    if raw_barrier is None:
+        return False, None, None, False
+    if _is_barrier_expired(raw_barrier, cur):
+        barriers.pop(owner, None)
+        return False, None, None, True
+
+    pending = list(raw_barrier.get("pending") or [])
+    if sender not in pending:
+        return False, None, None, False
+
+    replies = dict(raw_barrier.get("replies") or {})
+    replies[sender] = message
+    pending.remove(sender)
+    raw_barrier["replies"] = replies
+    raw_barrier["pending"] = pending
+
+    kind = raw_barrier.get("kind", "poll")
+    if kind == "react" and is_impulse_pass_reply(message):
+        imp_passers = list(runtime.get("impulsePassers") or [])
+        if sender not in imp_passers:
+            imp_passers.append(sender)
+        runtime["impulsePassers"] = imp_passers
+
+    mask_secret = bool(raw_barrier.get("maskSecretPasses", kind == "react"))
+    default_label = "active reaction" if kind == "react" else "active poll"
+    label = raw_barrier.get("label") or default_label
+    interrupt_on_action = bool(raw_barrier.get("interruptOnAction", False))
+    is_pass = is_pass_reply(message)
+    total = len(raw_barrier.get("order") or [])
+    got = len(replies)
+
+    if not pending:
+        barriers.pop(owner, None)
+        if raw_barrier.get("interrupted") and is_pass:
+            if mask_secret:
+                status_msg = f"Recorded final [PASS] for reaction '{label}'."
+            else:
+                status_msg = f"Recorded final [PASS] for already-interrupted poll '{label}' ({got}/{total})."
+            return True, None, status_msg, True
+        complete_prefix = "REACT COMPLETE" if kind == "react" else "POLL COMPLETE"
+        summary = format_barrier_summary(raw_barrier, prefix=complete_prefix)
+        status_msg = f"Recorded final reply for '{label}' — summary delivered to {owner}."
+        return True, (owner, summary), status_msg, True
+
+    if interrupt_on_action and not is_pass:
+        raw_barrier["interrupted"] = True
+        barriers[owner] = raw_barrier
+        interrupt_prefix = "REACT INTERRUPT" if kind == "react" else "POLL INTERRUPT"
+        summary = format_barrier_summary(raw_barrier, prefix=interrupt_prefix)
+        status_msg = f"Recorded reply for '{label}' — interrupt delivered to {owner}."
+        return True, (owner, summary), status_msg, True
+
+    barriers[owner] = raw_barrier
+    if mask_secret:
+        status_msg = f"Recorded reaction reply for '{label}'."
+    else:
+        status_msg = (
+            f"Recorded reply for poll '{label}' ({got}/{total} received; "
+            f"waiting on {', '.join(pending)})."
+        )
+    return True, None, status_msg, True
+
+
+def redact_barrier_for_json(barrier: dict) -> dict:
+    if not barrier.get("maskSecretPasses"):
+        return dict(barrier)
+    return {
+        "kind": barrier.get("kind"),
+        "owner": barrier.get("owner"),
+        "label": barrier.get("label"),
+        "trigger": barrier.get("trigger"),
+        "explicitTargets": list(barrier.get("explicitTargets") or []),
+        "maskSecretPasses": True,
+        "interruptOnAction": bool(barrier.get("interruptOnAction", False)),
+        "interrupted": bool(barrier.get("interrupted", False)),
+        "createdAt": barrier.get("createdAt"),
+        "expiresAt": barrier.get("expiresAt"),
+    }
