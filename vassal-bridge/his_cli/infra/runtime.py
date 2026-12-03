@@ -37,24 +37,12 @@ GM_ONLY_COMMANDS: Set[str] = {
     "reset",
     "deal",
     "deal-turn",
-    "transfer-random",
     "purge-diplomacy",
-    "deck",
     "winter-cleanup",
-    "audit-cards",
     "turn",
     "turn-advance",
-    "undo",
     "save",
     "load",
-    # Raw VASSAL primitives reserved for GM arbitration / exotic card events
-    "prop",
-    "button",
-    "delete",
-    "spawn",
-    "move",
-    "command",
-    "roll",
 }
 
 PASS_REPLY_RE = re.compile(

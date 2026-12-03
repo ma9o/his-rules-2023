@@ -75,7 +75,6 @@ from .context import (
     match_hand_card,
     print_blockers_and_fail,
     print_validation_lines,
-    require_gm_flag,
     resolve_actor,
     run_debater_turn_setup,
 )
@@ -234,12 +233,19 @@ def _apply_turn_event_flag(rt: dict, turn_event_key: Optional[str], side: str) -
 
 
 def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
+    force = bool(getattr(args, "force", False))
     actor = resolve_actor(args, ctx)
-    side = actor if actor in MAJOR_POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None)
+    side = ctx.caller_role if (ctx.caller_role in MAJOR_POWERS) else (actor if actor in MAJOR_POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None))
     if not side or side not in MAJOR_POWERS:
         print("ERROR: Specify a Major Power via HIS_ROLE or --actor <Power>.", file=sys.stderr)
         return 2
-    enforce_power_ownership(ctx, side, what="play")
+    if not is_gm_caller(ctx) and getattr(args, "actor", None):
+        exp_p = normalize_role(args.actor) or args.actor
+        if exp_p != ctx.caller_role:
+            raise PermissionError(
+                f"Fog-of-war guardrail: {ctx.caller_role} cannot play cards from {exp_p}'s private hand "
+                "(use `./his transfer-random` for blind random steals/discards)."
+            )
 
     hand_resp = http_get_json(ctx.base_url, "/api/hand", {"side": side, "viewer": ctx.viewer})
     pieces = hand_resp.get("pieces") or []
@@ -264,11 +270,12 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
         if args.dry_run:
             print(f"[DRY-RUN] {side}: {give_cmd} on #{info['number']} {info['title']} ({pc['id']})")
             return 0
-        if not is_gm_caller(ctx):
+        if not is_gm_caller(ctx) and not force:
             give_blockers: List[str] = []
             if rt_pre is not None and not rt_pre.get("diplomacyOpen"):
                 give_blockers.append(
-                    "Rule 9.1: Cards may only be given during an open Diplomacy Negotiation Segment (diplomacyOpen=true)."
+                    "Rule 9.1: Cards may only be given during an open Diplomacy Negotiation Segment "
+                    "(diplomacyOpen=true; pass --force if authorized by an event)."
                 )
             if norm_key(info.get("category") or "") == "home":
                 give_blockers.append(f"Rule 9.1: Home Card '{info['title']}' cannot be given to another power.")
@@ -295,7 +302,7 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"[DRY-RUN] {side}: discard #{info['number']} {info['title']} ({pc['id']})")
             return 0
         pre_val = validate_play_posthoc(side, info, mode, pieces, runtime=rt_pre)
-        if not is_gm_caller(ctx) and pre_val["violations"]:
+        if not force and not is_gm_caller(ctx) and pre_val["violations"]:
             return print_blockers_and_fail(pre_val["violations"], pre_val["warnings"])
         if disc_cmd:
             resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": disc_cmd, "actor": side})
@@ -345,7 +352,7 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     pre_val = validate_play_posthoc(side, info, mode, pieces, runtime=rt_pre)
-    if not args.dry_run and not is_gm_caller(ctx):
+    if not args.dry_run and not is_gm_caller(ctx) and not force:
         pre_blockers: List[str] = list(pre_val["violations"])
         if mode in ("cp", "event", "mandatory"):
             cur_phase = str((rt_pre or {}).get("phase") or "action").strip().lower()
@@ -355,6 +362,7 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
                 allowed_phases=effects["allowedPhases"],
                 require_active=(cur_phase == "action"),
                 what=f"play '{info['title']}' (--as {mode})",
+                force=force,
             )
             if ph_blk:
                 pre_blockers.append(ph_blk)
@@ -363,7 +371,7 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
                 if imp_pre.get("power") == side and imp_pre.get("card"):
                     pre_blockers.append(
                         f"Rule 11: {side} already played '{imp_pre['card']}' this impulse "
-                        "(max 1 impulse card per impulse; use --as combat/response or finish with `./his next`)."
+                        "(max 1 impulse card per impulse; use --as combat/response, finish with `./his next`, or pass --force)."
                     )
         if pre_blockers:
             return print_blockers_and_fail(pre_blockers, pre_val["warnings"])
@@ -498,21 +506,28 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
 def cmd_draw(args: argparse.Namespace, ctx: CliContext) -> int:
     caller = ctx.caller_role
     is_gm = (caller == "GM") or (caller is None and norm_key(ctx.viewer) in ("gm", "omni"))
+    force = bool(getattr(args, "force", False))
 
     target = normalize_role(args.to) if args.to else (caller if caller in MAJOR_POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None))
     if not target or target not in MAJOR_POWERS:
         print("ERROR: Specify --to <MajorPower> (or run inside a Power AI pane).", file=sys.stderr)
         return 2
+    if int(args.count) < 1:
+        print("ERROR: Draw count must be >= 1.", file=sys.stderr)
+        return 2
 
-    if not is_gm:
+    if not is_gm and not force:
         if caller and target != caller:
-            print(f"ERROR: Fog-of-war / guardrail block: {caller} may only draw cards into its own hand.", file=sys.stderr)
+            print(
+                f"ERROR: Draw guardrail: {caller} may only draw cards into its own hand by default (pass --force if an event draws for {target}).",
+                file=sys.stderr,
+            )
             return 2
-        if args.count < 1 or args.count > 2:
-            print("ERROR: Power AIs may only self-draw 1–2 cards for Event effects (ask GM for larger draws).", file=sys.stderr)
+        if args.count > 2:
+            print("ERROR: Standard Event draws are 1–2 cards (pass --force for larger event draws).", file=sys.stderr)
             return 2
         if norm_key(args.deck) != "cards":
-            print("ERROR: Power AIs may only self-draw from the main 'Cards' deck.", file=sys.stderr)
+            print("ERROR: Standard draws pull from the main 'Cards' deck (pass --force to override).", file=sys.stderr)
             return 2
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
         if rt_pre is not None and str(rt_pre.get("phase") or "action").strip().lower() == "action":
@@ -522,13 +537,14 @@ def cmd_draw(args: argparse.Namespace, ctx: CliContext) -> int:
             has_resp = any(c.get("power") == target for c in (imp.get("combatCards") or []))
             if not (allowed_n >= int(args.count) or card_mode in ("event", "mandatory", "response") or has_resp):
                 return print_blockers_and_fail([
-                    f"Rule 11 draw guardrail: {target} cannot self-draw {args.count} card(s) without an active card-draw Event/Chateau/Response effect this impulse."
+                    f"Rule 11 draw guardrail: {target} cannot self-draw {args.count} card(s) without an active card-draw Event/Chateau/Response effect this impulse (pass --force to override)."
                 ])
 
+    actor = resolve_actor(args, ctx) if getattr(args, "actor", None) else (caller or target)
     res = http_post_json(
         ctx.base_url,
         "/api/decks/draw",
-        {"deck": args.deck, "count": int(args.count), "toSide": target, "actor": caller or target},
+        {"deck": args.deck, "count": int(args.count), "toSide": target, "actor": actor, "viewer": ctx.viewer},
     )
     if not is_gm:
         def _dec_draw(rt: dict) -> None:
@@ -570,12 +586,16 @@ def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Specify --by <Power>.", file=sys.stderr)
         return 2
 
+    force = bool(getattr(args, "force", False))
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
     live_map = (state.get("maps") or {}).get("Map") or {}
     pc_map = (state.get("maps") or {}).get("Power Cards") or {}
     diplo = DiplomacyState.from_map(live_map)
-    enforce_power_ownership(ctx, target_p, what="capture-key", diplo=diplo, allow_allied_minor=True)
+    enforce_power_ownership(
+        ctx, target_p, what="capture-key", diplo=diplo, allow_allied_minor=True,
+        force=force, explicit_actor=getattr(args, "actor", None),
+    )
 
     decoded, _ = decode_spaces(live_map, map_json)
     plan = plan_key_capture(live_map, pc_map, map_json, args.space, target_p, actor=actor)
@@ -594,10 +614,10 @@ def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
         print_validation_lines(val)
         return 0
 
-    if not is_gm_caller(ctx):
+    if not is_gm_caller(ctx) and not force:
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
         pre_blockers: List[str] = []
-        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture-key")
+        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture-key", force=force)
         if ph_blk:
             pre_blockers.append(ph_blk)
         if val.get("violations"):
@@ -607,9 +627,9 @@ def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
         has_friendly = any(u["owner"] in allies for u in sp_obj["landUnits"])
         has_enemy = any(u["owner"] not in allies for u in sp_obj["landUnits"])
         if has_enemy:
-            pre_blockers.append(f"Rule 15/12: Cannot capture Key {plan['space']} while enemy land units remain in the space.")
+            pre_blockers.append(f"Rule 15/12: Cannot capture Key {plan['space']} while enemy land units remain in the space (pass --force for events/treaties).")
         if not has_friendly:
-            pre_blockers.append(f"Rule 15/12: Cannot capture Key {plan['space']} without friendly land units occupying the space.")
+            pre_blockers.append(f"Rule 15/12: Cannot capture Key {plan['space']} without friendly land units occupying the space (pass --force for events/treaties).")
         if pre_blockers:
             return print_blockers_and_fail(pre_blockers, val.get("warnings"))
 
@@ -625,7 +645,8 @@ def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
-    require_gm_flag(ctx, "--free", bool(getattr(args, "free", False)), hint="Unrest/control CP costs are charged automatically.")
+    force = bool(getattr(args, "force", False))
+    is_free = bool(getattr(args, "free", False))
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
     live_map = (state.get("maps") or {}).get("Map") or {}
@@ -684,13 +705,22 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Specify at least one of --religion, --controller, or --unrest.", file=sys.stderr)
         return 2
 
-    # Pre-execution validation & fail-closed checks for Power AIs BEFORE mutating VASSAL
+    # Pre-execution validation & mistake-catching checks (overridable via --force / --free)
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+    has_active_event = imp_pre.get("cardMode") in ("event", "mandatory")
     ctrl_cp_cost = 0
     consume_debate_flip = False
 
-    if not is_gm_caller(ctx):
+    if want_rel_val is not None and sp["religion"] != want_rel_val and rt_pre is not None:
+        rem_flips = int(imp_pre.get("debateFlipsRemaining") or 0)
+        flips_pwr = imp_pre.get("debateFlipsPower")
+        flips_zone = imp_pre.get("debateFlipsZone")
+        if rem_flips > 0 and (is_gm_caller(ctx) or flips_pwr == ctx.caller_role):
+            if not flips_zone or norm_key(sp.get("language")) == norm_key(flips_zone):
+                consume_debate_flip = True
+
+    if not is_gm_caller(ctx) and not force:
         pre_blockers: List[str] = []
         base_val = validate_flip_posthoc(
             sp,
@@ -701,39 +731,42 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         pre_blockers.extend(base_val.get("violations") or [])
 
-        if want_unrest_val is True:
-            raise PermissionError(
-                "GM-only unrest placement: Power AIs may only clear unrest (`--unrest clear`); placing unrest is GM/event-controlled."
+        if want_unrest_val is True and not has_active_event:
+            pre_blockers.append(
+                "Unrest placement guardrail: placing unrest (`--unrest on`) requires an active Event card or `--force`."
             )
         if want_unrest_val is False and sp["unrest"]:
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="clear unrest")
+            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="clear unrest", force=force)
             if ph_blk:
                 pre_blockers.append(ph_blk)
             ctrl_maj = diplo.major_controller(sp["controller"])
             if sp["controller"] != ctx.caller_role and ctrl_maj != ctx.caller_role:
                 pre_blockers.append(
-                    f"Rule 12.4: {ctx.caller_role} does not control {sp_name} (controlled by {sp['controller']})."
+                    f"Rule 12.4: {ctx.caller_role} does not control {sp_name} (controlled by {sp['controller']}; pass --force for events)."
                 )
-            un_pre = validate_unrest_posthoc(decoded, sp_name, actor, clear=True, cp_cost=2, runtime=rt_pre)
+            un_pre = validate_unrest_posthoc(decoded, sp_name, actor, clear=True, cp_cost=(0 if is_free else 2), runtime=rt_pre)
             pre_blockers.extend(un_pre.get("violations") or [])
             pre_blockers.extend(w for w in (un_pre.get("warnings") or []) if "Rule 12.4:" in w)
-            cp_blk = check_cp_precondition(ctx, rt_pre, actor, 2)
+            cp_blk = check_cp_precondition(ctx, rt_pre, actor, 2, free=is_free, force=force)
             if cp_blk:
                 pre_blockers.append(cp_blk)
 
         if want_ctrl_val is not None and sp["controller"] != want_ctrl_val:
-            enforce_power_ownership(ctx, want_ctrl_val, what="flip --controller", diplo=diplo, allow_allied_minor=True)
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="control unfortified space")
+            enforce_power_ownership(
+                ctx, want_ctrl_val, what="flip --controller", diplo=diplo, allow_allied_minor=True,
+                force=force, explicit_actor=getattr(args, "actor", None),
+            )
+            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="control unfortified space", force=force)
             if ph_blk:
                 pre_blockers.append(ph_blk)
             if space_is_fortified(sp):
                 pre_blockers.append(
-                    f"Rule 12.2: {sp_name} is fortified — cannot flip control via `./his flip` (must besiege and assault)."
+                    f"Rule 12.2: {sp_name} is fortified — cannot flip control via `./his flip` (besiege & assault, or pass --force for events/treaties)."
                 )
             allies = diplo.allies_of(want_ctrl_val)
             has_enemy = any(u["owner"] not in allies for u in sp["landUnits"])
             if has_enemy:
-                pre_blockers.append(f"Rule 12.2: Cannot control {sp_name} while enemy land units are present.")
+                pre_blockers.append(f"Rule 12.2: Cannot control {sp_name} while enemy land units are present (pass --force for events/treaties).")
             has_friendly_in = any(u["owner"] in allies for u in sp["landUnits"])
             if not has_friendly_in:
                 adj_friendly = any(
@@ -743,20 +776,25 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
                 )
                 if not adj_friendly:
                     pre_blockers.append(
-                        f"Rule 12.2: {want_ctrl_val} has no friendly land units in or road-adjacent to {sp_name}."
+                        f"Rule 12.2: {want_ctrl_val} has no friendly land units in or road-adjacent to {sp_name} (pass --force for events/treaties)."
                     )
-                else:
+                elif not is_free:
                     ctrl_cp_cost = 1
                     cp_power = diplo.major_controller(want_ctrl_val) if want_ctrl_val not in MAJOR_POWERS else want_ctrl_val
-                    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, 1)
+                    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, 1, free=is_free, force=force)
                     if cp_blk:
                         pre_blockers.append(cp_blk)
 
         if want_rel_val is not None and sp["religion"] != want_rel_val:
-            if want_rel_val == "Catholic" and ctx.caller_role != "Papacy":
-                raise PermissionError(f"Rule 18 guardrail: Only Papacy (or GM) may flip spaces to Catholic (caller={ctx.caller_role}).")
-            if want_rel_val == "Protestant" and ctx.caller_role not in ("Protestant", "England"):
-                raise PermissionError(f"Rule 18 guardrail: Only Protestant/England (or GM) may flip spaces to Protestant (caller={ctx.caller_role}).")
+            if not has_active_event:
+                if want_rel_val == "Catholic" and ctx.caller_role != "Papacy":
+                    raise PermissionError(
+                        f"Rule 18 guardrail: Only Papacy may flip spaces to Catholic without an active Event (caller={ctx.caller_role}; pass --force to override)."
+                    )
+                if want_rel_val == "Protestant" and ctx.caller_role not in ("Protestant", "England"):
+                    raise PermissionError(
+                        f"Rule 18 guardrail: Only Protestant/England may flip spaces to Protestant without an active Event (caller={ctx.caller_role}; pass --force to override)."
+                    )
             if rt_pre is not None and str(rt_pre.get("phase") or "action").strip().lower() == "action":
                 rem_flips = int(imp_pre.get("debateFlipsRemaining") or 0)
                 flips_pwr = imp_pre.get("debateFlipsPower")
@@ -764,14 +802,12 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
                 if rem_flips > 0 and flips_pwr == ctx.caller_role:
                     if flips_zone and norm_key(sp.get("language")) != norm_key(flips_zone):
                         pre_blockers.append(
-                            f"Rule 18.5: Debate flips must be in the {flips_zone} language zone ({sp_name} is {sp.get('language') or 'None'})."
+                            f"Rule 18.5: Debate flips must be in the {flips_zone} language zone ({sp_name} is {sp.get('language') or 'None'}; pass --force to override)."
                         )
-                    else:
-                        consume_debate_flip = True
-                elif imp_pre.get("cardMode") not in ("event", "mandatory"):
+                elif not has_active_event:
                     pre_blockers.append(
-                        "Rule 18 guardrail: Power AIs cannot arbitrarily flip space religion via `./his flip --religion` "
-                        "without winning a Theological Debate (`./his debate`) or playing a religious Event card "
+                        "Rule 18 guardrail: Cannot arbitrarily flip space religion via `./his flip --religion` "
+                        "without winning a Theological Debate (`./his debate`), playing a religious Event card, or passing `--force` "
                         "(for Reformation/CR attempts, use `./his refo --roll --apply`)."
                     )
 
@@ -878,7 +914,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
-    require_gm_flag(ctx, "--force", bool(args.force), hint="Only GM may clear permanent religious war markers.")
+    force = bool(getattr(args, "force", False))
     a = normalize_power(args.power_a)
     b = normalize_power(args.power_b)
     if not a:
@@ -892,9 +928,10 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: No Diplomacy grid box exists for '{a}' and '{b}'.", file=sys.stderr)
         return 2
 
-    if not is_gm_caller(ctx) and ctx.caller_role not in (a, b):
+    if not is_gm_caller(ctx) and not force and not getattr(args, "actor", None) and ctx.caller_role not in (a, b):
         raise PermissionError(
-            f"Power ownership guardrail: {ctx.caller_role} cannot modify diplomacy status between {a} and {b}."
+            f"Power ownership guardrail: {ctx.caller_role} cannot modify diplomacy status between {a} and {b} "
+            "(pass --force or --actor if authorized by an event)."
         )
 
     mode = "war" if args.war else ("ally" if args.ally else "clear")
@@ -935,7 +972,7 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
             print_validation_lines(val)
         return 0
 
-    if not is_gm_caller(ctx):
+    if not is_gm_caller(ctx) and not force:
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
         pre_blockers: List[str] = list(val.get("violations") or [])
         if rt_pre is not None:
@@ -945,12 +982,12 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
             if mode == "war":
                 if cur_phase != "dow" and not (cur_phase == "action" and has_ev):
                     pre_blockers.append(
-                        f"Phase guardrail: DOW (`--war`) is only allowed in the 'dow' phase or via an Action Phase Event (current phase: '{cur_phase}')."
+                        f"Phase guardrail: DOW (`--war`) is only allowed in the 'dow' phase or via an Action Phase Event (current phase: '{cur_phase}'; pass --force to override)."
                     )
             else:
                 if cur_phase != "diplomacy" and not rt_pre.get("diplomacyOpen") and not (cur_phase == "action" and has_ev):
                     pre_blockers.append(
-                        f"Phase guardrail: `--{mode}` is only allowed during Diplomacy or via an Action Phase Event (current phase: '{cur_phase}')."
+                        f"Phase guardrail: `--{mode}` is only allowed during Diplomacy or via an Action Phase Event (current phase: '{cur_phase}'; pass --force to override)."
                     )
         if pre_blockers:
             return print_blockers_and_fail(pre_blockers, val.get("warnings"))
@@ -975,7 +1012,7 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
-    require_gm_flag(ctx, "--deactivate", bool(args.deactivate), hint="Ask GM to deactivate minor alliances.")
+    force = bool(getattr(args, "force", False))
     minor = normalize_power(args.minor)
     if not minor or minor not in MINOR_POWERS:
         print(f"ERROR: Minor power must be one of {', '.join(sorted(MINOR_POWERS))} (got '{args.minor}').", file=sys.stderr)
@@ -984,7 +1021,10 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
     if not by_power or by_power not in MAJOR_POWERS:
         print(f"ERROR: --by must be a Major Power (got '{args.by}').", file=sys.stderr)
         return 2
-    enforce_power_ownership(ctx, by_power, what="activate-minor")
+    enforce_power_ownership(
+        ctx, by_power, what="activate-minor",
+        force=force, explicit_actor=getattr(args, "actor", None),
+    )
 
     region, _zone = diplomacy_region_name(by_power, minor)
     if not region:
@@ -1094,7 +1134,7 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
             print_validation_lines(val)
         return 0
 
-    if not is_gm_caller(ctx) and val.get("violations"):
+    if not force and not is_gm_caller(ctx) and val.get("violations"):
         return print_blockers_and_fail(val["violations"], val.get("warnings"))
 
     if actions:
@@ -1114,12 +1154,7 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
-    require_gm_flag(
-        ctx,
-        "--free",
-        bool(getattr(args, "free", False)),
-        hint="Track CP is charged automatically (use `--debater-bonus <Name>` for translation debater bonuses).",
-    )
+    force = bool(getattr(args, "force", False))
     key = norm_key(args.name).replace(" ", "-").replace("_", "-")
     aliases = {
         "chateau": "chateaux",
@@ -1144,20 +1179,15 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: Track change must be +N, -N, or =N (got '{args.change}').", file=sys.stderr)
         return 2
 
-    if not is_gm_caller(ctx):
+    if not is_gm_caller(ctx) and not force:
         if is_abs or num <= 0:
             raise PermissionError(
-                "GM-only track override: Power AIs may only advance CP tracks with a positive +N delta."
+                "Track guardrail: advancing tracks uses a positive +N delta by default (pass --force for -N / =N adjustments)."
             )
-        if not spec.get("cpTrack"):
-            raise PermissionError(
-                f"GM-only VP track: Power AI ({ctx.caller_role}) cannot manually edit '{key}' "
-                "(VP tracks update via `chateau --roll --apply`, `stpeters-cp` rollover, or GM arbitration)."
-            )
-        if spec.get("power") != ctx.caller_role:
-            raise PermissionError(
-                f"Power ownership guardrail: '{key}' belongs to {spec.get('power')}, not {ctx.caller_role}."
-            )
+        enforce_power_ownership(
+            ctx, spec["power"], what=f"track {key}",
+            force=force, explicit_actor=getattr(args, "actor", None),
+        )
 
     actor = resolve_actor(args, ctx)
     deb_bonus_raw = getattr(args, "debater_bonus", None)
@@ -1322,20 +1352,21 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
         print_validation_lines(pre_val)
         return 0
 
-    if not is_gm_caller(ctx):
+    if not is_gm_caller(ctx) and not force:
         pre_blockers: List[str] = list(deb_blockers)
-        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what=f"advance track '{key}'")
-        if ph_blk:
-            pre_blockers.append(ph_blk)
+        if spec.get("cpTrack"):
+            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what=f"advance track '{key}'", force=force)
+            if ph_blk:
+                pre_blockers.append(ph_blk)
         for v in pre_val.get("violations") or []:
             if v not in pre_blockers:
                 pre_blockers.append(v)
-        cp_blk = check_cp_precondition(ctx, rt_pre, eff_power, charge_cp, free=bool(getattr(args, "free", False)))
+        cp_blk = check_cp_precondition(ctx, rt_pre, eff_power, charge_cp, free=bool(getattr(args, "free", False)), force=force)
         if cp_blk:
             pre_blockers.append(cp_blk)
         if pre_blockers:
             return print_blockers_and_fail(pre_blockers, pre_val.get("warnings"))
-    elif deb_blockers:
+    elif deb_blockers and not force:
         return print_blockers_and_fail(deb_blockers)
 
     res = http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": actions}) if actions else {"ok": True, "noop": True}
@@ -1406,8 +1437,13 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Rule 18.7 Found Jesuit University (Papacy: 3 CP, or 2 CP committing Loyola) in a Catholic space."""
-    enforce_power_ownership(ctx, "Papacy", what="jesuit", allowed_powers=("Papacy",))
+    """Rule 18.7 Found Jesuit University (Papacy: 3 CP, or 2 CP committing Loyola, or --free) in a Catholic space."""
+    force = bool(getattr(args, "force", False))
+    is_free = bool(getattr(args, "free", False))
+    enforce_power_ownership(
+        ctx, "Papacy", what="jesuit", allowed_powers=("Papacy",),
+        force=force, explicit_actor=getattr(args, "actor", None),
+    )
     actor = resolve_actor(args, ctx)
     map_json = load_map_json()
     deb_raw = getattr(args, "debater_bonus", None)
@@ -1456,6 +1492,9 @@ def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
                 loyola_deb = match_deb
                 cp_cost = 2
                 notes.append("Committed Loyola -> 2 CP (instead of 3 CP)")
+    if is_free:
+        cp_cost = 0
+        notes.append("Free placement (--free)")
 
     actions: List[dict] = [
         {"op": "spawn", "slot": "Jesuit University", "map": "Map", "region": sp["vassalRegion"], "actor": actor}
@@ -1473,33 +1512,42 @@ def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
             print_validation_lines(val)
         return 0
 
-    pre_blockers: List[str] = list(violations)
-    ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="found Jesuit University")
-    if ph_blk:
-        pre_blockers.append(ph_blk)
-    cp_blk = check_cp_precondition(ctx, rt_pre, "Papacy", cp_cost)
-    if cp_blk:
-        pre_blockers.append(cp_blk)
-    if pre_blockers and not is_gm_caller(ctx):
-        return print_blockers_and_fail(pre_blockers, warnings)
-    if violations and is_gm_caller(ctx):
-        return print_blockers_and_fail(violations, warnings)
+    if not force:
+        pre_blockers: List[str] = list(violations)
+        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="found Jesuit University", force=force)
+        if ph_blk:
+            pre_blockers.append(ph_blk)
+        cp_blk = check_cp_precondition(ctx, rt_pre, "Papacy", cp_cost, free=is_free, force=force)
+        if cp_blk:
+            pre_blockers.append(cp_blk)
+        if pre_blockers and not is_gm_caller(ctx):
+            return print_blockers_and_fail(pre_blockers, warnings)
+        if violations and is_gm_caller(ctx):
+            return print_blockers_and_fail(violations, warnings)
 
     resp = http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": actions})
     cp_summary = ""
     cp_warn: Optional[str] = None
 
     def _upd_jesuit(rt: dict) -> Tuple[dict, Optional[str]]:
-        imp, w = record_impulse_cp(rt, "Papacy", cp_cost)
+        w: Optional[str] = None
+        if cp_cost > 0:
+            imp, w = record_impulse_cp(rt, "Papacy", cp_cost)
+        else:
+            imp = rt.get("impulse")
+            if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != "Papacy"):
+                imp = default_impulse_ledger("Papacy")
+            imp["power"] = "Papacy"
         if loyola_deb is not None:
             imp["debaterBonusUsed"] = True
         rt["impulse"] = imp
         return imp, w
 
-    upd = update_impulse_runtime(ctx.session_path, ctx.session, _upd_jesuit)
-    if upd:
-        imp, cp_warn = upd
-        cp_summary = format_cp_summary(imp)
+    if cp_cost > 0 or loyola_deb is not None:
+        upd = update_impulse_runtime(ctx.session_path, ctx.session, _upd_jesuit)
+        if upd:
+            imp, cp_warn = upd
+            cp_summary = format_cp_summary(imp)
     if cp_warn:
         val = make_validation(list(val.get("violations") or []) + [cp_warn], warnings, notes)
 
@@ -1529,7 +1577,7 @@ def cmd_command(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
         return 2
     actor = resolve_actor(args, ctx)
-    resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceIds": piece_ids, "command": cmd_name, "actor": actor})
+    resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceIds": piece_ids, "command": cmd_name, "actor": actor, "viewer": ctx.viewer})
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
         return 0
@@ -1550,7 +1598,14 @@ def cmd_move(args: argparse.Namespace, ctx: CliContext) -> int:
     dest_payload = build_destination_payload(
         dest_raw, args.map, args.zone, is_deck=args.deck, allow_shorthands=True
     )
-    payload: Dict[str, Any] = {"pieceIds": piece_ids, "actor": actor, **dest_payload}
+    if not is_gm_caller(ctx):
+        dest_map_role = normalize_role(str(dest_payload.get("map") or ""))
+        if dest_map_role in MAJOR_POWERS and dest_map_role != ctx.caller_role:
+            raise PermissionError(
+                f"Fog-of-war guardrail: {ctx.caller_role} cannot move pieces directly into {dest_map_role}'s private hand "
+                "(use `./his play --give` or `./his transfer-random`)."
+            )
+    payload: Dict[str, Any] = {"pieceIds": piece_ids, "actor": actor, "viewer": ctx.viewer, **dest_payload}
 
     # Snapshot board before moving so we can emit post-hoc rule validation on Map moves
     pre_state: Optional[dict] = None
@@ -1622,7 +1677,7 @@ def cmd_delete(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
         return 2
     actor = resolve_actor(args, ctx)
-    resp = http_post_json(ctx.base_url, "/api/pieces/delete", {"pieceIds": piece_ids, "actor": actor})
+    resp = http_post_json(ctx.base_url, "/api/pieces/delete", {"pieceIds": piece_ids, "actor": actor, "viewer": ctx.viewer})
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
         return 0
@@ -1683,6 +1738,8 @@ def cmd_chat(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Chat message cannot be empty.", file=sys.stderr)
         return 2
     actor = resolve_actor(args, ctx)
+    if not is_gm_caller(ctx) and actor != ctx.caller_role:
+        raise PermissionError(f"Role mismatch: '{ctx.caller_role}' cannot post VASSAL chat as --actor '{actor}'.")
     resp = http_post_json(ctx.base_url, "/api/chat", {"actor": actor, "message": msg})
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
@@ -1709,18 +1766,15 @@ def cmd_button(args: argparse.Namespace, ctx: CliContext) -> int:
 # ==================== Theological Debate ====================
 
 def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
-    require_gm_flag(ctx, "--free", bool(getattr(args, "free", False)), hint="Event/Round-2 free debates are detected automatically.")
-    require_gm_flag(ctx, "--papal-mod", int(args.papal_mod) != 0, hint="Augsburg Confession / Mary I modifiers apply automatically.")
-    require_gm_flag(ctx, "--prot-mod", int(args.prot_mod) != 0, hint="Debate modifiers are derived from game state.")
-
+    force = bool(getattr(args, "force", False))
     human_power = normalize_role(ctx.session.get("humanPower"))
-    if ctx.caller_role and ctx.caller_role != "GM":
+    if ctx.caller_role and ctx.caller_role != "GM" and not force:
         if ctx.caller_role not in ("Papacy", "Protestant"):
-            print(f"ERROR: Only GM, Papacy, or Protestant may invoke `./his debate` (detected role: {ctx.caller_role}).", file=sys.stderr)
+            print(f"ERROR: Only GM, Papacy, or Protestant may invoke `./his debate` by default (detected role: {ctx.caller_role}; pass --force for event debates).", file=sys.stderr)
             return 2
         if human_power in ("Papacy", "Protestant"):
             print(
-                f"PAUSE: Human plays {human_power} — pause and notify GM via `./his send --to GM \"[PAUSE] ...\"` to resolve this Theological Debate.",
+                f"PAUSE: Human plays {human_power} — pause and notify GM via `./his send --to GM \"[PAUSE] ...\"` to resolve this Theological Debate (or pass --force).",
                 file=sys.stderr,
             )
             return 2
@@ -1737,8 +1791,8 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     if att_side not in ("Papacy", "Protestant"):
         print(f"ERROR: --side must be Papacy or Protestant (got '{args.side}').", file=sys.stderr)
         return 2
-    if not is_gm_caller(ctx) and att_side != ctx.caller_role:
-        raise PermissionError(f"Power ownership guardrail: {ctx.caller_role} cannot call a debate as {att_side}.")
+    if not is_gm_caller(ctx) and not force and att_side != ctx.caller_role:
+        raise PermissionError(f"Power ownership guardrail: {ctx.caller_role} cannot call a debate as {att_side} (pass --force to override).")
     def_side = "Protestant" if att_side == "Papacy" else "Papacy"
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
@@ -1764,41 +1818,42 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     req_def = args.defender
 
     if not args.dry_run:
-        pre_blockers: List[str] = []
-        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="debate")
-        if ph_blk:
-            pre_blockers.append(ph_blk)
-        if not is_gm_caller(ctx) and att_side == "Protestant" and turn_events.get("wartburgBlockedDebates"):
-            pre_blockers.append(
-                "Event guardrail (The Wartburg): Protestant cannot initiate a Theological Debate for the rest of this turn."
-            )
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers)
+        if not force:
+            pre_blockers: List[str] = []
+            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="debate", force=force)
+            if ph_blk:
+                pre_blockers.append(ph_blk)
+            if not is_gm_caller(ctx) and att_side == "Protestant" and turn_events.get("wartburgBlockedDebates"):
+                pre_blockers.append(
+                    "Event guardrail (The Wartburg): Protestant cannot initiate a Theological Debate for the rest of this turn (pass --force to override)."
+                )
+            if pre_blockers:
+                return print_blockers_and_fail(pre_blockers)
 
-        if not is_gm_caller(ctx):
+        if not is_gm_caller(ctx) and not force:
             if args.draw:
                 if pending_matches:
                     return print_blockers_and_fail([
                         f"Rule 18.5: Debaters were already drawn this impulse ({pending.get('attacker')} vs {pending.get('defender')}) — "
-                        "run `--resolve` instead of re-drawing."
+                        "run `--resolve` instead of re-drawing (or pass --force)."
                     ])
                 if req_att and not (
                     (is_leipzig and att_side == "Papacy")
                     or (is_round2 and att_side == "Protestant" and norm_key(req_att) == "bullinger")
                 ):
                     raise PermissionError(
-                        "Rule 18.5: Debate attacker is drawn randomly (explicit --attacker requires Leipzig Debate or Round 2 Bullinger)."
+                        "Rule 18.5: Debate attacker is drawn randomly (explicit --attacker requires Leipzig Debate, Round 2 Bullinger, or --force)."
                     )
                 if req_def and not (
                     (is_here_i_stand and lang_zone == "German" and norm_key(req_def) == "luther")
                     or (is_round2 and def_side == "Protestant" and norm_key(req_def) == "bullinger")
                 ):
                     raise PermissionError(
-                        "Rule 18.5: Debate defender is drawn randomly (explicit --defender requires Here I Stand Luther or Round 2 Bullinger)."
+                        "Rule 18.5: Debate defender is drawn randomly (explicit --defender requires Here I Stand Luther, Round 2 Bullinger, or --force)."
                     )
                 if excluded and not (is_leipzig and att_side == "Papacy" and len(excluded) == 1):
                     raise PermissionError(
-                        "Rule 18.5: --exclude is only permitted for Papacy during Leipzig Debate (max 1 Protestant debater)."
+                        "Rule 18.5: --exclude is only permitted for Papacy during Leipzig Debate (or pass --force)."
                     )
             else:
                 if pending_matches:
@@ -1810,7 +1865,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                             or (is_round2 and att_side == "Protestant" and norm_key(req_att) == "bullinger")
                         ):
                             raise PermissionError(
-                                f"Rule 18.5: Must resolve drawn attacker '{pending.get('attacker')}', not '{req_att}'."
+                                f"Rule 18.5: Must resolve drawn attacker '{pending.get('attacker')}', not '{req_att}' (or pass --force)."
                             )
                     if not req_def:
                         req_def = pending.get("defender")
@@ -1820,7 +1875,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                             or (is_round2 and def_side == "Protestant" and norm_key(req_def) == "bullinger")
                         ):
                             raise PermissionError(
-                                f"Rule 18.5: Must resolve drawn defender '{pending.get('defender')}', not '{req_def}'."
+                                f"Rule 18.5: Must resolve drawn defender '{pending.get('defender')}', not '{req_def}' (or pass --force)."
                             )
                 else:
                     if req_att and not (
@@ -1828,18 +1883,18 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                         or (is_round2 and att_side == "Protestant" and norm_key(req_att) == "bullinger")
                     ):
                         raise PermissionError(
-                            "Rule 18.5: Debate attacker is drawn randomly (run `--draw` first; explicit --attacker requires Leipzig Debate or Round 2 Bullinger)."
+                            "Rule 18.5: Debate attacker is drawn randomly (run `--draw` first; explicit --attacker requires Leipzig Debate, Round 2 Bullinger, or --force)."
                         )
                     if req_def and not (
                         (is_here_i_stand and lang_zone == "German" and norm_key(req_def) == "luther")
                         or (is_round2 and def_side == "Protestant" and norm_key(req_def) == "bullinger")
                     ):
                         raise PermissionError(
-                            "Rule 18.5: Debate defender is drawn randomly (run `--draw` first; explicit --defender requires Here I Stand Luther or Round 2 Bullinger)."
+                            "Rule 18.5: Debate defender is drawn randomly (run `--draw` first; explicit --defender requires Here I Stand Luther, Round 2 Bullinger, or --force)."
                         )
                     if excluded and not (is_leipzig and att_side == "Papacy" and len(excluded) == 1):
                         raise PermissionError(
-                            "Rule 18.5: --exclude is only permitted for Papacy during Leipzig Debate (max 1 Protestant debater)."
+                            "Rule 18.5: --exclude is only permitted for Papacy during Leipzig Debate (or pass --force)."
                         )
         elif not args.draw and pending_matches:
             if not req_att:
@@ -1848,7 +1903,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                 req_def = pending.get("defender")
 
     eff_cp = 0 if (args.dry_run or is_free or is_round2 or is_leipzig or is_papal_bull) else 3
-    if not args.dry_run and eff_cp > 0:
+    if not args.dry_run and eff_cp > 0 and not force:
         draw_charged = (rt_pre or {}).get("debateDrawCharged")
         already_charged = (
             not args.draw
@@ -1858,7 +1913,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
             and int(imp_pre.get("cpSpent") or 0) >= 3
         )
         if not already_charged:
-            cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp)
+            cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
             if cp_blk:
                 return print_blockers_and_fail([cp_blk])
 
@@ -2280,18 +2335,27 @@ def cmd_debater(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"Debater {dname} (id={pc['id']} | {rel} | val={props.get('DebateVal')} | {props.get('Commitment')} @ {loc}) | cmds={cmds}")
         return 0
 
-    if not is_gm_caller(ctx):
-        if ctx.caller_role not in ("Papacy", "Protestant"):
-            raise PermissionError(f"Power ownership guardrail: {ctx.caller_role} cannot mutate debaters (Papacy/Protestant only).")
-        if want_action != "commit":
+    force = bool(getattr(args, "force", False))
+    if not is_gm_caller(ctx) and not force and not getattr(args, "actor", None):
+        rt_deb = load_runtime_optional(ctx, ignore_errors=True)
+        has_ev = bool(rt_deb and (rt_deb.get("impulse") or {}).get("cardMode") in ("event", "mandatory"))
+        if want_action == "commit":
+            if ctx.caller_role not in ("Papacy", "Protestant", "England"):
+                raise PermissionError(
+                    f"Power ownership guardrail: {ctx.caller_role} cannot commit debaters without --force."
+                )
+            if ctx.caller_role == "Papacy" and rel != "Catholic":
+                raise PermissionError(
+                    f"Power ownership guardrail: Papacy cannot commit non-Catholic debater {dname} ({rel}; pass --force for event effects)."
+                )
+            if ctx.caller_role in ("Protestant", "England") and rel == "Catholic":
+                raise PermissionError(
+                    f"Power ownership guardrail: {ctx.caller_role} cannot commit Catholic debater {dname} (pass --force for event effects)."
+                )
+        elif not has_ev and ctx.caller_role not in ("Papacy", "Protestant", "England"):
             raise PermissionError(
-                f"GM-only debater action: Power AI ({ctx.caller_role}) may only `--commit` own debaters "
-                f"(cannot use `--{want_action.replace('_', '-')}`)."
+                f"Power ownership guardrail: {ctx.caller_role} cannot execute --{want_action.replace('_', '-')} without an active Event or --force."
             )
-        if ctx.caller_role == "Papacy" and rel != "Catholic":
-            raise PermissionError(f"Power ownership guardrail: Papacy cannot commit non-Catholic debater {dname} ({rel}).")
-        if ctx.caller_role == "Protestant" and rel == "Catholic":
-            raise PermissionError(f"Power ownership guardrail: Protestant cannot commit Catholic debater {dname}.")
 
     cmd_needles = {
         "commit": ("commit",),
@@ -2333,7 +2397,7 @@ def cmd_debater(args: argparse.Namespace, ctx: CliContext) -> int:
             print_validation_lines(val)
         return 0
 
-    if violations and not is_gm_caller(ctx):
+    if violations and not is_gm_caller(ctx) and not force:
         return print_blockers_and_fail(violations)
 
     http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": chosen_cmd, "actor": actor})
@@ -2347,9 +2411,11 @@ def cmd_debater(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def cmd_chateau(args: argparse.Namespace, ctx: CliContext) -> int:
     """Compute (and optionally --roll / --apply) France's Patron of the Arts Chateau Table."""
-    enforce_power_ownership(ctx, "France", what="chateau", allowed_powers=("France",))
-    require_gm_flag(ctx, "--mod", int(args.mod) != 0, hint="Board modifiers are computed automatically.")
-    require_gm_flag(ctx, "--tournament", bool(args.tournament), hint="Tournament scenario flag is GM-only.")
+    force = bool(getattr(args, "force", False))
+    enforce_power_ownership(
+        ctx, "France", what="chateau", allowed_powers=("France",),
+        force=force, explicit_actor=getattr(args, "actor", None),
+    )
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
@@ -2360,17 +2426,17 @@ def cmd_chateau(args: argparse.Namespace, ctx: CliContext) -> int:
     roll_res: Optional[dict] = None
     want_roll = bool(args.roll or args.apply)
     if want_roll:
-        if not is_gm_caller(ctx):
+        if not is_gm_caller(ctx) and not force:
             rt_pre = load_runtime_optional(ctx, ignore_errors=True)
             pre_blockers: List[str] = list(plan["validation"].get("violations") or [])
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="chateau")
+            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="chateau", force=force)
             if ph_blk:
                 pre_blockers.append(ph_blk)
             if rt_pre is not None and rt_pre.get("activePower") == "France":
                 imp_pre = rt_pre.get("impulse") or {}
                 if "patron_of_the_arts" not in (imp_pre.get("eventEffects") or []):
                     pre_blockers.append(
-                        "Event guardrail: France must play 'Patron of the Arts' (`./his play \"Patron of the Arts\" --as event`) before rolling on the Chateau Table."
+                        "Event guardrail: France must play 'Patron of the Arts' (`./his play \"Patron of the Arts\" --as event`) before rolling on the Chateau Table (or pass --force)."
                     )
             if pre_blockers:
                 return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
@@ -2427,9 +2493,11 @@ def cmd_chateau(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def cmd_pregnancy(args: argparse.Namespace, ctx: CliContext) -> int:
     """Compute (and optionally --roll / --apply) England's Henry's Wives Pregnancy Chart (Rule 21.3)."""
-    enforce_power_ownership(ctx, "England", what="pregnancy", allowed_powers=("England",))
-    require_gm_flag(ctx, "--mod", int(args.mod) != 0, hint="Jane Seymour bonus is applied automatically.")
-    require_gm_flag(ctx, "--wife", bool(args.wife), hint="Wife is auto-detected from Henry's Marital Status.")
+    force = bool(getattr(args, "force", False))
+    enforce_power_ownership(
+        ctx, "England", what="pregnancy", allowed_powers=("England",),
+        force=force, explicit_actor=getattr(args, "actor", None),
+    )
 
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Power Cards"})
     cmds_by_id = fetch_commands_by_id(ctx.base_url, "Power Cards", ctx.viewer)
@@ -2438,7 +2506,7 @@ def cmd_pregnancy(args: argparse.Namespace, ctx: CliContext) -> int:
     want_roll = bool(args.roll or args.apply)
     roll_res: Optional[dict] = None
     if want_roll:
-        if not is_gm_caller(ctx) and plan["validation"].get("violations"):
+        if not force and not is_gm_caller(ctx) and plan["validation"].get("violations"):
             return print_blockers_and_fail(plan["validation"]["violations"], plan["validation"].get("warnings"))
         dice = roll_vassal_dice(
             ctx.base_url,
@@ -2485,32 +2553,35 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_play.add_argument("--label", default="", help="Custom label for --react barrier")
     p_play.add_argument("--include-halleys", action="store_true", help="Also gate Halley's Comet during --react")
     p_play.add_argument("--actor", default=None, help="Power playing the card (auto-detected via HIS_ROLE)")
+    p_play.add_argument("--force", action="store_true", help="Override phase / turn-order / Diplomacy-give guardrails")
     p_play.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
     p_play.set_defaults(func=cmd_play)
 
     p_ck = add_sub("capture-key", help="Transfer a Key space cleanly (swaps Map <-> Power Cards keys, preserves religion/unrest).")
     p_ck.add_argument("space", help="Key space name (accent-insensitive)")
     p_ck.add_argument("--by", required=True, help="Capturing power (e.g. France, Hapsburgs, Ottoman, England, Papacy, Protestant)")
-    p_ck.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_ck.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected via HIS_ROLE)")
+    p_ck.add_argument("--force", action="store_true", help="Override occupancy / phase / ownership guardrails (e.g. events or peace treaties)")
     p_ck.add_argument("--dry-run", action="store_true", help="Preview Key swap without mutating")
     p_ck.set_defaults(func=cmd_capture_key)
 
-    p_flip = add_sub("flip", help="Flip space religion (auto-deploying waiting Electorate regulars), non-key control, or clear unrest.")
+    p_flip = add_sub("flip", help="Flip space religion (auto-deploying waiting Electorate regulars), non-key control, or unrest.")
     p_flip.add_argument("space", help="Space name (accent-insensitive)")
     p_flip.add_argument("--religion", default=None, help="Catholic or Protestant")
     p_flip.add_argument("--controller", "--control", dest="controller", default=None, help="New controller for non-Key space")
-    p_flip.add_argument("--unrest", default=None, help="clear/off (or [GM] on)")
-    p_flip.add_argument("--free", action="store_true", help="[GM] Do not charge 2 CP to impulse ledger when clearing unrest")
-    p_flip.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_flip.add_argument("--unrest", default=None, help="clear/off or on")
+    p_flip.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger when clearing unrest or flipping control")
+    p_flip.add_argument("--force", action="store_true", help="Override religion / fortified / phase / ownership guardrails (e.g. events or treaties)")
+    p_flip.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected via HIS_ROLE)")
     p_flip.set_defaults(func=cmd_flip)
 
-    p_cmd = add_sub("command", help="[GM] Invoke a right-click command on 1+ piece IDs (e.g. `./his command <id> Commit`).")
+    p_cmd = add_sub("command", help="Invoke a right-click command on 1+ visible piece IDs (e.g. `./his command <id> Commit`).")
     p_cmd.add_argument("piece_ids", nargs="+", help="Piece ID(s) followed by the command name as the last argument — OR pass --cmd")
     p_cmd.add_argument("--cmd", dest="cmd_name", default=None, help="Exact right-click command name (if omitted, last positional arg is used)")
     p_cmd.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_cmd.set_defaults(func=cmd_command)
 
-    p_mv = add_sub("move", help="[GM] Move one or more piece IDs to a space, sea zone, pool, or deck.")
+    p_mv = add_sub("move", help="Move one or more visible piece IDs to a space, sea zone, pool, or deck.")
     p_mv.add_argument("piece_ids", nargs="+", help="Piece ID(s), space- or comma-separated")
     p_mv.add_argument("--to", required=True, help="Destination space, sea zone, 'pool', 'discard', or deck name")
     p_mv.add_argument("--map", default=None, help="Target map (default: Map)")
@@ -2519,7 +2590,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_mv.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_mv.set_defaults(func=cmd_move)
 
-    p_spn = add_sub("spawn", help="[GM] Spawn a palette piece (Jesuit University, Allied, At War, Fortress, etc.).")
+    p_spn = add_sub("spawn", help="Spawn a palette piece (Jesuit University, Allied, At War, Fortress, etc.).")
     p_spn.add_argument("slot", help="Palette slot name")
     p_spn.add_argument("--to", required=True, help="Destination space, zone, or region")
     p_spn.add_argument("--map", default="Map", help="Target map (default: Map)")
@@ -2527,18 +2598,18 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_spn.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_spn.set_defaults(func=cmd_spawn)
 
-    p_del = add_sub("delete", help="[GM] Delete 1+ piece IDs (e.g. temporary markers).")
+    p_del = add_sub("delete", help="Delete 1+ visible piece IDs (e.g. temporary markers).")
     p_del.add_argument("piece_ids", nargs="+", help="Piece ID(s), space- or comma-separated")
     p_del.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_del.set_defaults(func=cmd_delete)
 
-    p_pr = add_sub("prop", help="[GM] Set a GlobalProperty (e.g. `./his prop StPetersCP 3`).")
+    p_pr = add_sub("prop", help="Set a GlobalProperty (e.g. `./his prop StPetersCP 3`).")
     p_pr.add_argument("name", help="GlobalProperty name")
     p_pr.add_argument("value", help="New value")
     p_pr.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_pr.set_defaults(func=cmd_prop)
 
-    p_roll = add_sub("roll", help="[GM] Roll native VASSAL dice (e.g. `./his roll England:5 GM:4 --label 'Edinburgh'`).")
+    p_roll = add_sub("roll", help="Roll native VASSAL dice (e.g. `./his roll England:5 France:4 --label 'Edinburgh'`).")
     p_roll.add_argument("specs", nargs="+", help="One or more `Actor:Count` specs (or bare `Count` with --actor)")
     p_roll.add_argument("--actor", default=None, help="Default actor when bare count is passed")
     p_roll.add_argument("--label", default="", help="Label included in VASSAL roll report")
@@ -2550,7 +2621,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_chat.add_argument("message", nargs="+", help="Chat message text")
     p_chat.set_defaults(func=cmd_chat)
 
-    p_btn = add_sub("button", help="[GM] Trigger a VASSAL GlobalKeyCommand / MultiAction button.")
+    p_btn = add_sub("button", help="Trigger a VASSAL GlobalKeyCommand / MultiAction button.")
     p_btn.add_argument("name", help="Button name (discover via `./his meta --buttons`)")
     p_btn.add_argument("--map", default=None, help="Map name if button lives on a specific map")
     p_btn.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
@@ -2563,56 +2634,63 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     dm_g.add_argument("--war", action="store_true", help="Place 'At War' marker (also prints Rule 9.6 DOW cost & warnings).")
     dm_g.add_argument("--ally", action="store_true", help="Place 'Allied' marker.")
     dm_g.add_argument("--clear", action="store_true", help="Remove At War / Allied marker from this pair's box.")
-    p_dm.add_argument("--actor", default=None, help="Acting power (auto-detected).")
-    p_dm.add_argument("--force", action="store_true", help="[GM] Allow clearing permanent religious war markers.")
+    p_dm.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
+    p_dm.add_argument("--force", action="store_true", help="Override phase / ownership / permanent religious war guardrails.")
     p_dm.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_dm.set_defaults(func=cmd_diplo_mark)
 
-    p_am = add_sub("activate-minor", help="Atomically activate (or [GM] --deactivate) Venice/Scotland/Hungary/Genoa for a Major Power.")
+    p_am = add_sub("activate-minor", help="Atomically activate or --deactivate Venice/Scotland/Hungary/Genoa for a Major Power.")
     p_am.add_argument("minor", help="Minor power: Venice, Scotland, Hungary, or Genoa.")
     p_am.add_argument("--by", required=True, help="Activating Major Power.")
     p_am.add_argument("--from", dest="from_power", default=None, help="Previous major ally whose control markers on minor spaces should transfer (auto-detected if omitted).")
-    p_am.add_argument("--deactivate", action="store_true", help="[GM] Deactivate minor alliance and return minor spaces.")
-    p_am.add_argument("--actor", default=None, help="Acting power (auto-detected).")
+    p_am.add_argument("--deactivate", action="store_true", help="Deactivate minor alliance and return minor spaces.")
+    p_am.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
+    p_am.add_argument("--force", action="store_true", help="Override ownership / validation guardrails.")
     p_am.add_argument("--quiet", action="store_true", help="Skip silent [ACT] narration.")
     p_am.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_am.set_defaults(func=cmd_activate_minor)
 
-    p_dr = add_sub("draw", help="Draw 1-2 cards from Cards into your own hand for Event effects (or [GM] any power).")
-    p_dr.add_argument("count", nargs="?", type=int, default=1, help="Number of cards to draw (default: 1; max 2 for Power AIs).")
-    p_dr.add_argument("--to", default=None, help="Target Major Power (auto-detected; Power AIs may only draw to own hand).")
+    p_dr = add_sub("draw", help="Draw cards from a deck into a hand (fog-of-war safe; pass --force for >2 or cross-power event draws).")
+    p_dr.add_argument("count", nargs="?", type=int, default=1, help="Number of cards to draw (default: 1).")
+    p_dr.add_argument("--to", default=None, help="Target Major Power (defaults to own role; cross-power draws remain redacted).")
     p_dr.add_argument("--deck", default="Cards", help="Source deck (default: Cards).")
+    p_dr.add_argument("--actor", default=None, help="Actor attribution.")
+    p_dr.add_argument("--force", action="store_true", help="Override 1-2 card / active-event / self-only draw guardrails.")
     p_dr.set_defaults(func=cmd_draw)
 
-    p_tr = add_sub("track", help="Advance Power Card CP tracks (stpeters-cp, *-nt, *-bible) or [GM] adjust VP tracks.")
-    p_tr.add_argument("name", help="Track name: stpeters-cp, german/english/french-nt, german/english/french-bible (or [GM] chateaux, piracy, stpeters-vp).")
-    p_tr.add_argument("change", help="Positive +N delta (or [GM] -N / =N).")
+    p_tr = add_sub("track", help="Advance Power Card CP tracks (stpeters-cp, *-nt, *-bible) or adjust VP tracks (chateaux, piracy, stpeters-vp).")
+    p_tr.add_argument("name", help="Track name: stpeters-cp, german/english/french-nt, german/english/french-bible, chateaux, piracy, stpeters-vp.")
+    p_tr.add_argument("change", help="Delta (+N, or -N / =N with --force).")
     p_tr.add_argument("--debater-bonus", default=None, help="Commit eligible Scripture translation debater (Luther, Melanchthon, Tyndale, Coverdale, Olivetan) for +1 free space.")
-    p_tr.add_argument("--actor", default=None, help="Acting power (auto-detected).")
-    p_tr.add_argument("--free", action="store_true", help="[GM] Do not debit impulse CP ledger.")
+    p_tr.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
+    p_tr.add_argument("--free", action="store_true", help="Do not debit impulse CP ledger.")
+    p_tr.add_argument("--force", action="store_true", help="Override phase / ownership / -N / =N guardrails.")
     p_tr.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_tr.set_defaults(func=cmd_track)
 
-    p_jes = add_sub("jesuit", help="Rule 18.7 Found Jesuit University in a Catholic space (Papacy: 3 CP, or 2 CP with --debater-bonus Loyola).")
+    p_jes = add_sub("jesuit", help="Rule 18.7 Found Jesuit University in a Catholic space (Papacy: 3 CP, 2 CP with --debater-bonus Loyola, or --free).")
     p_jes.add_argument("space", help="Catholic Christian space without an existing Jesuit University.")
     p_jes.add_argument("--debater-bonus", default=None, help="Commit Loyola to found for 2 CP instead of 3 CP.")
-    p_jes.add_argument("--actor", default=None, help="Actor attribution (auto-detected).")
+    p_jes.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected).")
+    p_jes.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (e.g. Society of Jesus).")
+    p_jes.add_argument("--force", action="store_true", help="Override phase / ownership / eligibility guardrails.")
     p_jes.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_jes.set_defaults(func=cmd_jesuit)
 
-    p_dbt = add_sub("debate", help="Draw (`--draw`) or resolve (`--resolve --apply`) a Theological Debate (GM or AI-vs-AI Papacy/Protestant).")
+    p_dbt = add_sub("debate", help="Draw (`--draw`) or resolve (`--resolve --apply`) a Theological Debate.")
     p_dbt.add_argument("--zone", required=True, help="Language zone (German, French, English)")
     p_dbt.add_argument("--target", default="uncommitted", choices=["uncommitted", "committed"], help="Defender commitment pool")
     p_dbt.add_argument("--side", default=None, help="Attacking power (Papacy or Protestant; defaults to own role)")
-    p_dbt.add_argument("--attacker", default=None, help="Named attacker debater (GM, Leipzig Debate, or Round 2 Bullinger)")
-    p_dbt.add_argument("--defender", default=None, help="Named defender debater (GM, Here I Stand Luther, or Round 2 Bullinger)")
-    p_dbt.add_argument("--exclude", action="append", default=[], help="Excluded debater name(s) (GM or Papacy Leipzig Debate)")
-    p_dbt.add_argument("--papal-mod", type=int, default=0, help="[GM] Manual modifier to Papal dice")
-    p_dbt.add_argument("--prot-mod", type=int, default=0, help="[GM] Manual modifier to Protestant dice")
+    p_dbt.add_argument("--attacker", default=None, help="Named attacker debater (Leipzig Debate, Round 2 Bullinger, or --force)")
+    p_dbt.add_argument("--defender", default=None, help="Named defender debater (Here I Stand Luther, Round 2 Bullinger, or --force)")
+    p_dbt.add_argument("--exclude", action="append", default=[], help="Excluded debater name(s) (Leipzig Debate or --force)")
+    p_dbt.add_argument("--papal-mod", type=int, default=0, help="Manual modifier to Papal dice")
+    p_dbt.add_argument("--prot-mod", type=int, default=0, help="Manual modifier to Protestant dice")
     p_dbt.add_argument("--draw", action="store_true", help="Stage 1: randomly draw & lock debaters, check Here I Stand eligibility without rolling")
     p_dbt.add_argument("--resolve", action="store_true", help="Stage 2: roll dice, auto-roll Campeggio, commit debaters (default when --draw omitted)")
     p_dbt.add_argument("--apply", action="store_true", help="Also execute 'Burned at the Stake!' / 'Disgraced!' if margin > loser value")
-    p_dbt.add_argument("--free", action="store_true", help="[GM] Do not charge 3 CP to attacker's impulse ledger")
+    p_dbt.add_argument("--free", action="store_true", help="Do not charge 3 CP to attacker's impulse ledger")
+    p_dbt.add_argument("--force", action="store_true", help="Override debater-selection / phase / turn-order / pause guardrails")
     p_dbt.add_argument("--round2", action="store_true", help="Round 2 tiebreaker debate (skip 3 CP charge)")
     p_dbt.add_argument("--dry-run", action="store_true", help="Preview without rolling or committing")
     p_dbt.set_defaults(func=cmd_debate)
@@ -2626,28 +2704,34 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_sort.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
     p_sort.set_defaults(func=cmd_sort_stacks)
 
-    p_db = add_sub("debater", help="Piece-ID-free debater management (`--commit` own debater, or [GM] --uncommit/--burn/--disgrace/--return-pool/--turn-setup N).")
+    p_db = add_sub("debater", help="Piece-ID-free debater management (--commit, --uncommit, --burn, --disgrace, --return-pool, or [GM] --turn-setup N).")
     p_db.add_argument("name", nargs="?", default=None, help="Debater name (e.g. Bucer, Eck, Contarini).")
     db_g = p_db.add_mutually_exclusive_group()
-    db_g.add_argument("--commit", action="store_true", help="Commit own uncommitted debater.")
-    db_g.add_argument("--uncommit", action="store_true", help="[GM] Uncommit debater.")
-    db_g.add_argument("--burn", action="store_true", help="[GM] Burn Protestant debater at the stake.")
-    db_g.add_argument("--disgrace", action="store_true", help="[GM] Disgrace Catholic debater.")
-    db_g.add_argument("--return-pool", action="store_true", help="[GM] Return debater to its Religion pool (e.g. from offboard).")
+    db_g.add_argument("--commit", action="store_true", help="Commit uncommitted debater.")
+    db_g.add_argument("--uncommit", action="store_true", help="Uncommit debater.")
+    db_g.add_argument("--burn", action="store_true", help="Burn Protestant debater at the stake.")
+    db_g.add_argument("--disgrace", action="store_true", help="Disgrace Catholic debater.")
+    db_g.add_argument("--return-pool", action="store_true", help="Return debater to its Religion pool (e.g. from offboard).")
     db_g.add_argument("--turn-setup", type=int, default=None, help="[GM] Uncommit all debaters & add Turn N debaters onto Religion.")
+    p_db.add_argument("--actor", default=None, help="Actor attribution / override.")
+    p_db.add_argument("--force", action="store_true", help="Override ownership / validation guardrails.")
     p_db.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_db.set_defaults(func=cmd_debater)
 
     p_ch = add_sub("chateau", help="France's Patron of the Arts Chateau Table calculator, 1d6 --roll, and --apply ChateauxVP.")
     p_ch.add_argument("--roll", action="store_true", help="Roll native VASSAL 1d6 on the Chateau Table.")
     p_ch.add_argument("--apply", action="store_true", help="Roll 1d6 and increment ChateauxVP automatically if 3+.")
-    p_ch.add_argument("--tournament", action="store_true", help="[GM] Include +1 Tournament Scenario modifier.")
-    p_ch.add_argument("--mod", type=int, default=0, help="[GM] Extra manual die modifier.")
+    p_ch.add_argument("--tournament", action="store_true", help="Include +1 Tournament Scenario modifier.")
+    p_ch.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
+    p_ch.add_argument("--actor", default=None, help="Actor attribution / override.")
+    p_ch.add_argument("--force", action="store_true", help="Override phase / played-card guardrails.")
     p_ch.set_defaults(func=cmd_chateau)
 
     p_pr = add_sub("pregnancy", help="England's Henry's Wives Pregnancy Chart (Rule 21.3) calculator, 1d6 --roll, and --apply.")
     p_pr.add_argument("--roll", action="store_true", help="Roll native VASSAL 1d6 and auto-bump past occupied lines.")
     p_pr.add_argument("--apply", action="store_true", help="Roll 1d6 and trigger the resolved Wife marker command in VASSAL.")
-    p_pr.add_argument("--wife", default=None, help="[GM] Override current wife name (auto-detected from Henry's Marital Status).")
-    p_pr.add_argument("--mod", type=int, default=0, help="[GM] Extra manual die modifier.")
+    p_pr.add_argument("--wife", default=None, help="Override current wife name (auto-detected from Henry's Marital Status).")
+    p_pr.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
+    p_pr.add_argument("--actor", default=None, help="Actor attribution / override.")
+    p_pr.add_argument("--force", action="store_true", help="Override ownership / validation guardrails.")
     p_pr.set_defaults(func=cmd_pregnancy)

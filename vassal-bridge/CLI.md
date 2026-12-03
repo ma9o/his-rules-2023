@@ -16,11 +16,12 @@ Every tmux pane auto-detects its role via `HIS_ROLE` or `$TMUX_PANE` + `.his-ses
 | `--config PATH` | Path to `.his-session.json` |
 | `--json` | Emit machine-readable JSON (includes `"validation"` on mutating commands) |
 
-### Pre-Execution Guardrails, Fail-Closed Validation & Impulse CP Tracking
+### Pre-Execution Guardrails, Self-Service Overrides & Impulse CP Tracking
 
-All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`, `assault`, `piracy`, `intercept`, `avoid`, `retreat`, `refo`, `debate`, `jesuit`, `debater`, `play`, `flip`, `capture-key`, `diplo-mark`, `activate-minor`, `track`, `draw`, `chateau`, `pregnancy`, `new-world --launch`) enforce rules, ownership (own power + allied minors), phase, `activePower` turn order, and CP budgets **fail-closed before mutating VASSAL** for Power AIs (exit code `2` on rules/state block, `3` on GM-only/ownership block; `--dry-run` still previews). GM retains override authority (`--force`, `--free`, `--mod`, raw primitives) and receives unified `Validation: OK` / `[VALIDATION VIOLATION]` output.
-- Playing a card `--as cp` or `--as mandatory` seeds the impulse CP ledger and scoped event state; CP-spending verbs (`march`, `sail`, `build`, `assault`, `piracy`, `refo` bundles, `debate`, `jesuit`, `track`, `flip --unrest clear`, `flip --controller` adjacent, `new-world --launch`) automatically debit CP.
-- Raw VASSAL primitives (`move`, `command`, `spawn`, `delete`, `prop`, `roll`, `button`) and VP/override flags are `[GM]`-only.
+All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`, `assault`, `piracy`, `intercept`, `avoid`, `retreat`, `refo`, `debate`, `jesuit`, `debater`, `play`, `flip`, `capture-key`, `diplo-mark`, `activate-minor`, `track`, `draw`, `chateau`, `pregnancy`, `new-world --launch`) check rules, ownership (own power + allied minors), phase, `activePower` turn order, and CP budgets **before mutating VASSAL** to catch accidental mistakes (exit code `2` on rules/state block, `3` on ownership/fog-of-war block; `--dry-run` previews).
+- **Self-service overrides for Player AIs & GM:** Player AIs can pass `--force`, `--free`, `--mod` (`--att-mod`/`--def-mod`/`--papal-mod`/`--prot-mod`/`--extra-dice`/`--cp`), and `--actor` directly when authorized by a card event, peace treaty, or edge case, and can use `transfer-random`, `draw`, `deck`, `new-world`, `dialogs respond`, `undo`, and raw VASSAL primitives (`move`, `command`, `spawn`, `delete`, `prop`, `roll`, `button`) without waiting on the GM.
+- **Fog-of-war & communication remain strictly enforced:** `--viewer` (no peeking at rival hands or face-down decks; `move`/`command`/`delete` reject hidden pieces), `--from` sender identity, `chat` attribution, and `diplomacyOpen` secret-chat gating remain enforced at all times.
+- Playing a card `--as cp` or `--as mandatory` seeds the impulse CP ledger and scoped event state; CP-spending verbs (`march`, `sail`, `build`, `assault`, `piracy`, `refo` bundles, `debate`, `jesuit`, `track`, `flip --unrest clear`, `flip --controller` adjacent, `new-world --launch`) automatically debit CP (skip with `--free`).
 
 ---
 
@@ -45,7 +46,9 @@ All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`
 | `./his debaters` | Active debaters with values, commitment state, IDs, and bonuses.<br>`[--all]` *(include offboard debaters)* |
 | `./his pool` | Force pool counters and piece IDs.<br>`[--power P] [--search S]` |
 | `./his piece` | Inspect 1+ piece IDs with properties, `cardText`, and enabled commands.<br>`<id...>` |
-| `./his dialogs` | List showing Swing dialogs (GM: `dialogs respond ...`).<br>`[list]` |
+| `./his dialogs` | List or respond to showing Swing dialogs (`dialogs respond --button OK`).<br>`[list \| respond] [--title S] [--button OK] [--select S] [--text S] [--dismiss]` |
+| `./his winter-check` | Audit board for Rule 19.3 sea/unfortified/overstack violations. |
+| `./his audit-cards` | Reconcile all hands, decks, played Home Cards, and loose Map cards (fog-of-war safe). |
 | `./his meta` | Inspect VASSAL module catalog.<br>`[--buttons] [--slots] [--search S] [--regions]` |
 | `./his screenshot` | Render a VASSAL map PNG screenshot.<br>`[--map Map] [--region R] [--zone Z] [--max-size 1600] [--save-to PATH]` |
 | `./his session` | Show tmux pane map, harnesses, `activePower`, impulse ledger, diplomacy timer, and barriers. |
@@ -65,46 +68,48 @@ All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`
 
 - **Play / Discard / Give a Card:**
   ```bash
-  ./his play "<card>" --as <cp|event|mandatory|combat|response|discard> [--give <Power>] [--react] [--announce "<text>"] [--to <Power>] [--label "<label>"] [--include-halleys] [--actor <Power>] [--dry-run]
+  ./his play "<card>" --as <cp|event|mandatory|combat|response|discard> [--give <Power>] [--react] [--announce "<text>"] [--to <Power>] [--label "<label>"] [--include-halleys] [--actor <Power>] [--force] [--dry-run]
   ```
   - `--as cp` / `--as mandatory` initializes the impulse CP ledger (max 1 impulse card/impulse); `--as event` automatically runs the zero-leak *Wartburg* gate *before* VASSAL execution (unless already cleared), and records scoped event unlocks (*Patron of the Arts*, *Leipzig Debate*, *Here I Stand*, *Spring Preparations*, *Augsburg Confession*, Reformation/CR attempts, deck draws).
-  - `--give` is restricted to `diplomacyOpen=true` and non-Home cards for Power AIs.
-- **Draw Cards for Events:**
+  - `--give` defaults to `diplomacyOpen=true` and non-Home cards (pass `--force` for event-authorized card transfers).
+- **Draw / Random-Transfer / Deck Ops:**
   ```bash
-  ./his draw [1|2] [--to <Power>] [--deck Cards]
+  ./his draw [count] [--to <Power>] [--deck Cards] [--force]
+  ./his transfer-random --from <Power> --to <Power|Discard Pile|Removed From Game> [--count 1] [--allow-home] [--exclude-mandatory]
+  ./his deck shuffle <Deck> | ./his deck send "<Deck>" [--to <Deck>] [--force]
   ```
-  - Power AIs may only self-draw 1–2 cards from `Cards` when an Event, Chateau roll, or Response card grants a draw (`[GM]` may pass any `--to`).
+  - `draw` defaults to 1–2 self-drawn cards from `Cards` during an active draw effect (pass `--force` for larger or cross-power event draws; rival hands stay redacted). `transfer-random` performs blind random steals/discards without leaking hand contents.
 
 ### Land & Naval Movement, Interception, Avoid & Retreat
 
 - **Land March (1-step):**
   ```bash
-  ./his march <origin> <dest> [--units 4reg,2merc,1cav] [--leaders "Suleiman,Ibrahim"] [--all] [--power P] [--dry-run]   # [GM]: --free --force
+  ./his march <origin> <dest> [--units 4reg,2merc,1cav] [--leaders "Suleiman,Ibrahim"] [--all] [--power P] [--actor P] [--free] [--force] [--dry-run]
   ```
-  - Auto-splits `1/2/4/6` counters, blocks non-at-war entry, command-cap violations, solo-leader auto-capture, and pre-SL Electorates fail-closed, and tracks CP & siege starts (allied minors bill their controlling Major Power).
+  - Auto-splits `1/2/4/6` counters, checks non-at-war entry, command-cap violations, solo-leader auto-capture, and pre-SL Electorates, and tracks CP & siege starts (allied minors bill their controlling Major Power).
 - **Naval Move (1-step Port ↔ Sea or Sea ↔ Sea):**
   ```bash
-  ./his sail <origin> <dest> [--count N] [--type squadron|corsair] [--leaders Barbarossa] [--all] [--power P] [--dry-run]
+  ./his sail <origin> <dest> [--count N] [--type squadron|corsair] [--leaders Barbarossa] [--all] [--power P] [--actor P] [--free] [--force] [--dry-run]
   ```
   - Enforces Rule 11.1/16.1 (no Protestant sailing, no Genoa/Venice/Doria in Atlantic, friendly ports only), tracks Rule 16.1 1-CP Naval Move sets (`navalMovedIds`), and places fleets at open-water sea coordinates.
 - **Spring Deployment & Winter Returns (multi-hop friendly path):**
   ```bash
-  ./his deploy <origin> <dest> [--units 2reg,3cav] [--leaders Name] [--all] [--winter] [--spring-prep] [--power P] [--dry-run]
+  ./his deploy <origin> <dest> [--units 2reg,3cav] [--leaders Name] [--all] [--winter] [--spring-prep] [--power P] [--actor P] [--force] [--dry-run]
   ```
-  - Enforces `spring` vs `winter` phase and fails closed on illegal paths/caps (`--spring-prep` requires playing *Spring Preparations* for Power AIs).
+  - Enforces `spring` vs `winter` phase and checks legal paths/caps (`--spring-prep` checks *Spring Preparations* unless `--force`).
 - **Interception (Land Rule 13.2 & Naval Rule 16.2):**
   ```bash
-  ./his intercept <origin> <dest> [--units ...] [--leaders ...] [--all] [--power P] [--roll] [--apply]   # [GM] / Pro Rowers: --mod N
+  ./his intercept <origin> <dest> [--units ...] [--leaders ...] [--all] [--power P] [--mod N] [--force] [--roll] [--apply]
   ```
   - Auto-computes leader battle rating AND Rule 13.2/13.3 Ottoman cavalry `±1` modifier, `9+` roll, *Professional Rowers* hints, and `--apply` auto-move.
 - **Avoid Battle (Land Rule 13.3 & Naval Rule 16.2):**
   ```bash
-  ./his avoid <origin> <dest> [--units ...] [--leaders ...] [--all] [--attacker-origin <space_or_sea>] [--power P] [--roll] [--apply]   # [GM] / Pro Rowers: --mod N
+  ./his avoid <origin> <dest> [--units ...] [--leaders ...] [--all] [--attacker-origin <space_or_sea>] [--power P] [--mod N] [--force] [--roll] [--apply]
   ```
   - Enforces Rule 13.3 (no Unrest destination, no solo leader without land units, allows exceeding command cap per Rule 13.3 Step 3) and automatic Ottoman cavalry `±1`.
 - **Post-Battle Retreat (Land Rule 14.1 & Naval Rule 16.2):**
   ```bash
-  ./his retreat <origin> <dest> [--units ...] [--leaders ...] [--all] [--attacker-origin <space_or_sea>] [--power P] [--dry-run]
+  ./his retreat <origin> <dest> [--units ...] [--leaders ...] [--all] [--attacker-origin <space_or_sea>] [--power P] [--force] [--dry-run]
   ```
   - Enforces full-force retreat (allowing `<=4` left behind only in a friendly-controlled fortified space per Rule 14.1; all surviving ships must retreat together per Rule 16.2), legal destinations, and auto-splits counters.
 
@@ -112,111 +117,108 @@ All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`
 
 - **Land Field Battle (Rule 14) & Naval Combat (Rule 16.2):**
   ```bash
-  ./his battle <space_or_sea_zone> [--naval] [--attacker P] [--origin <space_or_sea>] [--att-mod N] [--def-mod N] [--roll]
+  ./his battle <space_or_sea_zone> [--naval] [--attacker P] [--defender P] [--origin <space_or_sea>] [--att-mod N] [--def-mod N] [--force] [--roll]
   ```
-  - Auto-detects sea zones (or pass `--naval`). Non-zero `--att-mod`/`--def-mod` on `--roll` requires a played Combat/Response/Event card this impulse for Power AIs (`[-6, +6]`).
+  - Auto-detects sea zones (or pass `--naval`). Supports `--att-mod`/`--def-mod` directly for Combat/Response/Event bonuses.
   - **Naval Combat:** squadrons roll `2d6`, corsairs roll `1d6`, adds naval leader battle rating, defender `+1d6`, reports hits (`1 hit = 1 squadron or 2 corsairs`), legal retreats, and *Professional Rowers*/*Janissaries* hints.
 - **Siege Assault (Rule 15.1):**
   ```bash
-  ./his assault <space> [--attacker P] [--att-mod N] [--def-mod N] [--roll] [--capture]   # [GM]: --force
+  ./his assault <space> [--attacker P] [--att-mod N] [--def-mod N] [--roll] [--capture] [--free] [--force]
   ```
-  - Fails closed on 2-impulse siege rule, LOC, port blockade, cavalry=0d, and 1 CP budget.
+  - Checks 2-impulse siege rule, LOC, port blockade, cavalry=0d, and 1 CP budget (`--force` overrides for *Roxelana* / *Scots Raid*).
 - **Ottoman Piracy (Rule 16.4):**
   ```bash
-  ./his piracy <sea_zone> --target <Power> [--roll]
+  ./his piracy <sea_zone> --target <Power> [--free] [--force] [--roll]
   ```
-  - Ottoman/GM only; fails closed on `BarbaryPirates`, 4-marker cap, same-zone duplicate, corsair presence, and 2 CP budget before rolling.
+  - Checks `BarbaryPirates`, 4-marker cap, same-zone duplicate, corsair presence, and 2 CP budget before rolling.
 
 ### Recruitment & Unit Adjustments
 
 - **CP-Aware Recruitment:**
   ```bash
-  ./his build <space> --units <2reg,1merc|2cav|1sqdn|2cor> [--power P] [--dry-run]   # [GM]: --free
+  ./his build <space> --units <2reg,1merc|2cav|1sqdn|2cor> [--power P] [--free] [--force] [--dry-run]
   ```
-  - Enforces Rule 11.1/12 (no Protestant ships, Ottoman corsairs require `BarbaryPirates`, home/friendly spaces, CP budget) fail-closed.
-- **Casualty Removal (`-N`) / `[GM]` Unit Adjustment (`+N`):**
+  - Enforces Rule 11.1/12 (no Protestant ships, Ottoman corsairs require `BarbaryPirates`, home/friendly spaces, CP budget).
+- **Casualty Removal (`-N`) & Event Unit Placement (`+N`):**
   ```bash
-  ./his adjust <space_or_sea> --type <regular|merc|cavalry|squadron|corsair> --delta <-N> [--power P] [--eliminated] [--dry-run]   # [GM]: --delta +N / --count N
+  ./his adjust <space_or_sea> --type <regular|merc|cavalry|squadron|corsair> --delta <-N|+N> [--count N] [--power P] [--actor P] [--force] [--eliminated] [--dry-run]
   ```
-  *(Alias: `recruit`; Power AIs may only remove casualties with negative `--delta` — use `./his build` to recruit.)*
+  *(Alias: `recruit`; use `./his build` for standard CP recruitment, and `./his adjust` for casualties or event unit placement.)*
 
 ### Reformation, Theological Debates, Jesuits & Power Actions
 
 - **Reformation / Counter-Reformation Attempts (Rules 18.3–18.4):**
   ```bash
-  ./his refo [<space>] [--zone German|French|English|All] [--counter] [--target-zone Z] [--limit 20] [--roll] [--apply] [--debater-bonus Name]   # [GM]: --extra-dice N --cp N --free --force
+  ./his refo [<space>] [--zone German|French|English|All] [--counter] [--side Protestant|England] [--target-zone Z] [--limit 20] [--roll] [--apply] [--debater-bonus Name] [--extra-dice N] [--cp N] [--free] [--force]
   ```
-  - Power AIs: Papacy (`--counter`) and Protestant/England (England requires Cranmer on Map & targets English zone). Auto-charges Publish Treatise (`2 CP` Protestant / `3 CP` England) or Burn Books (`2 CP` Papacy) per bundle and consumes free attempts from Events or Scripture completions.
+  - Auto-charges Publish Treatise (`2 CP` Protestant / `3 CP` England) or Burn Books (`2 CP` Papacy) per bundle and consumes free attempts from Events or Scripture completions.
   - Validates `--debater-bonus` camp, active/uncommitted status, spatial range/zone/home/Electorate rules (`Faber` `+2d6`, `Carlstadt`/`Calvin`/`Cajetan`/`Caraffa` `+1` extra attempt), and auto-deploys waiting `Electorate Display` regulars.
 - **Theological Debates (Rule 18.5):**
   ```bash
-  ./his debate --zone <German|French|English> [--target uncommitted|committed] [--draw | --resolve] [--apply] [--round2] [--dry-run]   # Scoped/GM: --side --attacker --defender --exclude | [GM]: --papal-mod --prot-mod --free
+  ./his debate --zone <German|French|English> [--target uncommitted|committed] [--draw | --resolve] [--apply] [--round2] [--side P] [--attacker Name] [--defender Name] [--exclude Name] [--papal-mod N] [--prot-mod N] [--free] [--force] [--dry-run]
   ```
-  - Stateful random draw: `--draw` persists `pendingDebate` in runtime (blocking re-draws) and `--resolve` consumes it automatically. Explicit `--attacker`/`--defender`/`--exclude` for Power AIs are unlocked only by *Leipzig Debate*, *Here I Stand* (German Luther), or Round 2 *Bullinger*.
-  - Auto-applies *Augsburg Confession* (`-1d6` Papal attack) and *Mary I* (doubles Papal value in English zone), auto-rolls Campeggio (`1d6`, `5-6` ignores loss before applying `Disgraced!`), records `debateFlipsRemaining` for the winner, and pauses automatically if Human is Papacy/Protestant.
-- **Found Jesuit University (Rule 18.7, Papacy):**
+  - Stateful random draw: `--draw` persists `pendingDebate` in runtime and `--resolve` consumes it automatically. Explicit `--attacker`/`--defender`/`--exclude` default to *Leipzig Debate*, *Here I Stand* (German Luther), Round 2 *Bullinger*, or `--force`.
+  - Auto-applies *Augsburg Confession* (`-1d6` Papal attack) and *Mary I* (doubles Papal value in English zone), auto-rolls Campeggio (`1d6`, `5-6` ignores loss before applying `Disgraced!`), records `debateFlipsRemaining`, and pauses if Human is Papacy/Protestant (unless `--force`).
+- **Found Jesuit University (Rule 18.7):**
   ```bash
-  ./his jesuit <space> [--debater-bonus Loyola] [--dry-run]
+  ./his jesuit <space> [--debater-bonus Loyola] [--free] [--force] [--dry-run]
   ```
-  - Papacy/GM only; spawns `Jesuit University` in a Catholic Christian space without one (`3 CP`, or `2 CP` committing uncommitted Loyola).
+  - Spawns `Jesuit University` in a Catholic Christian space without one (`3 CP`, `2 CP` committing uncommitted Loyola, or `0 CP` with `--free` e.g. *Society of Jesus*).
 - **Debater Management:**
   ```bash
-  ./his debater [<name>] --commit [--dry-run]   # [GM]: --uncommit | --burn | --disgrace | --return-pool | --turn-setup N
+  ./his debater [<name>] (--commit | --uncommit | --burn | --disgrace | --return-pool) [--actor P] [--force] [--dry-run]   # [GM]: --turn-setup N
   ```
-  - Power AIs (Papacy/Protestant only) may only `--commit` their own active uncommitted debaters.
 - **France Patron of the Arts & England Pregnancy Chart:**
   ```bash
-  ./his chateau [--roll] [--apply]       # France/GM only; [GM]: --tournament --mod N
-  ./his pregnancy [--roll] [--apply]     # England/GM only; [GM]: --wife Name --mod N
+  ./his chateau [--roll] [--apply] [--tournament] [--mod N] [--force]
+  ./his pregnancy [--roll] [--apply] [--wife Name] [--mod N] [--force]
   ```
 - **The New World (Rule 20):**
   ```bash
-  ./his new-world [--launch explore|colonize|conquer] [--power P] [--cabot] [--smallpox] [--mercator] [--dry-run]   # [GM]: --charted --uncharted --free
-  ./his new-world [--draw] [--roll] [--riches --apply] [--circumnavigate Power=Name] [--explorer P=Name] [--conquistador P=Name] [--mercator] [--mod N]   # [GM] resolution
+  ./his new-world [--launch explore|colonize|conquer] [--power P] [--cabot] [--smallpox] [--mercator] [--charted] [--uncharted] [--free] [--force] [--dry-run]
+  ./his new-world [--draw] [--roll] [--riches --apply] [--circumnavigate Power=Name] [--explorer P=Name] [--conquistador P=Name] [--mercator] [--mod N]
   ```
-  - Bare `./his new-world` is read-only for all; `--launch` is Hapsburgs/England/France/GM; Phase 2/8 resolution (`--draw`, `--roll`, `--riches`, `--circumnavigate`) is `[GM]`-only (`--draw` persists drawn leaders for `--roll`).
 
 ### Political Control, Diplomacy & Tracks
 
 - **Capture Key Space:**
   ```bash
-  ./his capture-key <space> --by <Power> [--dry-run]
+  ./his capture-key <space> --by <Power> [--actor P] [--force] [--dry-run]
   ```
-  - Atomically swaps Map ↔ Power Cards Keys preserving religion/unrest; fails closed for Power AIs if enemy land units remain or no friendly land units occupy the space.
+  - Atomically swaps Map ↔ Power Cards Keys preserving religion/unrest (checks unit occupancy unless `--force`).
 - **Flip Religion, Non-Key Control, or Unrest:**
   ```bash
-  ./his flip <space> [--religion Catholic|Protestant] [--controller P] [--unrest clear]   # [GM]: --unrest on --free
+  ./his flip <space> [--religion Catholic|Protestant] [--controller P] [--unrest clear|on] [--free] [--force] [--actor P]
   ```
-  - Auto-deploys Electorate regulars on Protestant conversion.
-  - Power AIs: `--unrest clear` enforces Rule 12.4 occupancy/adjacency + 2 CP; `--controller` enforces unfortified space + occupancy (0 CP) or adjacency (1 CP); `--religion` requires won `debateFlipsRemaining` or an active religious Event card (use `./his refo --roll --apply` for Reformation/CR rolls).
+  - Auto-deploys Electorate regulars on Protestant conversion; enforces occupancy/CP/debate-flip checks by default (pass `--force` / `--free` for events or treaties).
 - **Diplomacy Grid Markers:**
   ```bash
-  ./his diplo-mark <power_a> <power_b> (--war | --ally | --clear) [--dry-run]   # [GM]: --force
+  ./his diplo-mark <power_a> <power_b> (--war | --ally | --clear) [--actor P] [--force] [--dry-run]
   ```
-  - Power AIs may only modify pairs involving their own power, in the appropriate phase (`dow` for `--war`, `diplomacy` for `--ally`/`--clear`, or during an Action Phase Event), and fail closed on Rule 9 violations.
-- **Activate / Switch / `[GM]` Deactivate Minor Power:**
+- **Activate / Switch / Deactivate Minor Power:**
   ```bash
-  ./his activate-minor <Venice|Scotland|Hungary|Genoa> --by <Power> [--from <PrevPower>] [--quiet] [--dry-run]   # [GM]: --deactivate
+  ./his activate-minor <Venice|Scotland|Hungary|Genoa> --by <Power> [--from <PrevPower>] [--deactivate] [--actor P] [--force] [--quiet] [--dry-run]
   ```
 - **Power Card Tracks:**
   ```bash
-  ./his track <name> <+N> [--debater-bonus Name] [--dry-run]   # [GM]: -N | =N | --free | VP tracks (chateaux, piracy, stpeters-vp)
+  ./his track <name> <+N|-N|=N> [--debater-bonus Name] [--free] [--force] [--actor P] [--dry-run]
   ```
-  - Power AIs may only advance their own CP tracks with `+N`: `Papacy` → `stpeters-cp` (auto-rolls over `5 CP -> +1 StPetersVP`); `Protestant` → `*-nt` / `*-bible` (Full Bible requires `NT == 6`; `--debater-bonus` commits Luther/Melanchthon/Tyndale/Coverdale/Olivetan for `+1` free space; completing NT/Bible unlocks 6 free zone Reformation attempts).
+  - Supports CP tracks (`stpeters-cp` w/ `5 CP -> +1 StPetersVP` rollover; `*-nt` / `*-bible` w/ `--debater-bonus` & 6-attempt completion) and VP tracks (`chateaux`, `piracy`, `stpeters-vp`).
 
-### Public Table Talk, Stack Tidying & `[GM]` Raw Primitives
+### Public Table Talk, Stack Tidying, Undo & Raw VASSAL Primitives
 
 | Command | Usage |
 | :--- | :--- |
-| `./his chat` | `./his chat "<Public table talk>"` *(Power AIs & GM)* |
+| `./his chat` | `./his chat "<Public table talk>"` *(sender locked to own power)* |
 | `./his sort-stacks` | `./his sort-stacks [spaces...] [--map Map] [--no-snap] [--no-consolidate] [--dry-run]` *(aliases: `tidy`, `sort`)* |
-| `./his move` | `[GM]` `./his move <piece_ids...> --to <space\|sea\|pool\|discard\|deck> [--map Map] [--zone] [--deck] [--actor P]` |
-| `./his command` | `[GM]` `./his command <piece_ids...> "<Command>"` (or `--cmd "<Command>"`) `[--actor P]` |
-| `./his spawn` | `[GM]` `./his spawn "<slot>" --to <dest> [--map Map] [--zone] [--actor P]` |
-| `./his delete` | `[GM]` `./his delete <piece_ids...> [--actor P]` |
-| `./his prop` | `[GM]` `./his prop <name> <value> [--actor P]` |
-| `./his roll` | `[GM]` `./his roll <Actor:Count...> [--actor P] [--label "..."] [--siege-artillery]` |
-| `./his button` | `[GM]` `./his button "<Button Name>" [--map M] [--actor P]` |
+| `./his undo` | `./his undo [1..20]` *(rollback recent VASSAL mistakes)* |
+| `./his move` | `./his move <piece_ids...> --to <space\|sea\|pool\|discard\|deck> [--map Map] [--zone] [--deck] [--actor P]` *(fog-of-war enforced)* |
+| `./his command` | `./his command <piece_ids...> "<Command>"` (or `--cmd "<Command>"`) `[--actor P]` *(fog-of-war enforced)* |
+| `./his spawn` | `./his spawn "<slot>" --to <dest> [--map Map] [--zone] [--actor P]` |
+| `./his delete` | `./his delete <piece_ids...> [--actor P]` *(fog-of-war enforced)* |
+| `./his prop` | `./his prop <name> <value> [--actor P]` |
+| `./his roll` | `./his roll <Actor:Count...> [--actor P] [--label "..."] [--siege-artillery]` |
+| `./his button` | `./his button "<Button Name>" [--map M] [--actor P]` |
 
 ---
 
@@ -225,8 +227,7 @@ All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`
 ### Peer-to-Peer Reaction Gates (`./his react`)
 
 ```bash
-./his react --trigger <trigger> [--origin S] [--dest S] [--route S1,S2,...] [--to P] [--combat-sides P] [--leader] [--mandatory] [--non-papal-home] [--include-halleys] [--label "..."] [--announce "..."] [--interrupt-on-action] [--timeout 600] [--enter-delay S] [--dry-run] [note | status]
-# [GM] flags/actions: --include-attacker --include-human --no-auto-targets --board-only | cancel | flush
+./his react --trigger <trigger> [--origin S] [--dest S] [--route S1,S2,...] [--to P] [--combat-sides P] [--leader] [--mandatory] [--non-papal-home] [--include-attacker] [--include-halleys] [--include-human] [--no-auto-targets] [--board-only] [--label "..."] [--announce "..."] [--interrupt-on-action] [--timeout 600] [--enter-delay S] [--dry-run] [note | status | cancel | flush]
 ```
 - **Triggers:** `move`, `charles_transfer`, `piracy`, `naval_move`, `naval_transport`, `naval_intercept`, `naval_avoid`, `naval_combat`, `naval_combat_post`, `assault`, `assault_post`, `field_battle_step1`, `field_battle_combat`, `field_battle_post`, `event`, `papal_bull_cranmer`, `debate_german`, `halleys_comet`.
 - **Auto-leader detection:** On `move` and `assault`, automatically sets `hasLeader=true` for *Gout* if the moving/assaulting power has an army leader in the origin/assault space.
@@ -245,16 +246,16 @@ All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`
 ### Baton Passing, Direct Messaging & Diplomacy Done
 
 ```bash
-./his next [--phase action|spring|dow] [--passed] [--enter-delay S] [--dry-run] "<1-line summary>"
+./his next [--phase action|spring|dow] [--passed] [--force] [--enter-delay S] [--dry-run] "<1-line summary>"
 ./his send --to <Role[,Role]|all> [--stdin] [--enter-delay S] [--dry-run] "<message>"
 ./his diplomacy done
 ```
-- `./his next` defaults `--phase` to the active runtime phase (Power AIs cannot spoof mismatched phases or pass baton out of turn), enforces Rule 11 illegal-pass & card-play rules, clears the impulse ledger and `[PASS IMPULSE]` opt-outs, auto-skips 0-card AI powers, detects 6 consecutive passes, updates `activePower`, and passes `@<NextPower>`.
+- `./his next` defaults `--phase` to the active runtime phase, enforces Rule 11 illegal-pass & card-play rules (override via `--force` if needed), clears the impulse ledger and `[PASS IMPULSE]` opt-outs, auto-skips 0-card AI powers, detects 6 consecutive passes, updates `activePower`, and passes `@<NextPower>`.
 - **Rolling 5-impulse baton recap:** Every `./his next`, Human `/done` / `/pass` (auto-summarizing VASSAL log lines when bare `/done` is used), and GM turn-cue handoff appends to `runtime["batonHistory"]` (kept across `dow` → `spring` → `action` within a turn, cleared at turn boundaries / Diplomacy / Winter / checkpoint `load`). Each waking power automatically receives the chronological summary of up to the **5 preceding impulses** since its last awake turn (delivered cleanly via `chat_watcher.py`, GM handoffs, and `./his sitrep` / `./his session`, without duplicating summaries in VASSAL Chatter).
 
 ---
 
-## 4. GM Lifecycle & Bookkeeping (`[GM]` only)
+## 4. GM Session & Turn Lifecycle (`[GM]` only)
 
 | Command | Usage & Behavior |
 | :--- | :--- |
@@ -267,16 +268,10 @@ All mutating board verbs (`march`, `sail`, `deploy`, `build`, `adjust`, `battle`
 | `./his turn-advance` | `./his turn-advance --to <N> [--execute] [--no-debaters] [--no-reset] [--no-checkpoint] [--summary "..."]`<br>Guided Turn `N -> N+1`: checkpoint, `turn next`, debaters, turn deck, purge `(D)`, `deal-turn`, `reset --with-strategy`. |
 | `./his deal-turn` | `./his deal-turn [--deck Cards] [--override Power:Count] [--force] [--no-checkpoint] [--dry-run]` *(auto-checkpoints)* |
 | `./his deal` | `./his deal <Power:Count...> [--deck Cards]` |
-| `./his transfer-random` | `./his transfer-random --from <Power> --to <Power\|Discard Pile> [--count 1] [--allow-home] [--exclude-mandatory]` |
 | `./his purge-diplomacy` | `./his purge-diplomacy [--deck Cards]` |
-| `./his deck` | `./his deck shuffle <Deck>` / `./his deck send "<Deck>" [--to <Deck>] [--force]` |
-| `./his audit-cards` | Reconcile all hands, decks, played Home Cards, and loose Map cards. |
-| `./his winter-check` | Audit board for Rule 19.3 sea/unfortified/overstack violations. |
 | `./his winter-cleanup` | `./his winter-cleanup [--no-checkpoint] [--dry-run]` *(clears major alliances/piracy, +1 capital regulars, auto-checkpoints)* |
 | `./his turn` | `./his turn <next\|prev\|set> [--value N] [--no-checkpoint]` *(`next` auto-checkpoints & fires End Turn)* |
 | `./his memory` | `./his memory --turn <N> [--memory-dir D] [--summary "..."] [--powers P] [--timeout 600] [--dry-run]` |
 | `./his strategy` | `./his strategy --turn <N> [--memory-dir D] [--summary "..."] [--powers P] [--timeout 600] [--dry-run]` |
 | `./his reset` | `./his reset [--turn N] [--memory-dir D] [--powers P] [--harness H] [--wait 5] [--boot-wait 25] [--note "..."] [--no-brief] [--with-strategy] [--poll-ready] [--dry-run]` |
 | `./his save` / `load` | `./his save <name>` / `./his load <name> [--side P]` *(under `savesDir`, e.g. `saves/t3-action.vsav`)* |
-| `./his undo` | `./his undo [1..20]` |
-| `./his dialogs respond` | `./his dialogs respond [--title S] [--button OK] [--select S] [--text S] [--dismiss]` |

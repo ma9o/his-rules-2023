@@ -732,6 +732,8 @@ public final class BridgeService {
       throw new HttpException(400, "Provide 'pieceId' or 'pieceIds'");
     }
     String actor = Json.str(body, "actor");
+    String viewerParam = Json.str(body, "viewer");
+    ViewerContext viewer = PieceSerializer.isBlank(viewerParam) ? null : resolveViewer(viewerParam);
     boolean snap = Json.bool(body, "snap", true);
     boolean report = Json.bool(body, "report", true);
 
@@ -742,8 +744,18 @@ public final class BridgeService {
 
       for (String id : ids) {
         GamePiece piece = DestinationResolver.findPieceRequired(id);
+        if (viewer != null && !viewer.gm && !viewer.omni && !canViewPiece(piece, viewer)) {
+          throw new HttpException(403,
+            "Fog-of-war violation: viewer '" + viewer.raw + "' cannot move hidden piece " + id);
+        }
         VASSAL.build.module.Map oldMap = piece.getMap();
         Destination dest = DestinationResolver.resolveDestination(body, oldMap);
+        if (viewer != null && !viewer.gm && !viewer.omni
+            && DestinationResolver.isPrivateMap(dest.map) && !canViewMap(dest.map, viewer)) {
+          throw new HttpException(403,
+            "Fog-of-war violation: viewer '" + viewer.raw + "' cannot move pieces directly into private map '"
+            + dest.map.getMapName() + "' (use play --give or transfer-random)");
+        }
         Command c = placePieceCommand(piece, dest, snap, false, report);
 
         gm.sendAndLog(c);
@@ -780,6 +792,8 @@ public final class BridgeService {
       throw new HttpException(400, "Provide 'command' (menu label) or 'key' (named keystroke)");
     }
     String actor = Json.str(body, "actor");
+    String viewerParam = Json.str(body, "viewer");
+    ViewerContext viewer = PieceSerializer.isBlank(viewerParam) ? null : resolveViewer(viewerParam);
 
     return withActorSide(actor, () -> {
       GameModule gm = GameModule.getGameModule();
@@ -788,6 +802,10 @@ public final class BridgeService {
 
       for (String id : ids) {
         GamePiece piece = DestinationResolver.findPieceRequired(id);
+        if (viewer != null && !viewer.gm && !viewer.omni && !canViewPiece(piece, viewer)) {
+          throw new HttpException(403,
+            "Fog-of-war violation: viewer '" + viewer.raw + "' cannot invoke commands on hidden piece " + id);
+        }
         VASSAL.build.module.Map oldMap = piece.getMap();
 
         KeyCommand matched = PieceSerializer.findMatchingKeyCommand(piece, commandName, keyName);
@@ -880,6 +898,8 @@ public final class BridgeService {
       throw new HttpException(400, "Provide 'pieceId' or 'pieceIds'");
     }
     String actor = Json.str(body, "actor");
+    String viewerParam = Json.str(body, "viewer");
+    ViewerContext viewer = PieceSerializer.isBlank(viewerParam) ? null : resolveViewer(viewerParam);
 
     return withActorSide(actor, () -> {
       GameModule gm = GameModule.getGameModule();
@@ -888,6 +908,10 @@ public final class BridgeService {
 
       for (String id : ids) {
         GamePiece p = DestinationResolver.findPieceRequired(id);
+        if (viewer != null && !viewer.gm && !viewer.omni && !canViewPiece(p, viewer)) {
+          throw new HttpException(403,
+            "Fog-of-war violation: viewer '" + viewer.raw + "' cannot delete hidden piece " + id);
+        }
         VASSAL.build.module.Map oldMap = p.getMap();
         KeyCommand delCmd = PieceSerializer.findMatchingKeyCommand(p, "Delete", null);
         if (delCmd != null && delCmd.getKeyStroke() != null) {

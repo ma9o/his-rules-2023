@@ -84,7 +84,6 @@ from .context import (
     load_runtime_optional,
     print_blockers_and_fail,
     print_hand_cards,
-    require_gm_flag,
     resolve_actor,
 )
 
@@ -1091,28 +1090,32 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         print("Tip:         Run with `--roll --apply` (and optional `--debater-bonus <Name>`) to roll & flip in 1 call.")
         return 0
 
-    require_gm_flag(ctx, "--force", force)
-    require_gm_flag(ctx, "--free", bool(getattr(args, "free", False)), hint="Bundle CP and free event attempts are tracked automatically.")
-    require_gm_flag(ctx, "--extra-dice", extra_dice != 0, hint="Debater and event bonus dice apply automatically.")
+    is_free = bool(getattr(args, "free", False))
     cp_arg = int(getattr(args, "cp", 0) or 0)
     if cp_arg < 0:
         print("ERROR: --cp must be non-negative.", file=sys.stderr)
         return 2
-    require_gm_flag(ctx, "--cp", cp_arg != 0, hint="Publish Treatise (2/3 CP) and Burn Books (2 CP) costs are charged automatically per bundle.")
 
+    explicit_actor = getattr(args, "actor", None)
     if is_counter:
-        enforce_power_ownership(ctx, ctx.caller_role or "Papacy", what="Counter-Reformation", allowed_powers=("Papacy",))
+        enforce_power_ownership(
+            ctx, "Papacy", what="Counter-Reformation", allowed_powers=("Papacy",),
+            force=force, explicit_actor=explicit_actor,
+        )
         att_side = "Papacy"
         def_side = "Protestant"
     else:
+        raw_side = normalize_power(args.side) if getattr(args, "side", None) else None
+        att_side = raw_side if raw_side in ("Protestant", "England") else ("England" if ctx.caller_role == "England" else "Protestant")
         if not is_gm_caller(ctx):
             enforce_power_ownership(
                 ctx,
-                ctx.caller_role or "Protestant",
+                att_side,
                 what="Reformation",
                 allowed_powers=("Protestant", "England"),
+                force=force,
+                explicit_actor=explicit_actor,
             )
-        att_side = "England" if ctx.caller_role == "England" else "Protestant"
         def_side = "Papacy"
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
@@ -1133,18 +1136,19 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         allowed_phases=("action",),
         require_active=True,
         what=("Counter-Reformation" if is_counter else "Reformation"),
+        force=force,
     )
     if ph_blk:
         pre_blockers.append(ph_blk)
 
-    if att_side == "England" and not is_gm_caller(ctx):
+    if att_side == "England" and not is_gm_caller(ctx) and not force:
         cranmer_on_map = any(
             norm_key(r.get("name")) == "cranmer"
             for sp_o in decoded.values()
             for r in (sp_o.get("reformers") or [])
         )
         if not cranmer_on_map:
-            pre_blockers.append("Rule 18.1: England may only Publish Treatise when Cranmer is on the Map.")
+            pre_blockers.append("Rule 18.1: England may only Publish Treatise when Cranmer is on the Map (pass --force to override).")
 
     if not info["eligible"] and not force:
         err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
@@ -1154,11 +1158,11 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         if imp_pre.get("power") == att_side:
             if sp_name in (imp_pre.get("refoSpaces") or []):
                 pre_blockers.append(
-                    f"{sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3)."
+                    f"{sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3; pass --force to override)."
                 )
             if deb_bonus and imp_pre.get("debaterBonusUsed"):
                 pre_blockers.append(
-                    "A debater bonus was already used this impulse (Rule 18.2 max 1/impulse)."
+                    "A debater bonus was already used this impulse (Rule 18.2 max 1/impulse; pass --force to override)."
                 )
 
     deb_dice = 0
@@ -1166,9 +1170,9 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     deb_match: Optional[dict] = None
     deb_notes: List[str] = []
     if deb_bonus:
-        if att_side == "England" and norm_key(deb_bonus) not in ("cranmer", "latimer", "wishart", "knox"):
+        if att_side == "England" and not force and norm_key(deb_bonus) not in ("cranmer", "latimer", "wishart", "knox"):
             pre_blockers.append(
-                f"Rule 18.2: England may only allocate Cranmer, Latimer, Wishart, or Knox for Publish Treatise (got '{deb_bonus}')."
+                f"Rule 18.2: England may only allocate Cranmer, Latimer, Wishart, or Knox for Publish Treatise (got '{deb_bonus}'; pass --force to override)."
             )
         else:
             rel_state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion"})
@@ -1195,15 +1199,19 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     imp_bonus_dice = int(imp_pre.get("refoBonusDice") or 0) if rem_attempts > 0 else 0
 
     started_bundle = False
-    if is_gm_caller(ctx):
-        eff_cp = 0 if bool(getattr(args, "free", False)) else cp_arg
+    if is_free:
+        eff_cp = 0
+    elif cp_arg > 0:
+        eff_cp = cp_arg
+    elif is_gm_caller(ctx):
+        eff_cp = 0
     elif rem_attempts > 0:
         eff_cp = 0
     else:
         eff_cp = 3 if att_side == "England" else 2
         started_bundle = True
 
-    cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=bool(getattr(args, "free", False)))
+    cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
     if cp_blk:
         pre_blockers.append(cp_blk)
 
@@ -1885,9 +1893,6 @@ def cmd_piece(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def cmd_dialogs(args: argparse.Namespace, ctx: CliContext) -> int:
     if args.dialog_action == "respond":
-        if ctx.caller_role and ctx.caller_role != "GM":
-            print("ERROR: Only GM can respond to VASSAL dialogs.", file=sys.stderr)
-            return 2
         payload: Dict[str, Any] = {}
         if args.title:
             payload["title"] = args.title
@@ -2149,10 +2154,12 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and determine winner")
     p_refo.add_argument("--apply", action="store_true", help="Roll and automatically flip space religion (and deploy Electorate regulars) if attacker wins")
     p_refo.add_argument("--debater-bonus", default=None, help="Commit eligible debater for validated Rule 18.2 bonus (1 debater bonus/impulse)")
-    p_refo.add_argument("--extra-dice", type=int, default=0, help="[GM] Extra attacker dice override")
-    p_refo.add_argument("--cp", type=int, default=0, help="[GM] Manual CP cost override (Power AIs auto-charge Publish Treatise / Burn Books bundles)")
-    p_refo.add_argument("--free", action="store_true", help="[GM] Do not charge CP to impulse ledger")
-    p_refo.add_argument("--force", action="store_true", help="[GM] Override eligibility or per-impulse space/debater guardrails")
+    p_refo.add_argument("--side", default=None, help="Reformation attacker side (Protestant or England; auto-detected)")
+    p_refo.add_argument("--actor", default=None, help="Actor attribution / override")
+    p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice override")
+    p_refo.add_argument("--cp", type=int, default=0, help="Manual CP cost override (auto-charges Publish Treatise / Burn Books bundles when omitted)")
+    p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger")
+    p_refo.add_argument("--force", action="store_true", help="Override eligibility, ownership, or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
 
     p_int = add_sub("interceptors", help="Compute Rule 13.2 legal interceptors, defenders, or sea-zone piracy dice.")
@@ -2208,8 +2215,8 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_pc.add_argument("ids", nargs="+", help="Piece ID(s), space- or comma-separated")
     p_pc.set_defaults(func=cmd_piece)
 
-    p_dlg = add_sub("dialogs", help="Inspect showing VASSAL dialogs (or [GM] `dialogs respond --button OK`).")
-    p_dlg.add_argument("dialog_action", nargs="?", default="list", choices=["list", "respond"], help="list (default) or respond (GM)")
+    p_dlg = add_sub("dialogs", help="Inspect or respond to showing VASSAL dialogs (`dialogs respond --button OK`).")
+    p_dlg.add_argument("dialog_action", nargs="?", default="list", choices=["list", "respond"], help="list (default) or respond")
     p_dlg.add_argument("--title", default=None, help="Filter dialog by title substring")
     p_dlg.add_argument("--button", default=None, help="Button text to click (e.g. OK, Yes, No)")
     p_dlg.add_argument("--select", default=None, help="ComboBox option to select")
@@ -2238,5 +2245,5 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_wc = add_sub("winter-check", help="Audit board for Rule 19.3 Winter violations (sea units, unfortified, overstacks).")
     p_wc.set_defaults(func=cmd_winter_check)
 
-    p_aud = add_sub("audit-cards", help="[GM] Reconcile hands, decks, played Home Cards, and loose Map cards.")
+    p_aud = add_sub("audit-cards", help="Reconcile hands, decks, played Home Cards, and loose Map cards (fog-of-war safe).")
     p_aud.set_defaults(func=cmd_audit_cards)

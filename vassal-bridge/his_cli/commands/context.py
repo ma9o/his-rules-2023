@@ -506,12 +506,8 @@ def is_gm_caller(ctx: CliContext) -> bool:
 
 
 def require_gm_flag(ctx: CliContext, flag_name: str, is_set: bool, *, hint: str = "") -> None:
-    """Block GM-only override flags when invoked by a Power AI."""
-    if is_set and not is_gm_caller(ctx):
-        extra = f" {hint}" if hint else ""
-        raise PermissionError(
-            f"GM-only flag: Power AI ({ctx.caller_role}) cannot use {flag_name}.{extra}"
-        )
+    """Deprecated no-op retained for backwards compatibility (override flags are open to Player AIs)."""
+    return None
 
 
 def enforce_power_ownership(
@@ -522,29 +518,36 @@ def enforce_power_ownership(
     diplo: Optional[Any] = None,
     allow_allied_minor: bool = False,
     allowed_powers: Optional[Iterable[str]] = None,
+    force: bool = False,
+    explicit_actor: Optional[str] = None,
 ) -> None:
     """
     Verify that `target_power` is permitted by rules (`allowed_powers`) and that a Power AI
-    caller only acts for its own major power (or a currently allied minor power when
-    `allow_allied_minor=True`).
+    caller acts for its own major power (or an allied minor when `allow_allied_minor=True`),
+    unless explicitly overridden via `force=True` or matching `explicit_actor`.
     """
     canon = normalize_power(target_power) or target_power
-    if allowed_powers is not None:
+    if allowed_powers is not None and not force:
         allowed_set = set(allowed_powers)
         if canon not in allowed_set:
             raise ValueError(
                 f"Rule restriction: {canon} cannot perform {what} "
-                f"(allowed: {', '.join(sorted(allowed_set))})."
+                f"(allowed: {', '.join(sorted(allowed_set))}; pass --force to override)."
             )
-    if is_gm_caller(ctx):
+    if force or is_gm_caller(ctx):
         return
     if canon == ctx.caller_role:
         return
     if allow_allied_minor and diplo is not None and canon in MINOR_POWERS:
         if diplo.major_controller(canon) == ctx.caller_role:
             return
+    if explicit_actor:
+        exp_norm = normalize_role(explicit_actor) or normalize_power(explicit_actor) or str(explicit_actor)
+        if exp_norm in (canon, "GM"):
+            return
     raise PermissionError(
-        f"Power ownership guardrail: {ctx.caller_role} cannot execute {what} for {canon}."
+        f"Power ownership guardrail: {ctx.caller_role} cannot execute {what} for {canon} "
+        f"(pass --force or --actor {canon} if authorized by an event or treaty)."
     )
 
 
@@ -555,13 +558,13 @@ def check_phase_and_turn_block(
     allowed_phases: Optional[Iterable[str]] = None,
     require_active: bool = False,
     what: str = "action",
+    force: bool = False,
 ) -> Optional[str]:
     """
     Return a blocker message if a Power AI invokes `what` outside `allowed_phases` or
-    out of turn (`activePower != caller_role`). Always returns None for GM callers or
-    when no runtime file exists.
+    out of turn (`activePower != caller_role`), unless `force=True`, GM caller, or no runtime.
     """
-    if is_gm_caller(ctx) or rt is None:
+    if force or is_gm_caller(ctx) or rt is None:
         return None
     cur_phase = str(rt.get("phase") or "action").strip().lower()
     if allowed_phases is not None:
@@ -569,14 +572,14 @@ def check_phase_and_turn_block(
         if cur_phase not in allowed_norm:
             return (
                 f"Phase guardrail: cannot perform {what} during '{cur_phase}' phase "
-                f"(requires: {', '.join(sorted(allowed_norm))})."
+                f"(requires: {', '.join(sorted(allowed_norm))}; pass --force to override)."
             )
     if require_active:
         active = rt.get("activePower")
         if active and active != ctx.caller_role:
             return (
                 f"Turn-order guardrail: it is currently {active}'s impulse/turn, "
-                f"not {ctx.caller_role}'s."
+                f"not {ctx.caller_role}'s (pass --force to override)."
             )
     return None
 
@@ -588,13 +591,14 @@ def check_cp_precondition(
     cp_cost: int,
     *,
     free: bool = False,
+    force: bool = False,
 ) -> Optional[str]:
     """
     Pre-execution Rule 11 CP budget check for Power AIs. Blocks overspending an active
     impulse budget, spending CP after playing a non-CP Event card, or spending CP on an
-    active Action Phase impulse before playing a card.
+    active Action Phase impulse before playing a card (overridable via `--free` or `--force`).
     """
-    if is_gm_caller(ctx) or free or cp_cost <= 0 or rt is None:
+    if force or free or is_gm_caller(ctx) or cp_cost <= 0 or rt is None:
         return None
     imp = rt.get("impulse") or {}
     imp_power = imp.get("power")
@@ -608,20 +612,21 @@ def check_cp_precondition(
             rem = max(0, int(budget) - spent)
             return (
                 f"Rule 11 CP budget: {power} needs {cp_cost} CP ({spent + int(cp_cost)} total) "
-                f"but only has {rem} CP remaining of {budget} CP from '{imp.get('card') or 'card'}'."
+                f"but only has {rem} CP remaining of {budget} CP from '{imp.get('card') or 'card'}' "
+                "(pass --free or --force if granted by an event)."
             )
         return None
 
     if imp_power == power and imp.get("card") and imp.get("cardMode") == "event" and budget is None:
         return (
             f"Rule 11 CP budget: {power} played '{imp['card']}' as Event "
-            f"(0 CP available; need {cp_cost} CP)."
+            f"(0 CP available; need {cp_cost} CP — pass --free or --force if granted by the event)."
         )
 
     if cur_phase == "action" and active_power == power and not imp.get("card"):
         return (
             f"Rule 11 CP budget: {power} has not played a card this impulse "
-            f"(need {cp_cost} CP; play a card via `./his play \"<card>\" --as cp` first)."
+            f"(need {cp_cost} CP; play a card via `./his play \"<card>\" --as cp` first, or pass --free / --force)."
         )
     return None
 

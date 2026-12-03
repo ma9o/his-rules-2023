@@ -49,7 +49,6 @@ from .context import (
     load_runtime_optional,
     print_blockers_and_fail,
     print_validation_lines,
-    require_gm_flag,
     resolve_actor,
     resolve_checkpoint_path,
     run_debater_turn_setup,
@@ -498,9 +497,7 @@ def _new_world_launch(
     if launch_kind not in ("explore", "colonize", "conquer"):
         print("ERROR: --launch must be one of: explore, colonize, conquer.", file=sys.stderr)
         return 2
-    require_gm_flag(ctx, "--free", bool(getattr(args, "free", False)))
-    require_gm_flag(ctx, "--charted", bool(getattr(args, "charted", False)), hint="Charted vs Uncharted is auto-detected from board history.")
-    require_gm_flag(ctx, "--uncharted", bool(getattr(args, "uncharted", False)), hint="Charted vs Uncharted is auto-detected from board history.")
+    force = bool(getattr(args, "force", False))
 
     pwr = normalize_role(args.power) if getattr(args, "power", None) else resolve_actor(args, ctx)
     if pwr not in ("Hapsburgs", "England", "France"):
@@ -511,20 +508,22 @@ def _new_world_launch(
         pwr,
         what=f"new-world --launch {launch_kind}",
         allowed_powers=("Hapsburgs", "England", "France"),
+        force=force,
+        explicit_actor=getattr(args, "actor", None),
     )
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
     ev_effects = set(imp_pre.get("eventEffects") or [])
-    if not is_gm_caller(ctx):
+    if not is_gm_caller(ctx) and not force:
         if getattr(args, "cabot", False) and rt_pre is not None and "sebastian_cabot" not in ev_effects:
-            raise PermissionError("Event guardrail: `--cabot` requires playing 'Sebastian Cabot' first.")
+            raise PermissionError("Event guardrail: `--cabot` requires playing 'Sebastian Cabot' first (or pass --force).")
         if getattr(args, "smallpox", False) and rt_pre is not None and "smallpox" not in ev_effects and not any("smallpox" in m.lower() for m in plan["modifiers"]):
-            raise PermissionError("Event guardrail: `--smallpox` requires playing 'Smallpox' first.")
+            raise PermissionError("Event guardrail: `--smallpox` requires playing 'Smallpox' first (or pass --force).")
         if getattr(args, "mercator", False) and rt_pre is not None and "mercator" not in ev_effects and not any("mercator" in m.lower() for m in plan["modifiers"]):
-            raise PermissionError("Event guardrail: `--mercator` requires playing 'Mercator's Map' first.")
+            raise PermissionError("Event guardrail: `--mercator` requires playing 'Mercator's Map' first (or pass --force).")
 
-    actor = ctx.caller_role or pwr
+    actor = resolve_actor(args, ctx) if getattr(args, "actor", None) else (ctx.caller_role or pwr)
     live_pieces = (state.get("maps") or {}).get("Map", {}).get("pieces") or []
     spawner = next((p for p in live_pieces if norm_key(str(p.get("basicName") or "")) == "crossing atlantic"), None)
     adj = {"Hapsburgs": "Hapsburg", "England": "English", "France": "French"}[pwr]
@@ -633,7 +632,7 @@ def _new_world_launch(
             print_validation_lines(val)
         return 0
 
-    if not is_gm_caller(ctx):
+    if not is_gm_caller(ctx) and not force:
         pre_blockers: List[str] = []
         ph_blk = check_phase_and_turn_block(
             ctx,
@@ -641,11 +640,12 @@ def _new_world_launch(
             allowed_phases=("action",),
             require_active=True,
             what=f"new-world --launch {launch_kind}",
+            force=force,
         )
         if ph_blk:
             pre_blockers.append(ph_blk)
         pre_blockers.extend(violations)
-        cp_blk = check_cp_precondition(ctx, rt_pre, pwr, cp_cost, free=bool(getattr(args, "free", False)))
+        cp_blk = check_cp_precondition(ctx, rt_pre, pwr, cp_cost, free=bool(getattr(args, "free", False)), force=force)
         if cp_blk:
             pre_blockers.append(cp_blk)
         if pre_blockers:
@@ -1153,15 +1153,7 @@ def _new_world_status(
 
 
 def cmd_new_world(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Inspect New World state or execute `--launch` (Power/GM) or [GM] `--riches`/`--circumnavigate`/`--draw`/`--roll`."""
-    require_gm_flag(ctx, "--riches", bool(getattr(args, "riches", False)), hint="Phase 2 Riches rolls are run by GM.")
-    require_gm_flag(ctx, "--draw", bool(getattr(args, "draw", False)), hint="Phase 8 voyage draws are run by GM.")
-    require_gm_flag(ctx, "--roll", bool(getattr(args, "roll", False)), hint="Phase 8 voyage rolls are run by GM.")
-    require_gm_flag(ctx, "--circumnavigate", bool(getattr(args, "circumnavigate", None)), hint="Circumnavigation rolls are run by GM.")
-    require_gm_flag(ctx, "--explorer", bool(getattr(args, "explorer", None)), hint="Explorer assignment is GM-only.")
-    require_gm_flag(ctx, "--conquistador", bool(getattr(args, "conquistador", None)), hint="Conquistador assignment is GM-only.")
-    require_gm_flag(ctx, "--mod", int(getattr(args, "mod", 0) or 0) != 0, hint="Manual die modifiers are GM-only.")
-
+    """Inspect New World state or execute `--launch`, `--riches`, `--circumnavigate`, `--draw`, or `--roll`."""
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
     commands_by_id = fetch_commands_by_id(
         ctx.base_url,
@@ -1344,13 +1336,13 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_dlt.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_dlt.set_defaults(func=cmd_deal_turn)
 
-    p_tr = add_sub("transfer-random", help="[GM] Transfer/discard random non-Home card(s) cleanly.")
+    p_tr = add_sub("transfer-random", help="Transfer/discard random non-Home card(s) cleanly (fog-of-war safe).")
     p_tr.add_argument("--from", dest="from_power", required=True, help="Source major power")
-    p_tr.add_argument("--to", required=True, help="Destination major power or 'Discard Pile'")
+    p_tr.add_argument("--to", required=True, help="Destination major power, 'Discard Pile', or 'Removed From Game'")
     p_tr.add_argument("--count", type=int, default=1, help="Number of cards (default: 1)")
     p_tr.add_argument("--allow-home", action="store_true", help="Allow Home Cards to be picked")
     p_tr.add_argument("--exclude-mandatory", action="store_true", help="Exclude Mandatory Events from pool")
-    p_tr.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
+    p_tr.add_argument("--actor", default=None, help="Actor attribution (auto-detected)")
     p_tr.set_defaults(func=cmd_transfer_random)
 
     p_pg = add_sub("purge-diplomacy", help="[GM] Purge stray 2-player (D) cards from Cards back to Diplomacy Deck.")
@@ -1358,12 +1350,12 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_pg.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
     p_pg.set_defaults(func=cmd_purge_diplomacy)
 
-    p_dk = add_sub("deck", help="[GM] Shuffle a deck (`deck shuffle Cards`) or bulk-send (`deck send 'Turn 3'`).")
+    p_dk = add_sub("deck", help="Shuffle a deck (`deck shuffle Cards`) or bulk-send (`deck send 'Turn 3'`).")
     p_dk.add_argument("deck_action", choices=["shuffle", "send"], help="shuffle or send")
     p_dk.add_argument("name", help="Source deck name")
     p_dk.add_argument("--to", default=None, help="Explicit target deck for `send`")
     p_dk.add_argument("--force", action="store_true", help="Allow sending 2P Diplomacy decks")
-    p_dk.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
+    p_dk.add_argument("--actor", default=None, help="Actor attribution (auto-detected)")
     p_dk.set_defaults(func=cmd_deck)
 
     p_wcl = add_sub("winter-cleanup", help="[GM] Execute Rules 19.5-19.8 Winter cleanup (clear alliances/piracy, +1 capital regulars).")
@@ -1371,24 +1363,26 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_wcl.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without mutating VASSAL")
     p_wcl.set_defaults(func=cmd_winter_cleanup)
 
-    p_nw = add_sub("new-world", help="New World: status, `--launch explore|colonize|conquer`, or [GM] `--draw`, `--roll`, `--circumnavigate`, `--riches`.")
+    p_nw = add_sub("new-world", help="New World: status, `--launch explore|colonize|conquer`, `--draw`, `--roll`, `--circumnavigate`, `--riches`.")
     p_nw.add_argument("--launch", choices=("explore", "colonize", "conquer"), default=None, help="Action Phase launch: place Exploration/Colony/Conquest in Crossing Atlantic & charge CP.")
     p_nw.add_argument("--power", default=None, help="Power launching a New World action (auto-detected).")
-    p_nw.add_argument("--cabot", action="store_true", help="With --launch explore: launch Sebastian Cabot (0 CP, requires Sebastian Cabot event).")
+    p_nw.add_argument("--actor", default=None, help="Actor attribution / override.")
+    p_nw.add_argument("--cabot", action="store_true", help="With --launch explore: launch Sebastian Cabot (0 CP).")
     p_nw.add_argument("--smallpox", action="store_true", help="With --launch conquer: free launch via Smallpox event (0 CP).")
-    p_nw.add_argument("--charted", action="store_true", help="[GM] With --launch explore: force '0: Charts Available' side.")
-    p_nw.add_argument("--uncharted", action="store_true", help="[GM] With --launch explore: force '-1: Uncharted' side.")
-    p_nw.add_argument("--free", action="store_true", help="[GM] With --launch: do not charge impulse CP ledger.")
+    p_nw.add_argument("--charted", action="store_true", help="With --launch explore: force '0: Charts Available' side.")
+    p_nw.add_argument("--uncharted", action="store_true", help="With --launch explore: force '-1: Uncharted' side.")
+    p_nw.add_argument("--free", action="store_true", help="With --launch: do not charge impulse CP ledger.")
+    p_nw.add_argument("--force", action="store_true", help="With --launch: override phase / 1-per-turn / event guardrails.")
     p_nw.add_argument("--dry-run", action="store_true", help="With --launch: preview without mutating VASSAL.")
-    p_nw.add_argument("--riches", action="store_true", help="[GM] Phase 2 Card Draw: roll New World Riches (Rule 20.4) + Raiders.")
-    p_nw.add_argument("--apply", action="store_true", help="[GM] With --riches: automatically execute 'Depleted' on depleted conquests.")
-    p_nw.add_argument("--draw", action="store_true", help="[GM] Randomly draw & persist available Explorers/Conquistadors in Rule 20.2/20.3 order.")
-    p_nw.add_argument("--roll", action="store_true", help="[GM] Roll native VASSAL 2d6 for underway voyages (consumes persisted `--draw` leaders).")
-    p_nw.add_argument("--circumnavigate", default=None, help="[GM] Roll Circumnavigation Table for '[Power=]Explorer' (never includes -1 Uncharted).")
-    p_nw.add_argument("--explorer", action="append", default=[], help="[GM] Explorer override: 'Power=Name' or 'Name'.")
-    p_nw.add_argument("--conquistador", action="append", default=[], help="[GM] Conquistador override: 'Power=Name' or 'Name'.")
+    p_nw.add_argument("--riches", action="store_true", help="Phase 2 Card Draw: roll New World Riches (Rule 20.4) + Raiders.")
+    p_nw.add_argument("--apply", action="store_true", help="With --riches: automatically execute 'Depleted' on depleted conquests.")
+    p_nw.add_argument("--draw", action="store_true", help="Randomly draw & persist available Explorers/Conquistadors in Rule 20.2/20.3 order.")
+    p_nw.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 for underway voyages (consumes persisted `--draw` leaders).")
+    p_nw.add_argument("--circumnavigate", default=None, help="Roll Circumnavigation Table for '[Power=]Explorer' (never includes -1 Uncharted).")
+    p_nw.add_argument("--explorer", action="append", default=[], help="Explorer override: 'Power=Name' or 'Name'.")
+    p_nw.add_argument("--conquistador", action="append", default=[], help="Conquistador override: 'Power=Name' or 'Name'.")
     p_nw.add_argument("--mercator", action="store_true", help="Apply +2 Mercator's Map modifier (and 0 CP on --launch explore).")
-    p_nw.add_argument("--mod", type=int, default=0, help="[GM] Extra manual die modifier.")
+    p_nw.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
     p_nw.set_defaults(func=cmd_new_world)
 
     p_trn = add_sub("turn", help="[GM] Advance/retreat/set VASSAL TurnTracker (note: `next` fires End Turn automatically!).")
@@ -1407,7 +1401,7 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_ta.add_argument("--summary", default="", help="Optional summary passed to Turn N+1 reset brief.")
     p_ta.set_defaults(func=cmd_turn_advance)
 
-    p_und = add_sub("undo", help="[GM] Undo the last 1..20 VASSAL commands.")
+    p_und = add_sub("undo", help="Undo the last 1..20 VASSAL commands.")
     p_und.add_argument("count", nargs="?", type=int, default=1, help="Number of commands to undo (default: 1)")
     p_und.set_defaults(func=cmd_undo)
 

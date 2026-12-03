@@ -390,6 +390,26 @@ class MockBridgeServer:
                         "spaces": spaces or ["Milan", "Paris"],
                         "dryRun": bool(body.get("dryRun", False)),
                     })
+                elif parsed.path in ("/api/pieces/move", "/api/pieces/command", "/api/pieces/delete"):
+                    viewer = body.get("viewer") or ""
+                    ids = list(body.get("pieceIds") or ([body["pieceId"]] if body.get("pieceId") else []))
+                    france_ids = {p["id"] for p in parent.france_hand}
+                    if viewer and viewer.lower() not in ("gm", "omni") and viewer != "France":
+                        if any(pid in france_ids for pid in ids):
+                            self._send(403, {"ok": False, "error": f"Fog-of-war violation: viewer '{viewer}' cannot mutate hidden piece"})
+                            return
+                    self._send(200, {"ok": True, "logSeq": 103, "newLogLines": [f"* OK {parsed.path}"]})
+                elif parsed.path == "/api/hands/transfer-random":
+                    to_deck = body.get("toDeck")
+                    self._send(200, {
+                        "ok": True,
+                        "fromSide": body.get("fromSide"),
+                        "toSide": body.get("toSide"),
+                        "toDeck": to_deck,
+                        "transferredCount": body.get("count", 1),
+                        "fromRemainingCount": 3,
+                        "redacted": not bool(to_deck),
+                    })
                 else:
                     self._send(200, {"ok": True, "logSeq": 103, "newLogLines": [f"* OK {parsed.path}"]})
 
@@ -559,8 +579,12 @@ class TestUnifiedCliE2E(unittest.TestCase):
         self.assertIn("Play as Response", out)
 
     def test_role_guardrails(self):
-        # Power AI blocked from GM-only commands and cross-power viewer/sender
+        # Power AI blocked from GM-only session/turn-lifecycle commands and cross-power viewer/sender
         rc, _, err = _run_his(["--config", self.cfg_path, "deal", "Ottoman:5"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc, 3)
+        self.assertIn("GM-only", err)
+
+        rc, _, err = _run_his(["--config", self.cfg_path, "turn", "next"], {"HIS_ROLE": "France"})
         self.assertEqual(rc, 3)
         self.assertIn("GM-only", err)
 
@@ -571,15 +595,15 @@ class TestUnifiedCliE2E(unittest.TestCase):
         rc, _, err = _run_his(["--config", self.cfg_path, "send", "--from", "Ottoman", "--to", "GM", "hi"], {"HIS_ROLE": "France"})
         self.assertEqual(rc, 3)
 
-        rc, _, err = _run_his(["--config", self.cfg_path, "dialogs", "respond", "--button", "OK"], {"HIS_ROLE": "France"})
-        self.assertNotEqual(rc, 0)
-
-        # Raw VASSAL primitives like `roll` are GM-only; Power AI is blocked, GM succeeds
-        rc, _, err = _run_his(["--config", self.cfg_path, "roll", "France:2", "GM:1"], {"HIS_ROLE": "France"})
+        rc, _, err = _run_his(["--config", self.cfg_path, "chat", "--actor", "Ottoman", "hello"], {"HIS_ROLE": "France"})
         self.assertEqual(rc, 3)
-        self.assertIn("GM-only", err)
 
-        rc, out, err = _run_his(["--config", self.cfg_path, "roll", "France:2", "GM:1"], {"HIS_ROLE": "GM"})
+        # Dialogs respond, roll, and undo are unlocked for Player AIs
+        rc, out_d, err = _run_his(["--config", self.cfg_path, "dialogs", "respond", "--button", "OK"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("button=OK", out_d)
+
+        rc, out, err = _run_his(["--config", self.cfg_path, "roll", "France:2", "GM:1"], {"HIS_ROLE": "France"})
         self.assertEqual(rc, 0, err)
         self.assertIn("5-6 hits=", out)
 
@@ -1163,13 +1187,12 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         self.assertIn("Ottoman Piracy: Ionian Sea vs Hapsburgs", out2)
 
     def test_track_vp_audit_new_world_and_turn_advance(self):
-        # France cannot manually edit Chateaux VP track (GM-only VP track)
-        rc_blk, _, err_blk = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1"], env_extra={"HIS_ROLE": "France"})
+        # Ottoman cannot edit France's Chateaux VP track without --force, while France (or GM) CAN adjust it directly
+        rc_blk, _, err_blk = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1"], env_extra={"HIS_ROLE": "Ottoman"})
         self.assertEqual(rc_blk, 3)
-        self.assertIn("GM-only VP track", err_blk)
+        self.assertIn("Power ownership guardrail", err_blk)
 
-        # GM CAN adjust VP tracks directly
-        rc, out, err = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1"], env_extra={"HIS_ROLE": "GM"})
+        rc, out, err = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1"], env_extra={"HIS_ROLE": "France"})
         self.assertEqual(rc, 0, err)
         self.assertIn("1 -> 2", out)
 
@@ -1192,13 +1215,13 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         self.assertIn("Illegal Pass", err)
         self.assertIn("Home Card", err)
 
-        # `--force` flag has been removed from `next`
-        with self.assertRaises(SystemExit) as cm:
-            _run_his(
-                ["--config", self.cfg_path, "next", "--passed", "--force", "Forced pass"],
-                env_extra={"HIS_ROLE": "France"},
-            )
-        self.assertEqual(cm.exception.code, 2)
+        # `--force` overrides the illegal-pass guardrail when authorized by a special event
+        rc_force, out_force, err_force = _run_his(
+            ["--config", self.cfg_path, "next", "--passed", "--force", "--dry-run", "Forced pass"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_force, 0, err_force)
+        self.assertIn("Papacy", out_force)
 
         # Sitrep --compact shows Alerts: and omits Forces
         rc3, out3, err3 = _run_his(["--config", self.cfg_path, "sitrep", "--compact"], env_extra={"HIS_ROLE": "France"})
@@ -2542,61 +2565,47 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.assertEqual(rc2, 2)
         self.assertIn("CP budget", err2)
 
-        # 3. Raw `./his move` is GM-only (Power AI blocked; GM executes & reports Rule 13.1 violation)
-        rc3_ai, _, err3_ai = _run_his(
+        # 3. Raw `./his move` is unlocked for Power AI & reports Rule 13.1 post-hoc violation
+        rc3, out3, err3 = _run_his(
             ["--config", self.cfg_path, "move", "fr_paris_2reg", "--to", "Calais"],
             {"HIS_ROLE": "France"},
-        )
-        self.assertEqual(rc3_ai, 3)
-        self.assertIn("GM-only", err3_ai)
-
-        rc3, out3, err3 = _run_his(
-            ["--config", self.cfg_path, "move", "fr_paris_2reg", "--to", "Calais", "--actor", "France"],
-            {"HIS_ROLE": "GM"},
         )
         self.assertEqual(rc3, 0, err3)
         self.assertIn("[VALIDATION VIOLATION]", out3)
         self.assertIn("NOT at war", out3)
 
-        # 4. Raw `./his adjust +1` is GM-only for Power AI (casualty removal -N only); GM executes & reports Rule 12 violation
-        rc4_ai, _, err4_ai = _run_his(
+        # 4. `./his adjust +1` is unlocked for Power AI & reports Rule 12 post-hoc violation when placing in enemy Vienna
+        rc4, out4, err4 = _run_his(
             ["--config", self.cfg_path, "adjust", "Vienna", "--type", "regular", "--delta", "+1"],
             {"HIS_ROLE": "France"},
-        )
-        self.assertEqual(rc4_ai, 3)
-        self.assertIn("GM-only recruitment override", err4_ai)
-
-        rc4, out4, err4 = _run_his(
-            ["--config", self.cfg_path, "adjust", "Vienna", "--type", "regular", "--delta", "+1", "--power", "France"],
-            {"HIS_ROLE": "GM"},
         )
         self.assertEqual(rc4, 0, err4)
         self.assertIn("[VALIDATION VIOLATION]", out4)
         self.assertIn("Rule 12", out4)
 
-        # 5. Raw `./his flip` giving Protestant political control pre-SL -> post-hoc Rule 21.6 violation for GM!
+        # 5. Raw `./his flip` giving Protestant political control pre-SL -> post-hoc Rule 21.6 violation (with --force for AI)
         self.bridge.global_props["SLeague"] = "no"
         self.bridge.map_pieces.append(
             {"id": "hex_worms", "basicName": "", "name": "N", "location": "Worms", "zone": "", "properties": {"Status": "2", "Unrest": "N"}}
         )
         rc5, out5, err5 = _run_his(
-            ["--config", self.cfg_path, "flip", "Worms", "--control", "Protestant"],
-            {"HIS_ROLE": "GM"},
+            ["--config", self.cfg_path, "flip", "Worms", "--control", "Protestant", "--force"],
+            {"HIS_ROLE": "Protestant"},
         )
         self.assertEqual(rc5, 0, err5)
         self.assertIn("[VALIDATION VIOLATION]", out5)
         self.assertIn("Rule 21.6", out5)
 
-        # 6. Regression: `./his march --units 1merc` works cleanly with CP budget (and `--free` is GM-only!)
+        # 6. Regression: `./his march --units 1merc` works cleanly with `--free` (0 CP) AND with CP budget for Power AI!
         self.bridge.map_pieces.append(
             {"id": "fr_1merc", "basicName": "France 1", "name": "1 French mercenary", "location": "Paris", "zone": "", "properties": {}}
         )
-        rc6_free, _, err6_free = _run_his(
+        rc6_free, out6_free, err6_free = _run_his(
             ["--config", self.cfg_path, "march", "Paris", "Dijon", "--units", "1merc", "--free"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc6_free, 3)
-        self.assertIn("GM-only flag", err6_free)
+        self.assertEqual(rc6_free, 0, err6_free)
+        self.assertIn("Marched France: Paris -> Dijon", out6_free)
 
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "France", "Fresh Card", 4)
@@ -2929,15 +2938,11 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertEqual(cmds.count(("pc_sp_vp", "Add VP")), 1)
         self.assertTrue(sp_data["validation"]["ok"])
 
-        # 4. --free is GM-only (Power AI blocked; GM skips CP ledger debit)
-        rc_fr_ai, _, err_fr_ai = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3", "--free", "--dry-run"], {"HIS_ROLE": "Papacy"})
-        self.assertEqual(rc_fr_ai, 3)
-        self.assertIn("GM-only flag", err_fr_ai)
-
+        # 4. --free works for Power AI too (skips CP ledger debit)
         self.bridge.requests.clear()
-        rc_fr, out_fr, err_fr = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3", "--free", "--dry-run", "--json"], {"HIS_ROLE": "GM"})
-        self.assertEqual(rc_fr, 0, err_fr)
-        self.assertEqual(json.loads(out_fr)["cpCost"], 0)
+        rc_fr_ai, out_fr_ai, err_fr_ai = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3", "--free", "--dry-run", "--json"], {"HIS_ROLE": "Papacy"})
+        self.assertEqual(rc_fr_ai, 0, err_fr_ai)
+        self.assertEqual(json.loads(out_fr_ai)["cpCost"], 0)
 
     def test_activate_minor_switches_existing_ally_and_transfers_spaces(self):
         # Genoa & Bastia currently controlled by France via Allied marker in 'France and Genoa'
@@ -3755,7 +3760,7 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_gm_only_primitives_strict_actor_and_removed_flags(self):
-        # 1. All 7 raw VASSAL primitives are GM-only for Power AIs
+        # 1. All 7 raw VASSAL primitives + undo + transfer-random + deck + audit-cards are unlocked for Power AIs
         for argv in (
             ["prop", "StPetersCP", "5"],
             ["button", "End Turn"],
@@ -3764,22 +3769,33 @@ class TestActionSpaceHardening(unittest.TestCase):
             ["move", "fr_paris_2reg", "--to", "Dijon"],
             ["command", "milan_key", "Unrest"],
             ["roll", "France:3"],
+            ["undo", "1"],
+            ["transfer-random", "--from", "Ottoman", "--to", "France"],
+            ["deck", "shuffle", "Cards"],
+            ["audit-cards"],
         ):
             rc, _, err = _run_his(["--config", self.cfg_path] + argv, {"HIS_ROLE": "France"})
-            self.assertEqual(rc, 3, f"Expected rc=3 for AI `{argv}`, got {rc}: {err}")
-            self.assertIn("GM-only", err)
+            self.assertEqual(rc, 0, f"Expected rc=0 for AI `{argv}`, got {rc}: {err}")
 
-        # 2. Strict --actor blocks cross-power spoofing on ANY verb
-        rc_sp, _, err_sp = _run_his(
-            ["--config", self.cfg_path, "flip", "Milan", "--unrest", "clear", "--actor", "Ottoman"],
+        # 2. Fog-of-war still blocks mutating a hidden card in another power's hand or moving directly into a rival hand
+        rc_fow, _, err_fow = _run_his(["--config", self.cfg_path, "command", "card_patron", "Flip"], {"HIS_ROLE": "Ottoman"})
+        self.assertNotEqual(rc_fow, 0)
+        self.assertIn("Fog-of-war", err_fow)
+
+        rc_mh, _, err_mh = _run_his(["--config", self.cfg_path, "move", "milan_key", "--to", "Ottoman", "--map", "Ottoman"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_mh, 3)
+        self.assertIn("Fog-of-war", err_mh)
+
+        # 3. Player AIs CAN pass --actor / --free / --force on board verbs
+        rc_sp, out_sp, err_sp = _run_his(
+            ["--config", self.cfg_path, "flip", "Milan", "--unrest", "on", "--force", "--actor", "Ottoman"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_sp, 3)
-        self.assertIn("Role mismatch", err_sp)
+        self.assertEqual(rc_sp, 0, err_sp)
+        self.assertIn("Updated Milan", out_sp)
 
-        # 3. Removed flags are rejected by argparse (SystemExit 2)
+        # 4. Removed flags remain rejected by argparse (SystemExit 2)
         for bad_argv in (
-            ["next", "--passed", "--force", "x"],
             ["next", "--no-skip-empty", "x"],
             ["send", "--to", "GM", "--bypass-poll", "hi"],
             ["flip", "Wittenberg", "--religion", "Protestant", "--no-electorate-troops"],
@@ -3848,7 +3864,7 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.assertEqual(rt["impulse"]["power"], "France")
         self.assertEqual(rt["impulse"]["cpSpent"], 1)
 
-        # 5. Playing card as Event (0 CP) blocks subsequent CP-spending march
+        # 5. Playing card as Event (0 CP) blocks subsequent CP-spending march by default, but --free / --force overrides!
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session,
             lambda rt: (
@@ -3861,7 +3877,14 @@ class TestActionSpaceHardening(unittest.TestCase):
             {"HIS_ROLE": "France"},
         )
         self.assertEqual(rc_ev, 2)
-        self.assertIn("as Event (0 CP available", err_ev)
+        self.assertIn("as Event", err_ev)
+
+        rc_ev_free, out_ev_free, err_ev_free = _run_his(
+            ["--config", self.cfg_path, "march", "Paris", "Dijon", "--units", "2reg", "--free"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_ev_free, 0, err_ev_free)
+        self.assertIn("Marched France: Paris -> Dijon", out_ev_free)
 
     def test_naval_cp_tracking_cav_auto_mod_and_rule13_avoid_fix(self):
         # 1. Rule 16.1 Naval Move CP tracking: 2 distinct ships share 1 CP; re-moving 1st ship costs another 1 CP!
@@ -3894,19 +3917,20 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.assertIn("1 CP", out_s3)
         self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 2)
 
-        # 2. Ottoman cavalry auto +1 on land intercept, manual --mod forbidden for AI, Rule 13.3 Avoid >4 units allowed!
+        # 2. Ottoman cavalry auto +1 on land intercept, manual --mod ALSO allowed for AI, Rule 13.3 Avoid >4 units allowed!
         self.bridge.map_pieces.extend([
             {"id": "ot_cav_sof", "basicName": "Ottoman 2", "name": "2 Ottoman cavalry", "location": "Sofia", "zone": "", "properties": {"Type": "2 Ottoman cavalry"}},
             {"id": "hex_sof", "basicName": "", "name": "N", "location": "Sofia", "zone": "", "properties": {"Status": "1", "Unrest": "N"}},
             {"id": "hex_edi", "basicName": "", "name": "N", "location": "Edirne", "zone": "", "properties": {"Status": "1", "Unrest": "N"}},
             {"id": "fr_5reg", "basicName": "France 6", "name": "6 French regulars", "location": "Dijon", "zone": "", "properties": {}},
         ])
-        rc_mod_blk, _, err_mod_blk = _run_his(
-            ["--config", self.cfg_path, "intercept", "Sofia", "Edirne", "--mod", "1", "--roll"],
+        self.bridge.dice_queue = [[4, 3]]  # 7 + 1 cavMod + 1 manual --mod = 9 -> SUCCESS!
+        rc_mod_ok, out_mod_ok, err_mod_ok = _run_his(
+            ["--config", self.cfg_path, "intercept", "Sofia", "Edirne", "--mod", "1", "--roll", "--json"],
             {"HIS_ROLE": "Ottoman"},
         )
-        self.assertEqual(rc_mod_blk, 3)
-        self.assertIn("GM-only flag", err_mod_blk)
+        self.assertEqual(rc_mod_ok, 0, err_mod_ok)
+        self.assertTrue(json.loads(out_mod_ok)["roll"]["success"])
 
         self.bridge.dice_queue = [[4, 4]]  # 8 + 0 battle + 1 cavMod = 9 -> SUCCESS!
         rc_cav, out_cav, err_cav = _run_his(
@@ -4091,28 +4115,24 @@ class TestActionSpaceHardening(unittest.TestCase):
         disg_cmds = [b for _, p, b in self.bridge.requests if p == "/api/pieces/command" and "disgrac" in str(b.get("command", "")).lower()]
         self.assertEqual(disg_cmds, [])
 
-        # 2. New World: AI blocked from --draw/--roll; GM --draw persists and GM --roll consumes it!
-        rc_nw_ai, _, err_nw_ai = _run_his(["--config", self.cfg_path, "new-world", "--draw"], {"HIS_ROLE": "France"})
-        self.assertEqual(rc_nw_ai, 3)
-        self.assertIn("GM-only flag", err_nw_ai)
-
+        # 2. New World: Player AI or GM can run --draw (persists) and --roll (consumes it)!
         self.bridge.map_pieces.extend([
             {"id": "exp_haps_ua", "basicName": "Hapsburg Exploration", "name": "Hapsburg Exploration (-1: Uncharted)", "zone": "Crossing Atlantic", "location": "Crossing Atlantic", "properties": {}},
             {"id": "exp_mag", "basicName": "Magellan", "name": "Magellan", "location": "Seville", "zone": "", "properties": {"Nationality": "Hapsburg"}},
         ])
-        rc_nwd, out_nwd, err_nwd = _run_his(["--config", self.cfg_path, "new-world", "--draw", "--json"], {"HIS_ROLE": "GM"})
+        rc_nwd, out_nwd, err_nwd = _run_his(["--config", self.cfg_path, "new-world", "--draw", "--json"], {"HIS_ROLE": "France"})
         self.assertEqual(rc_nwd, 0, err_nwd)
         drawn_leader = json.loads(out_nwd)["drawnExplorations"][0]["leader"]
         rt_nw = bridge_common.load_runtime(self.cfg_path, self.session)
         self.assertEqual((rt_nw.get("pendingNewWorldDraw") or {}).get("explorers", {}).get("Hapsburgs"), drawn_leader)
 
         self.bridge.dice_queue = [[5, 4]]
-        rc_nwr, out_nwr, err_nwr = _run_his(["--config", self.cfg_path, "new-world", "--roll", "--json"], {"HIS_ROLE": "GM"})
+        rc_nwr, out_nwr, err_nwr = _run_his(["--config", self.cfg_path, "new-world", "--roll", "--json"], {"HIS_ROLE": "France"})
         self.assertEqual(rc_nwr, 0, err_nwr)
         self.assertEqual(json.loads(out_nwr)["rolls"][0]["leader"], drawn_leader)
         self.assertIsNone(bridge_common.load_runtime(self.cfg_path, self.session).get("pendingNewWorldDraw"))
 
-        # 3. Barrier cancel/flush GM-only + react auto-detects army leader for Gout!
+        # 3. Barrier cancel/flush: non-owner AI blocked, owner AI (or GM) succeeds + react auto-detects army leader for Gout!
         self.bridge.map_pieces.append(
             {"id": "ldr_fr_auto", "basicName": "Francis I", "name": "Francis I", "location": "Paris", "zone": "", "properties": {"Type": "Army Leader"}}
         )
@@ -4127,13 +4147,99 @@ class TestActionSpaceHardening(unittest.TestCase):
         elig_reqs = [b for _, p, b in self.bridge.requests if p == "/api/reactions/eligible"]
         self.assertTrue(elig_reqs and elig_reqs[-1].get("hasLeader") is True)
 
-        rc_canc_ai, _, err_canc_ai = _run_his(["--config", self.cfg_path, "react", "cancel"], {"HIS_ROLE": "France"})
-        self.assertEqual(rc_canc_ai, 3)
-        self.assertIn("GM-only barrier control", err_canc_ai)
+        rc_canc_other, _, err_canc_other = _run_his(["--config", self.cfg_path, "react", "cancel"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_canc_other, 3)
+        self.assertIn("Barrier ownership guardrail", err_canc_other)
 
-        rc_canc_gm, out_canc_gm, err_canc_gm = _run_his(["--config", self.cfg_path, "react", "cancel"], {"HIS_ROLE": "GM"})
-        self.assertEqual(rc_canc_gm, 0, err_canc_gm)
-        self.assertIn("Cancelled active reaction window", out_canc_gm)
+        rc_canc_own, out_canc_own, err_canc_own = _run_his(["--config", self.cfg_path, "react", "cancel"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_canc_own, 0, err_canc_own)
+        self.assertIn("Cancelled active reaction window", out_canc_own)
+
+    def test_player_ai_self_service_event_overrides(self):
+        self.bridge.map_pieces.extend([
+            {"id": "hap_vie_2", "basicName": "Hapsburg 2", "name": "2 Hapsburg regulars", "location": "Vienna", "zone": "", "properties": {}},
+            {"id": "hex_rome", "basicName": "", "name": "N", "location": "Rome", "properties": {"Status": "5", "Unrest": "N"}},
+        ])
+        self.bridge.religion_pieces = [
+            {
+                "id": "deb_buc",
+                "basicName": "Bucer",
+                "name": "Committed",
+                "location": "Lutheran Committed",
+                "properties": {"DebateVal": "2", "Religion": "Lutheran", "Commitment": "Committed"},
+                "commands": [{"name": "Uncommit"}, {"name": "Burned at the Stake!"}],
+            },
+        ]
+
+        # 1. adjust +N works directly for event unit placement
+        rc_adj, out_adj, err_adj = _run_his(
+            ["--config", self.cfg_path, "adjust", "Milan", "--type", "regular", "--delta", "+2"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_adj, 0, err_adj)
+        self.assertIn("4 -> 6", out_adj)
+
+        # 2. Cross-power march blocked by default, succeeds with --force
+        rc_m_blk, _, _ = _run_his(
+            ["--config", self.cfg_path, "march", "Vienna", "Pressburg", "--units", "2reg", "--power", "Hapsburgs"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_m_blk, 3)
+
+        rc_m_ok, out_m_ok, err_m_ok = _run_his(
+            ["--config", self.cfg_path, "march", "Vienna", "Pressburg", "--units", "2reg", "--power", "Hapsburgs", "--force", "--free"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_m_ok, 0, err_m_ok)
+        self.assertIn("Marched Hapsburgs", out_m_ok)
+
+        # 3. Debater --uncommit / --burn works for Player AIs
+        rc_db, out_db, err_db = _run_his(
+            ["--config", self.cfg_path, "debater", "Bucer", "--burn"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_db, 0, err_db)
+        self.assertIn("Burned at the Stake!", out_db)
+
+        # 4. Jesuit --free (e.g. Society of Jesus) charges 0 CP for Papacy
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Society of Jesus", None, card_mode="event"),
+            ),
+        )
+        rc_js, out_js, err_js = _run_his(
+            ["--config", self.cfg_path, "jesuit", "Rome", "--free", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_js, 0, err_js)
+        self.assertEqual(json.loads(out_js)["cpCost"], 0)
+
+        # 5. Track VP adjustment & >2 card event draw with --force
+        rc_vp, out_vp, err_vp = _run_his(
+            ["--config", self.cfg_path, "track", "piracy", "+1"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_vp, 0, err_vp)
+        self.assertIn("PiracyVP", out_vp)
+
+        rc_dr, out_dr, err_dr = _run_his(
+            ["--config", self.cfg_path, "draw", "3", "--force"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_dr, 0, err_dr)
+        self.assertIn("Drew 3 card(s)", out_dr)
+
+        # 6. `next --force` overrides unplayed-card impulse guardrail when needed
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="France")
+        )
+        rc_nx, out_nx, err_nx = _run_his(
+            ["--config", self.cfg_path, "next", "--force", "--dry-run", "Event resolved via command"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_nx, 0, err_nx)
 
 
 if __name__ == "__main__":
