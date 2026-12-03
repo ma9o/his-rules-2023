@@ -1,5 +1,6 @@
 package vassalbridge.impl;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,10 +66,10 @@ public final class Json {
       sb.append(']');
     } else if (value.getClass().isArray()) {
       sb.append('[');
-      int len = java.lang.reflect.Array.getLength(value);
+      int len = Array.getLength(value);
       for (int i = 0; i < len; i++) {
         if (i > 0) sb.append(',');
-        writeValue(sb, java.lang.reflect.Array.get(value, i));
+        writeValue(sb, Array.get(value, i));
       }
       sb.append(']');
     } else {
@@ -120,6 +121,53 @@ public final class Json {
       throw new IllegalArgumentException("Expected JSON object");
     }
     return (Map<String, Object>) parsed;
+  }
+
+  static String str(Map<String, Object> body, String key) {
+    if (body == null) return null;
+    Object v = body.get(key);
+    return v == null ? null : String.valueOf(v);
+  }
+
+  static int integer(Map<String, Object> body, String key, int def) {
+    if (body == null) return def;
+    Object v = body.get(key);
+    if (v == null) return def;
+    if (v instanceof Number) return ((Number) v).intValue();
+    try {
+      return Integer.parseInt(String.valueOf(v).trim());
+    } catch (NumberFormatException e) {
+      return def;
+    }
+  }
+
+  static boolean bool(Map<String, Object> body, String key, boolean def) {
+    if (body == null) return def;
+    Object v = body.get(key);
+    if (v == null) return def;
+    if (v instanceof Boolean) return (Boolean) v;
+    String s = String.valueOf(v).trim();
+    if ("true".equalsIgnoreCase(s) || "1".equals(s)) return true;
+    if ("false".equalsIgnoreCase(s) || "0".equals(s)) return false;
+    return def;
+  }
+
+  static List<String> readIdList(Map<String, Object> body, String pluralKey, String singularKey) {
+    List<String> ids = new ArrayList<>();
+    if (body == null) return ids;
+    Object rawList = body.get(pluralKey);
+    if (rawList instanceof Iterable<?>) {
+      for (Object o : (Iterable<?>) rawList) {
+        if (o != null && !String.valueOf(o).trim().isEmpty()) {
+          ids.add(String.valueOf(o).trim());
+        }
+      }
+    }
+    String single = str(body, singularKey);
+    if (single != null && !single.trim().isEmpty()) {
+      ids.add(single.trim());
+    }
+    return ids;
   }
 
   private static final class Parser {
