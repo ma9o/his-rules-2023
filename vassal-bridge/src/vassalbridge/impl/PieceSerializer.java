@@ -1,7 +1,6 @@
 package vassalbridge.impl;
 
 import VASSAL.build.GameModule;
-import VASSAL.build.module.Map;
 import VASSAL.counters.BasicPiece;
 import VASSAL.counters.Deck;
 import VASSAL.counters.Decorator;
@@ -28,11 +27,13 @@ import java.awt.Point;
 import java.io.InputStream;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -45,8 +46,8 @@ public final class PieceSerializer {
   private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{InCombiningDiacriticalMarks}+");
   private final ConcurrentHashMap<String, String> svgTextCache = new ConcurrentHashMap<>();
 
-  public java.util.Map<String, Object> serializeMap(
-      Map map, boolean unmask, String locationFilter, String zoneFilter,
+  public Map<String, Object> serializeMap(
+      VASSAL.build.module.Map map, boolean unmask, String locationFilter, String zoneFilter,
       String searchFilter, boolean includeCommands, boolean groupByLocation) {
     Set<String> normLocs = null;
     if (!isBlank(locationFilter)) {
@@ -61,8 +62,8 @@ public final class PieceSerializer {
     String normSearch = isBlank(searchFilter) ? null : normalizeKey(searchFilter);
 
     List<GamePiece> pieces = collectFlatPieces(map, false);
-    List<java.util.Map<String, Object>> piecesOut = new ArrayList<>();
-    java.util.Map<String, List<java.util.Map<String, Object>>> byLocation =
+    List<Map<String, Object>> piecesOut = new ArrayList<>();
+    Map<String, List<Map<String, Object>>> byLocation =
         groupByLocation ? new LinkedHashMap<>() : null;
 
     for (GamePiece p : pieces) {
@@ -77,7 +78,7 @@ public final class PieceSerializer {
         if (!hay.contains(normSearch)) continue;
       }
 
-      java.util.Map<String, Object> pm = serializePiece(p, includeCommands, unmask);
+      Map<String, Object> pm = serializePiece(p, includeCommands, unmask);
       piecesOut.add(pm);
       if (byLocation != null) {
         String bucket = (loc != null && !loc.isEmpty()) ? loc : ((zn != null && !zn.isEmpty()) ? zn : "(unlocated)");
@@ -85,7 +86,7 @@ public final class PieceSerializer {
       }
     }
 
-    java.util.Map<String, Object> out = new LinkedHashMap<>();
+    Map<String, Object> out = new LinkedHashMap<>();
     out.put("pieceCount", piecesOut.size());
     if (byLocation != null) {
       out.put("byLocation", byLocation);
@@ -94,9 +95,9 @@ public final class PieceSerializer {
     return out;
   }
 
-  public java.util.Map<String, Object> serializePiece(GamePiece rawPiece, boolean includeCommands, boolean unmask) {
+  public Map<String, Object> serializePiece(GamePiece rawPiece, boolean includeCommands, boolean unmask) {
     GamePiece p = Decorator.getOutermost(rawPiece);
-    java.util.Map<String, Object> m = new LinkedHashMap<>();
+    Map<String, Object> m = new LinkedHashMap<>();
     m.put("id", p.getId());
     String nameStr = safeName(p, unmask);
     m.put("name", nameStr);
@@ -105,7 +106,7 @@ public final class PieceSerializer {
     String basicName = innermost != null ? innermost.getName() : strProp(p, "BasicName");
     m.put("basicName", basicName);
 
-    Map map = p.getMap();
+    VASSAL.build.module.Map map = p.getMap();
     m.put("map", map != null ? map.getMapName() : null);
     m.put("location", strProp(p, "LocationName"));
     m.put("zone", strProp(p, "CurrentZone"));
@@ -131,7 +132,7 @@ public final class PieceSerializer {
     if (obscuredToMe) m.put("obscuredToMe", true);
     if (obscuredToOthers) m.put("obscuredToOthers", true);
 
-    java.util.Map<String, Object> props = extractPieceProperties(p, unmask);
+    Map<String, Object> props = extractPieceProperties(p, unmask);
     if (!props.isEmpty()) {
       m.put("properties", props);
     }
@@ -241,8 +242,8 @@ public final class PieceSerializer {
     return n != null ? n : "";
   }
 
-  public static java.util.Map<String, Object> extractPieceProperties(GamePiece p, boolean unmask) {
-    java.util.Map<String, Object> props = new LinkedHashMap<>();
+  public static Map<String, Object> extractPieceProperties(GamePiece p, boolean unmask) {
+    Map<String, Object> props = new LinkedHashMap<>();
     GamePiece cur = p;
     while (cur instanceof Decorator) {
       Decorator d = (Decorator) cur;
@@ -286,8 +287,8 @@ public final class PieceSerializer {
     return key.endsWith("Rpt") || "Layer".equals(key) || "InventoryOrder".equals(key);
   }
 
-  public static List<java.util.Map<String, Object>> extractKeyCommands(GamePiece p) {
-    List<java.util.Map<String, Object>> out = new ArrayList<>();
+  public static List<Map<String, Object>> extractKeyCommands(GamePiece p) {
+    List<Map<String, Object>> out = new ArrayList<>();
     Object raw = p.getProperty(Properties.KEY_COMMANDS);
     if (!(raw instanceof KeyCommand[])) return out;
     KeyCommand[] cmds = (KeyCommand[]) raw;
@@ -304,7 +305,7 @@ public final class PieceSerializer {
       String dedup = name + "|" + (namedKey != null ? namedKey : String.valueOf(ks));
       if (!seen.add(dedup)) continue;
 
-      java.util.Map<String, Object> m = new LinkedHashMap<>();
+      Map<String, Object> m = new LinkedHashMap<>();
       m.put("name", name);
       if (namedKey != null) m.put("namedKey", namedKey);
       if (ks != null) m.put("keyStroke", ks.toString());
@@ -348,7 +349,7 @@ public final class PieceSerializer {
     return keyMatch;
   }
 
-  public static List<GamePiece> collectFlatPieces(Map map, boolean includeDecks) {
+  public static List<GamePiece> collectFlatPieces(VASSAL.build.module.Map map, boolean includeDecks) {
     List<GamePiece> out = new ArrayList<>();
     // Use getAllPieces() so GUI visual layer toggles (e.g. "Hide played home cards" or
     // "Religious Control view") never hide live game pieces from the bridge API.
@@ -381,7 +382,7 @@ public final class PieceSerializer {
     return Boolean.TRUE.equals(p.getProperty(Properties.NON_MOVABLE));
   }
 
-  public static List<GamePiece> collectHandPieces(Map handMap) {
+  public static List<GamePiece> collectHandPieces(VASSAL.build.module.Map handMap) {
     List<GamePiece> raw = collectFlatPieces(handMap, false);
     List<GamePiece> out = new ArrayList<>(raw.size());
     for (GamePiece p : raw) {
@@ -406,5 +407,13 @@ public final class PieceSerializer {
     String decomposed = Normalizer.normalize(s, Normalizer.Form.NFD);
     String stripped = COMBINING_MARKS.matcher(decomposed).replaceAll("");
     return stripped.trim().toLowerCase(Locale.ROOT);
+  }
+
+  static boolean containsIgnoreCase(Collection<String> list, String needle) {
+    if (needle == null) return false;
+    for (String s : list) {
+      if (needle.equalsIgnoreCase(s)) return true;
+    }
+    return false;
   }
 }
