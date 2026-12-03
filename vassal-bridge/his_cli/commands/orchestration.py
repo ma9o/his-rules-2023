@@ -22,6 +22,8 @@ from his_cli.domain import (
     resolve_space_name,
 )
 from his_cli.infra import (
+    BATON_CUE_TAIL_RE,
+    DEFAULT_BATON_RECAP_LIMIT,
     DEFAULT_MEMORY_DIR,
     DEFAULT_URL,
     MAJOR_POWERS,
@@ -36,10 +38,12 @@ from his_cli.infra import (
     find_live_barrier_by_kind,
     flush_all_pane_queues,
     format_barrier_summary,
+    format_baton_recap,
     format_duration,
     get_pane_command,
     get_pane_id,
     get_pane_option,
+    get_recent_baton_history,
     gm_queue_has_items,
     gm_queue_path_for,
     http_request_status,
@@ -55,6 +59,7 @@ from his_cli.infra import (
     post_act_silent,
     prune_expired_barriers,
     record_barrier_reply,
+    record_baton_entry,
     redact_barrier_for_json,
     repo_root,
     reset_impulse_ledger,
@@ -696,6 +701,7 @@ def init_session(
                 "consecutivePasses": 0,
                 "phase": "action",
                 "impulsePassers": [],
+                "batonHistory": [],
                 "watchRules": {},
                 "barriers": {},
             },
@@ -1583,8 +1589,7 @@ def cmd_diplomacy(args: argparse.Namespace, ctx: CliContext) -> int:
             runtime["diplomacyDone"] = []
             runtime["diplomacyWarned60"] = False
             if is_open:
-                runtime["phase"] = "diplomacy"
-                set_active_power(runtime, None)
+                transition_runtime_phase(runtime, "diplomacy")
                 duration = (
                     max(0.0, float(args.seconds))
                     if args.seconds is not None
@@ -2002,6 +2007,7 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
             human_power=human_power,
             hand_counts=hand_counts,
             skip_empty=not bool(args.no_skip_empty),
+            summary=summary or None,
         )
         if not args.dry_run:
             save_runtime_atomic(path, runtime)
@@ -2009,6 +2015,9 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     next_power = baton["nextPower"]
     phase_ended = baton["phaseEnded"]
     skipped = baton["skipped"]
+    clean_sum = baton["summary"]
+    recent = baton.get("recentHistory") or []
+    recap_inline = format_baton_recap(recent, current_phase=phase) if len(recent) > 1 else ""
     skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
 
     if skipped and not args.dry_run:
@@ -2016,10 +2025,16 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if phase_ended:
         if phase == "action":
-            gm_msg = f"[DONE] {from_role}: {summary or 'PASS'}{skip_note} — 6 consecutive passes! Action Phase ends."
+            if recap_inline:
+                gm_msg = f"[DONE] {from_role}{skip_note} — 6 consecutive passes! Action Phase ends. || Recent impulses ({len(recent)}): {recap_inline}"
+            else:
+                gm_msg = f"[DONE] {from_role}: {clean_sum}{skip_note} — 6 consecutive passes! Action Phase ends."
             done_print = f"Action Phase ended (6 consecutive passes){skip_note} — GM notified."
         else:
-            gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'} — {phase.upper()} round complete."
+            if recap_inline:
+                gm_msg = f"[DONE] {from_role} — {phase.upper()} round complete. || Recent impulses ({len(recent)}): {recap_inline}"
+            else:
+                gm_msg = f"[DONE] {from_role}: {clean_sum} — {phase.upper()} round complete."
             done_print = f"{phase.upper()} complete — GM notified."
         if "GM" in panes:
             deliver_tmux([("GM", panes["GM"], gm_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
@@ -2027,35 +2042,45 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     if next_power == human_power or not next_power or next_power not in panes:
+        next_lbl = human_power or next_power
         if phase == "action":
-            gm_msg = f"[DONE] {from_role}: {summary or 'impulse complete'}{skip_note}. Next: {human_power or next_power} (Human)."
-            human_print = f"Handed back to GM for {human_power or next_power}{skip_note}."
+            if recap_inline:
+                gm_msg = f"[DONE] {from_role} -> Next: {next_lbl} (Human){skip_note}. || Recent impulses ({len(recent)}): {recap_inline}"
+            else:
+                gm_msg = f"[DONE] {from_role}: {clean_sum}{skip_note}. Next: {next_lbl} (Human)."
+            human_print = f"Handed back to GM for {next_lbl}{skip_note}."
         else:
-            gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'}. Next ({phase}): {human_power or next_power} (Human)."
-            human_print = f"Handed back to GM for {human_power or next_power} ({phase})."
+            if recap_inline:
+                gm_msg = f"[DONE] {from_role} -> Next ({phase}): {next_lbl} (Human). || Recent impulses ({len(recent)}): {recap_inline}"
+            else:
+                gm_msg = f"[DONE] {from_role}: {clean_sum}. Next ({phase}): {next_lbl} (Human)."
+            human_print = f"Handed back to GM for {next_lbl} ({phase})."
         if "GM" in panes:
             deliver_tmux([("GM", panes["GM"], gm_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
         print(human_print)
         return 0
 
     if phase == "spring":
-        chat_line = f"@{next_power} {summary or (from_role + ' done.')} Your Spring Deployment!"
+        chat_line = f"@{next_power} {clean_sum} Your Spring Deployment!"
         ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
     elif phase == "dow":
-        chat_line = f"@{next_power} {summary or (from_role + ' done.')} Your Declarations of War!"
+        chat_line = f"@{next_power} {clean_sum} Your Declarations of War!"
         ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
     else:
-        chat_line = f"@{next_power} {summary or (from_role + ' impulse complete.')}{skip_note} Your impulse!"
+        chat_line = f"@{next_power} {clean_sum}{skip_note} Your impulse!"
         ok_prefix = f"Baton passed -> @{next_power}{skip_note}"
 
     if args.dry_run:
         print(f"[DRY-RUN] VASSAL chat ({from_role}): {chat_line}")
+        if recap_inline:
+            print(f"[DRY-RUN] Baton recap for {next_power} ({len(recent)}): {recap_inline}")
         return 0
     code, resp = http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_line})
     if code != 200 or not resp.get("ok"):
         print(f"ERROR: Failed posting VASSAL baton chat: {resp}", file=sys.stderr)
         return 1
-    print(f"{ok_prefix} (logSeq=#{resp.get('logSeq', '?')})")
+    recap_note = f", recap: {len(recent)} impulse(s)" if len(recent) > 1 else ""
+    print(f"{ok_prefix} (logSeq=#{resp.get('logSeq', '?')}{recap_note})")
     return 0
 
 
@@ -2186,12 +2211,60 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         else "SECRET DIPLO"
     )
 
+    is_gm_single_ai = (
+        from_role == "GM"
+        and len(recipient_roles) == 1
+        and recipient_roles[0] in MAJOR_POWERS
+        and recipient_roles[0] in panes
+    )
+    gm_cue_phase: Optional[str] = None
+    gm_is_resume = False
+    if is_gm_single_ai:
+        mlow = message.lower()
+        is_explicit_resume = any(
+            k in mlow for k in ("finish your impulse", "resume your impulse", "continue your impulse")
+        )
+        if not is_explicit_resume and any(
+            k in mlow for k in ("your impulse", "your spring deployment", "your declarations of war", "action phase")
+        ):
+            gm_cue_phase = (
+                "spring"
+                if "spring deployment" in mlow
+                else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
+            )
+        elif is_explicit_resume or any(
+            k in mlow
+            for k in (
+                "proceed",
+                "all clear",
+                "cleared",
+                "continue",
+                "resume",
+                "no interception",
+                "declines to",
+                "passes",
+                "retreats to",
+                "retreated to",
+            )
+        ):
+            gm_is_resume = True
+
+    gm_prior_suffix = ""
+    if gm_cue_phase:
+        prior = get_recent_baton_history(
+            runtime,
+            for_power=recipient_roles[0],
+            limit=DEFAULT_BATON_RECAP_LIMIT,
+        )
+        if prior:
+            gm_prior_suffix = f" || Prior impulses ({len(prior)}): {format_baton_recap(prior, current_phase=gm_cue_phase)}"
+
     deliveries: List[Tuple[str, str, str]] = []
     for role in recipient_roles:
         if role in panes:
             target = panes[role]
             if from_role == "GM":
-                payload = f"[GM] {message}"
+                payload = f"[GM] {message}{gm_prior_suffix}"
             elif role == "GM":
                 payload = f"[FROM {from_role}] {message}"
             else:
@@ -2240,40 +2313,59 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         except Exception:
             pass
 
-    # Track active power when GM cues a single AI power to start or resume its impulse / phase turn
-    if not args.dry_run and from_role == "GM" and len(recipient_roles) == 1 and recipient_roles[0] in MAJOR_POWERS:
-        mlow = message.lower()
+    # Track active power (and any unrecorded Human turn summary) when GM cues or resumes a single AI power
+    if not args.dry_run and is_gm_single_ai:
         target_p = recipient_roles[0]
-        if any(k in mlow for k in ("your impulse", "your spring deployment", "your declarations of war", "action phase")):
-            cue_phase = (
-                "spring"
-                if "spring deployment" in mlow
-                else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
-            )
+        if gm_cue_phase:
             try:
                 with runtime_lock(path):
                     fresh_rt = load_runtime(path, session)
+                    prev_p = fresh_rt.get("activePower")
+                    if not prev_p:
+                        imp_p = (fresh_rt.get("impulse") or {}).get("power")
+                        if imp_p and imp_p == human_power:
+                            prev_p = imp_p
+                    if (
+                        prev_p
+                        and prev_p in MAJOR_POWERS
+                        and prev_p != target_p
+                        and str(fresh_rt.get("phase") or "action").strip().lower() == gm_cue_phase
+                    ):
+                        stripped_prev = BATON_CUE_TAIL_RE.sub("", message).strip()
+                        stripped_prev = re.sub(r"[\s—–-]+$", "", stripped_prev).strip()
+                        hist_now = fresh_rt.get("batonHistory") or []
+                        active_since = float(fresh_rt.get("activeSince") or 0.0)
+                        already_recorded = bool(
+                            hist_now
+                            and hist_now[-1].get("power") == prev_p
+                            and hist_now[-1].get("phase") == gm_cue_phase
+                            and float(hist_now[-1].get("ts") or 0.0) >= active_since
+                        )
+                        if stripped_prev and not already_recorded:
+                            prev_passed = bool(
+                                re.search(r"\bpass(?:ed|es)?\b", stripped_prev, re.IGNORECASE)
+                            ) and not bool(
+                                re.search(
+                                    r"\b(?:played|plays|marched|built|assaulted|reformed|sailed|deployed|moved|captured)\b",
+                                    stripped_prev,
+                                    re.IGNORECASE,
+                                )
+                            )
+                            record_baton_entry(
+                                fresh_rt,
+                                power=prev_p,
+                                phase=gm_cue_phase,
+                                summary=stripped_prev,
+                                passed=prev_passed,
+                                auto_skipped=False,
+                                impulse=fresh_rt.get("impulse"),
+                            )
                     reset_impulse_ledger(fresh_rt, active_power=target_p)
-                    fresh_rt["phase"] = cue_phase
+                    fresh_rt["phase"] = gm_cue_phase
                     save_runtime_atomic(path, fresh_rt)
             except Exception:
                 pass
-        elif any(
-            k in mlow
-            for k in (
-                "proceed",
-                "all clear",
-                "cleared",
-                "continue",
-                "finish your impulse",
-                "resume",
-                "no interception",
-                "declines to",
-                "passes",
-                "retreats to",
-                "retreated to",
-            )
-        ):
+        elif gm_is_resume:
             try:
                 with runtime_lock(path):
                     fresh_rt = load_runtime(path, session)

@@ -32,6 +32,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from his_cli.infra import (
+    DEFAULT_BATON_RECAP_LIMIT,
     DEFAULT_URL,
     MAJOR_POWERS,
     BridgeConnectionError,
@@ -43,7 +44,9 @@ from his_cli.infra import (
     extract_pane_prompt_draft,
     fetch_hand_counts,
     flush_all_pane_queues,
+    format_baton_recap,
     format_duration,
+    get_recent_baton_history,
     gm_queue_path_for,
     http_get_json,
     http_request_status,
@@ -51,6 +54,7 @@ from his_cli.infra import (
     load_runtime,
     load_session,
     load_session_optional,
+    norm_key,
     normalize_role,
     pane_queue_has_items,
     parse_pane_spec,
@@ -77,6 +81,18 @@ SILENT_CHAT_PREFIX_RE = re.compile(r"^\[(?:act|action|info|log|silent)\b[^\]]*\]
 
 # Human quick commands in VASSAL Chatter (routed to GM, with optional fast-path baton handoff on /done & /pass)
 HUMAN_QUICK_CMD_RE = re.compile(r"^/(done|pass|pass-impulse|pause)(?:\s+(.*))?$", re.IGNORECASE)
+
+# Trailing baton handoff cue emitted by `./his next` and `/done` fast-pass
+BATON_CUE_RE = re.compile(
+    r"\bYour\s+(?:impulse|Spring\s+Deployment|Declarations?\s+of\s+War)\s*[!.?]*$",
+    re.IGNORECASE,
+)
+
+# System/save noise ignored when auto-summarizing bare Human `/done` from VASSAL engine lines
+ENGINE_NOISE_RE = re.compile(
+    r"^(?:-\s*(?:Saving game|Game Saved|Loading game)|\*+\s*HTTP Bridge)",
+    re.IGNORECASE,
+)
 
 # Unsubmitted message prefixes our own harness sends to AI panes (for dropped-Enter recovery)
 HARNESS_MSG_PREFIXES: Tuple[str, ...] = (
@@ -201,11 +217,92 @@ def resolve_sender(raw_sender: str, cfg: WatcherConfig) -> Tuple[Optional[str], 
     return None, True, raw_sender
 
 
+def _summarize_engine_lines(lines: Optional[List[str]], max_chars: int = 240) -> str:
+    """Build a compact 1-line fallback summary from recent VASSAL engine lines for bare `/done`."""
+    if not lines:
+        return ""
+    cleaned: List[str] = []
+    for raw in lines:
+        txt = sanitize_single_line(raw)
+        if not txt or ENGINE_NOISE_RE.match(txt):
+            continue
+        txt = re.sub(r"^(?:[*•-]+\s*)+", "", txt).strip()
+        if not txt:
+            continue
+        if cleaned and cleaned[-1] == txt:
+            continue
+        cleaned.append(txt)
+    if not cleaned:
+        return ""
+    joined = "; ".join(cleaned[-5:])
+    if len(joined) > max_chars:
+        cut = joined[: max_chars - 3]
+        if " " in cut and cut.rfind(" ") >= max_chars // 2:
+            cut = cut[: cut.rfind(" ")]
+        joined = cut.rstrip(" ,;:-") + "..."
+    return joined
+
+
+def _enrich_baton_chat_delivery(
+    seq: int,
+    sender_role: Optional[str],
+    sender_label: str,
+    message: str,
+    next_power: str,
+    config_path: Optional[str],
+) -> Optional[str]:
+    """
+    When routing a baton handoff (`@NextPower ... Your impulse/Spring Deployment/Declarations of War!`),
+    attach the accumulated chronological recap of up to 5 preceding impulses from `.his-runtime.json`
+    so the waking power gets full context without O(N^2) duplication in VASSAL Chatter.
+    """
+    if not config_path or not os.path.isfile(config_path):
+        return None
+    try:
+        session = load_session(config_path)
+        rt = load_runtime(config_path, session)
+    except Exception:
+        return None
+
+    recent = get_recent_baton_history(
+        rt,
+        for_power=next_power,
+        limit=DEFAULT_BATON_RECAP_LIMIT,
+    )
+    if not recent:
+        return None
+
+    last_real = next((e for e in reversed(recent) if not e.get("autoSkipped")), None)
+    same_sender = last_real is not None and last_real.get("power") == sender_role
+    same_content = False
+    if same_sender and last_real is not None:
+        last_sum_norm = norm_key(str(last_real.get("summary") or ""))
+        msg_norm = norm_key(message)
+        same_content = (
+            (bool(last_sum_norm) and last_sum_norm in msg_norm)
+            or (bool(last_real.get("passed")) and "pass" in msg_norm)
+        )
+
+    recap = format_baton_recap(recent, current_phase=rt.get("phase"))
+    if same_content:
+        if len(recent) <= 1:
+            return None
+        cue_m = BATON_CUE_RE.search(message.strip())
+        cue_tail = cue_m.group(0).strip() if cue_m else "Your impulse!"
+        return (
+            f"[VASSAL CHAT #{seq}] <{sender_label}> - @{next_power} {cue_tail} "
+            f"|| Recent impulses ({len(recent)}): {recap}"
+        )
+
+    return f"[VASSAL CHAT #{seq}] <{sender_label}> - {message} || Prior impulses ({len(recent)}): {recap}"
+
+
 def _fast_handoff_human_turn(
     cmd_word: str,
     extra: str,
     cfg: WatcherConfig,
     config_path: Optional[str],
+    recent_engine_lines: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], Optional[str], bool]:
     """
     Fast-path baton handoff when the Human types `/done [summary]` or `/pass [summary]` in VASSAL chat.
@@ -222,6 +319,11 @@ def _fast_handoff_human_turn(
 
     passed = (cmd_word == "pass")
     clean_extra = sanitize_single_line(extra)
+    fallback_summary = (
+        clean_extra
+        or ("PASS" if passed else _summarize_engine_lines(recent_engine_lines))
+        or None
+    )
 
     try:
         with runtime_lock(config_path):
@@ -242,6 +344,7 @@ def _fast_handoff_human_turn(
                 human_power=human_p,
                 hand_counts=hand_counts,
                 skip_empty=True,
+                summary=fallback_summary,
             )
             if not cfg.dry_run:
                 save_runtime_atomic(config_path, rt)
@@ -265,7 +368,7 @@ def _fast_handoff_human_turn(
         "Your Spring Deployment!" if phase == "spring"
         else ("Your Declarations of War!" if phase == "dow" else "Your impulse!")
     )
-    act_txt = clean_extra or ("passed." if passed else f"{human_p} completed {phase}.")
+    act_txt = outcome.get("summary") or clean_extra or ("PASS" if passed else f"{human_p} completed {phase}.")
     chat_msg = f"@{next_power} {act_txt}{skip_note} {cue_tail}"
     if not cfg.dry_run:
         try:
@@ -298,7 +401,9 @@ def route_chat(
             if recent_engine_lines:
                 snippet = " | ".join(sanitize_single_line(x) for x in recent_engine_lines[-8:])
                 log_tail = f" | Recent VASSAL log: {snippet}"
-            next_ai, note, did_fast = _fast_handoff_human_turn(cmd_word, extra, cfg, config_path)
+            next_ai, note, did_fast = _fast_handoff_human_turn(
+                cmd_word, extra, cfg, config_path, recent_engine_lines=recent_engine_lines
+            )
             if did_fast and next_ai:
                 extra_note = f" [{note}]" if note else ""
                 formatted = (
@@ -347,6 +452,18 @@ def route_chat(
 
     target_panes = [(r, cfg.panes[r]) for r in recipient_roles if r in cfg.panes]
     formatted = f"[VASSAL CHAT #{seq}] <{sender_label}> - {message}"
+    if (
+        len(target_panes) == 1
+        and len(leading_roles) == 1
+        and target_panes[0][0] in leading_roles
+        and target_panes[0][0] != "GM"
+        and BATON_CUE_RE.search(stripped)
+    ):
+        enriched = _enrich_baton_chat_delivery(
+            seq, sender_role, sender_label, message, target_panes[0][0], config_path
+        )
+        if enriched:
+            formatted = enriched
     return target_panes, formatted
 
 
@@ -997,7 +1114,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 target_panes, formatted = route_chat(
                     seq, raw_sender, message, cfg, list(recent_engine_lines), config_path=config_path
                 )
-                if formatted.startswith("[HUMAN /"):
+                if formatted.startswith("[HUMAN /") or BATON_CUE_RE.search(message.strip()):
                     recent_engine_lines.clear()
                 if not target_panes:
                     if cfg.verbose:

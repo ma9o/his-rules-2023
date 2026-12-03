@@ -51,9 +51,12 @@ from his_cli.domain import (
     validate_refo_posthoc,
 )
 from his_cli.infra import (
+    DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
     cursor_path_for,
     default_impulse_ledger,
+    format_baton_recap,
+    get_recent_baton_history,
     http_get_json,
     http_post_json,
     load_runtime,
@@ -630,6 +633,12 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             "newWorld": nw,
         }
 
+    recent_impulses = (
+        get_recent_baton_history(rt, for_power=target_power, limit=DEFAULT_BATON_RECAP_LIMIT)
+        if rt is not None
+        else []
+    )
+
     if ctx.as_json:
         out: Dict[str, Any] = {
             "state": state,
@@ -638,6 +647,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             "logTotalNew": total_new,
             "logOmitted": omitted_local,
             "logEntries": shown_entries,
+            "recentImpulses": recent_impulses,
         }
         if all_forces is not None:
             out["allForces"] = all_forces
@@ -661,6 +671,11 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if alerts:
         print("Alerts:    " + " | ".join(alerts))
+
+    if not compact and recent_impulses:
+        cur_phase = rt.get("phase") if isinstance(rt, dict) else None
+        print(f"\n=== Recent Impulses ({len(recent_impulses)}) ===")
+        print(format_baton_recap(recent_impulses, current_phase=cur_phase, inline=False))
 
     if omitted_any:
         omitted_cnt = omitted_local if omitted_local > 0 else max(0, first_shown_seq - (since + 1))

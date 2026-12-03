@@ -24,6 +24,7 @@ from his_cli.domain import (
 from his_cli.infra import (
     MAJOR_POWERS,
     auto_checkpoint_save,
+    clear_baton_history,
     http_get_json,
     http_post_json,
     norm_key,
@@ -1234,6 +1235,7 @@ def cmd_load(args: argparse.Namespace, ctx: CliContext) -> int:
     if args.side:
         payload["side"] = normalize_role(args.side) or args.side
     resp = http_post_json(ctx.base_url, "/api/game/load", payload)
+    update_impulse_runtime(ctx.session_path, ctx.session, clear_baton_history)
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
         return 0
