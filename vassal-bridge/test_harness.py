@@ -348,6 +348,18 @@ class MockBridgeServer:
                     self._send(200, {"ok": True, "undone": body.get("count", 1), "logSeq": 101})
                 elif parsed.path == "/api/dice/roll":
                     self._send(200, {"ok": True, "newLogLines": ["** France rolls 2 d6: 6, 4"], "logSeq": 102})
+                elif parsed.path == "/api/map/sort-stacks":
+                    spaces = list(body.get("spaces") or [])
+                    snap = bool(body.get("snap", True))
+                    self._send(200, {
+                        "ok": True,
+                        "map": body.get("map", "Map"),
+                        "sortedStacks": len(spaces) or 2,
+                        "movedPieces": 5 if snap else 3,
+                        "consolidatedStacks": 1 if snap else 0,
+                        "spaces": spaces or ["Milan", "Paris"],
+                        "dryRun": bool(body.get("dryRun", False)),
+                    })
                 else:
                     self._send(200, {"ok": True, "logSeq": 103, "newLogLines": [f"* OK {parsed.path}"]})
 
@@ -2216,6 +2228,48 @@ class TestPyCliRefactorRegression(unittest.TestCase):
         self.assertEqual(set(boot_sess["panes"].keys()), {"GM", "Ottoman", "England", "France", "Papacy", "Protestant"})
         boot_rt = bridge_common.load_runtime(boot_cfg, boot_sess)
         self.assertEqual((boot_rt.get("barriers") or {}).get("GM", {}).get("label"), "Turn 1 ready")
+
+    def test_sort_stacks_aliases_flags_and_json(self):
+        # 1. Power AI can call `./his sort-stacks` on default Map (not blocked by GM_ONLY_COMMANDS)
+        rc1, out1, err1 = _run_his(
+            ["--config", self.cfg_path, "sort-stacks"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn("Sorted 2 stack(s) on 'Map'", out1)
+        self.assertIn("consolidated=1, moved=5", out1)
+        self.assertNotIn("[DRY-RUN]", out1)
+        reqs1 = [b for m, p, b in self.bridge.requests if m == "POST" and p == "/api/map/sort-stacks"]
+        self.assertEqual(len(reqs1), 1)
+        self.assertEqual(reqs1[0], {"map": "Map", "snap": True, "dryRun": False, "actor": "France"})
+
+        # 2. `./his tidy Besancon,Paris Milan --dry-run --no-snap` resolves canonical names & flags
+        rc2, out2, err2 = _run_his(
+            ["--config", self.cfg_path, "tidy", "Besancon,Paris", "Milan", "--dry-run", "--no-snap"],
+            env_extra={"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertTrue(out2.startswith("[DRY-RUN] Sorted 3 stack(s) on 'Map'"))
+        self.assertIn("Besançon, Paris, Milan", out2)
+        reqs2 = [b for m, p, b in self.bridge.requests if m == "POST" and p == "/api/map/sort-stacks"]
+        self.assertEqual(reqs2[-1], {
+            "map": "Map",
+            "snap": False,
+            "dryRun": True,
+            "actor": "GM",
+            "spaces": ["Besançon", "Paris", "Milan"],
+        })
+
+        # 3. `--json` + `sort` alias + sea zone resolution + custom fallback
+        rc3, out3, err3 = _run_his(
+            ["--config", self.cfg_path, "--json", "sort", "Ionian Sea", "--map", "Map"],
+            env_extra={"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc3, 0, err3)
+        data3 = json.loads(out3)
+        self.assertTrue(data3["ok"])
+        self.assertEqual(data3["spaces"], ["Ionian Sea"])
+        self.assertEqual(data3["sortedStacks"], 1)
 
 
 if __name__ == "__main__":

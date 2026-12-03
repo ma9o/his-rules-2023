@@ -10,7 +10,8 @@ by modular command handlers under `his_cli/commands/`:
                    vp-audit, winter-check, audit-cards
   - Actions:       play, march, sail, battle, assault, piracy, adjust/recruit,
                    capture-key, flip, command, move, spawn, delete, prop, roll,
-                   chat, button, diplo-mark, activate-minor, draw, track, debate
+                   chat, button, diplo-mark, activate-minor, draw, track, debate,
+                   sort-stacks/tidy/sort
   - GM tools:      deal, deal-turn, transfer-random, purge-diplomacy, deck,
                    winter-cleanup, new-world, turn, turn-advance, undo, save, load
   - Orchestration: session, init, tag, bootstrap, send, diplomacy, poll, react,

@@ -160,6 +160,7 @@ python3 vassal-bridge/chat_watcher.py
 ./his prop StPetersCP 3                         # Set a GlobalProperty
 ./his roll England:5 GM:4 --label "Edinburgh"   # Native VASSAL dice roll w/ 5-6 hits & highest die
 ./his chat "Public table talk"                  # Post to VASSAL Chatter
+./his sort-stacks [spaces...] [--no-snap]        # Tidy mixed map stacks cleanly bottom-to-top (alias: tidy)
 ```
 
 #### Multi-Agent Coordination (`--from` auto-detected)

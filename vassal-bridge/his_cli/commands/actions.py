@@ -1454,6 +1454,53 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
+def cmd_sort_stacks(args: argparse.Namespace, ctx: CliContext) -> int:
+    """Sort and consolidate mixed map stacks cleanly bottom-to-top via `POST /api/map/sort-stacks`."""
+    map_name = (args.map or "Map").strip() or "Map"
+    raw_spaces = split_csv_args(args.spaces)
+    spaces: List[str] = []
+    if raw_spaces:
+        if norm_key(map_name) == "map":
+            map_json = load_map_json()
+            space_idx, sea_idx = build_space_lookup(map_json)
+            for tok in raw_spaces:
+                sp_name, sea_name = resolve_space_name(tok, space_idx, sea_idx)
+                resolved = sp_name or sea_name or tok
+                if resolved not in spaces:
+                    spaces.append(resolved)
+        else:
+            for tok in raw_spaces:
+                if tok not in spaces:
+                    spaces.append(tok)
+
+    actor = resolve_actor(args, ctx)
+    payload: Dict[str, Any] = {
+        "map": map_name,
+        "snap": not bool(args.no_snap),
+        "dryRun": bool(args.dry_run),
+        "actor": actor,
+    }
+    if spaces:
+        payload["spaces"] = spaces
+
+    res = http_post_json(ctx.base_url, "/api/map/sort-stacks", payload)
+    if ctx.as_json:
+        print(json.dumps(res, indent=2))
+        return 0
+
+    prefix = "[DRY-RUN] " if (bool(args.dry_run) or res.get("dryRun")) else ""
+    sorted_cnt = int(res.get("sortedStacks") or 0)
+    consolidated_cnt = int(res.get("consolidatedStacks") or 0)
+    moved_cnt = int(res.get("movedPieces") or 0)
+    affected = list(res.get("spaces") or [])
+    sp_summary = ", ".join(str(s) for s in affected) if affected else "(none)"
+    print(
+        f"{prefix}Sorted {sorted_cnt} stack(s) on '{res.get('map', map_name)}' "
+        f"(consolidated={consolidated_cnt}, moved={moved_cnt}): {sp_summary}"
+    )
+    return 0
+
+
 # ==================== Subparser Registration ====================
 
 def register_action_subcommands(add_sub: SubparserAdder) -> None:
@@ -1646,3 +1693,11 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_dbt.add_argument("--apply", action="store_true", help="Also execute 'Burned at the Stake!' / 'Disgraced!' if margin > loser value")
     p_dbt.add_argument("--dry-run", action="store_true", help="Preview without rolling or committing")
     p_dbt.set_defaults(func=cmd_debate)
+
+    p_sort = add_sub("sort-stacks", aliases=["tidy", "sort"], help="Sort and consolidate mixed map stacks cleanly bottom-to-top.")
+    p_sort.add_argument("spaces", nargs="*", help="Optional space/sea names (space- or comma-separated; omit to sort all)")
+    p_sort.add_argument("--map", default="Map", help="Target map name (default: Map)")
+    p_sort.add_argument("--no-snap", action="store_true", help="Do not snap/consolidate nearby pieces onto region center before sorting")
+    p_sort.add_argument("--dry-run", action="store_true", help="Preview stack sorting without mutating VASSAL")
+    p_sort.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_sort.set_defaults(func=cmd_sort_stacks)
