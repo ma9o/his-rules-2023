@@ -53,6 +53,7 @@ from bridge_common import (
     record_impulse_card,
     repo_root,
     split_csv_args,
+    transition_runtime_phase,
     update_impulse_runtime,
 )
 from board import (
@@ -2208,7 +2209,10 @@ def cmd_debate(args: argparse.Namespace, base_url: str, viewer: str, session: di
 
 def cmd_winter_check(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
     map_json = load_map_json()
-    live_map = http_get_json(base_url, "/api/map", {"name": "Map", "viewer": viewer})
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    gp = state.get("globalProperties") or {}
+    sl_active = str(gp.get("SLeague") or "no").strip().lower() not in ("", "no", "false", "0", "none")
     decoded, sea_pieces = decode_spaces(live_map, map_json)
     diplo = DiplomacyState.from_map(live_map)
 
@@ -2233,12 +2237,20 @@ def cmd_winter_check(args: argparse.Namespace, base_url: str, viewer: str, _sess
             if not sp["capital"] and total > 4:
                 violations.append(f"OVERSTACK {sp_name} [{sp['controller']}]: {total} > 4 unit(s) ({u_desc}) in non-capital fort")
             ctrl_allies = diplo.allies_of(sp["controller"])
-            non_friendly = [k for k in owners if k not in ctrl_allies and diplo.major_controller(k) not in ctrl_allies]
+            non_friendly = []
+            for k in owners:
+                if k in ctrl_allies or diplo.major_controller(k) in ctrl_allies:
+                    continue
+                # Rule 21.6: Prior to the Schmalkaldic League, Protestant Electorate regulars
+                # legally garrison Protestant-religion Electorates despite Hapsburg political control.
+                if (not sl_active) and k == "Protestant" and sp["electorate"] and sp["religion"] == "Protestant":
+                    continue
+                non_friendly.append(k)
             if non_friendly:
                 violations.append(f"HOSTILE OCCUPANTS {sp_name} [ctrl={sp['controller']}]: enemy units ({u_desc}) must withdraw")
 
     if args.json:
-        print(json.dumps({"ok": len(violations) == 0, "violations": violations}, indent=2))
+        print(json.dumps({"ok": len(violations) == 0, "sLeagueActive": sl_active, "violations": violations}, indent=2))
         return 0
     if not violations:
         print("Winter 19.3 Check: CLEAN — 0 sea units, 0 unfortified stacks, 0 overstacks, 0 active sieges.")
@@ -2249,7 +2261,7 @@ def cmd_winter_check(args: argparse.Namespace, base_url: str, viewer: str, _sess
     return 0
 
 
-def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, sp: Optional[str]) -> int:
+def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, session_path: Optional[str]) -> int:
     map_json = load_map_json()
     state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Land/Naval Units"})
     live_map = state["maps"]["Map"]
@@ -2288,9 +2300,9 @@ def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _se
             continue
         adj = str(pmeta["adjective"]).lower()
         for cap in caps:
-            sp = decoded.get(cap)
-            if not sp or sp["controller"] != power:
-                cap_skips.append(f"{cap} (controlled by {sp['controller'] if sp else '?'})")
+            cap_sp = decoded.get(cap)
+            if not cap_sp or cap_sp["controller"] != power:
+                cap_skips.append(f"{cap} (controlled by {cap_sp['controller'] if cap_sp else '?'})")
                 continue
             found_id = find_pool_reg(adj, 1)
             if found_id:
@@ -2298,7 +2310,7 @@ def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _se
                 cap_adds.append((power, cap, found_id, None))
                 continue
             cap_1reg = next(
-                (u["id"] for u in sp["landUnits"] if u["owner"] == power and "regular" in u["kind"] and u["count"] == 1),
+                (u["id"] for u in cap_sp["landUnits"] if u["owner"] == power and "regular" in u["kind"] and u["count"] == 1),
                 None,
             )
             pool_2reg = find_pool_reg(adj, 2) if cap_1reg else None
@@ -2322,7 +2334,7 @@ def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _se
 
     if not getattr(args, "no_checkpoint", False):
         cur_turn = (state.get("turn") or {}).get("turn", "x")
-        auto_checkpoint_save(base_url, f"t{cur_turn}-pre-winter-cleanup", sp)
+        auto_checkpoint_save(base_url, f"t{cur_turn}-pre-winter-cleanup", session_path)
 
     del_ids = [p["id"] for p in major_allies + piracy_markers]
     if del_ids:
@@ -2332,6 +2344,8 @@ def cmd_winter_cleanup(args: argparse.Namespace, base_url: str, viewer: str, _se
         if swap_out:
             http_post_json(base_url, "/api/pieces/move", {"pieceId": swap_out, "map": "Land/Naval Units", "x": 200, "y": 200, "actor": power})
         http_post_json(base_url, "/api/pieces/move", {"pieceId": pid, "map": "Map", "region": reg, "actor": power})
+
+    update_impulse_runtime(session_path, _session, lambda rt: transition_runtime_phase(rt, "winter"))
 
     print("Winter Cleanup Complete:")
     print(f"  Removed {len(major_allies)} major alliance(s) and {len(piracy_markers)} piracy marker(s).")
@@ -2809,6 +2823,8 @@ def cmd_turn(args: argparse.Namespace, base_url: str, _viewer: str, _session: di
     if args.value is not None:
         payload["value"] = str(args.value)
     resp = http_post_json(base_url, "/api/turn", payload)
+    if args.turn_action == "next":
+        update_impulse_runtime(sp, _session, lambda rt: transition_runtime_phase(rt, "card_draw"))
     if args.json:
         print(json.dumps(resp, indent=2))
         return 0

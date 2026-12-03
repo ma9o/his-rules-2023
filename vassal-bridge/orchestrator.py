@@ -63,6 +63,7 @@ from bridge_common import (
     save_runtime_atomic,
     set_active_power,
     split_csv_args,
+    transition_runtime_phase,
     verify_tmux_pane,
     _is_barrier_expired,
 )
@@ -1005,6 +1006,25 @@ def cmd_poll(args: argparse.Namespace) -> int:
             return 2
 
         label = sanitize_single_line(args.label) if args.label else ""
+        lbl_low = f"{label} {message}".lower()
+        inferred_phase: Optional[str] = None
+        if "winter" in lbl_low:
+            inferred_phase = "winter"
+        elif "new world" in lbl_low or "newworld" in lbl_low:
+            inferred_phase = "newworld"
+        elif "diet of worms" in lbl_low:
+            inferred_phase = "diet_of_worms"
+        elif "diplomacy" in lbl_low or "sue for peace" in lbl_low or "ransom" in lbl_low or "alliance" in lbl_low:
+            inferred_phase = "diplomacy"
+        elif "memory" in lbl_low:
+            inferred_phase = "end_of_turn"
+        transition_runtime_phase(
+            runtime,
+            inferred_phase,
+            clear_passes=bool(inferred_phase),
+            clear_impulse=bool(inferred_phase),
+            clear_active=True,
+        )
         barrier, old_barrier = open_barrier(
             runtime,
             kind="poll",
@@ -1087,6 +1107,7 @@ def _cue_turn_file_update(args: argparse.Namespace, *, mode: str) -> int:
         if not args.dry_run:
             if args.memory_dir:
                 runtime["memoryDir"] = mem_dir
+            transition_runtime_phase(runtime, "end_of_turn" if mode == "memory" else "card_draw")
             open_barrier(
                 runtime,
                 kind="poll",
@@ -1144,9 +1165,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
             fresh_rt = load_runtime(path, session)
             if args.memory_dir:
                 fresh_rt["memoryDir"] = mem_dir
-            # Clear stale turn-scoped filters/passers on reset
-            fresh_rt["impulsePassers"] = []
-            fresh_rt["consecutivePasses"] = 0
+            # Clear stale turn-scoped filters/passers/baton on reset
+            transition_runtime_phase(fresh_rt, "card_draw")
             watch = dict(fresh_rt.get("watchRules") or {})
             for r in recipients:
                 watch.pop(r, None)
@@ -1616,6 +1636,16 @@ def run_react_check(args: argparse.Namespace) -> Tuple[int, str]:
     explicit_targets = [p for p in ALL_POWERS if p in explicit_targets]
 
     if human_power and (human_power in explicit_targets or args.include_human):
+        # Pause active-turn watchdog while GM & Human handle the escalation (preserve impulse ledger)
+        if not args.dry_run:
+            try:
+                with runtime_lock(path):
+                    fresh_rt = load_runtime(path, session)
+                    if fresh_rt.get("activePower") == from_role:
+                        set_active_power(fresh_rt, None)
+                        save_runtime_atomic(path, fresh_rt)
+            except Exception:
+                pass
         gm_target = panes.get("GM")
         ctx = " | ".join(board_context_bits)
         summary_txt = announce or prompt_note or label
@@ -2105,17 +2135,58 @@ def cmd_send(args: argparse.Namespace) -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    # Track active power when GM cues a single AI power to take its impulse / phase turn
+    # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger)
+    if (
+        not args.dry_run
+        and from_role in ALL_POWERS
+        and recipient_roles == ["GM"]
+        and re.search(r"\[pause\b", message, re.IGNORECASE)
+    ):
+        try:
+            with runtime_lock(path):
+                fresh_rt = load_runtime(path, session)
+                if fresh_rt.get("activePower") == from_role:
+                    set_active_power(fresh_rt, None)
+                    save_runtime_atomic(path, fresh_rt)
+        except Exception:
+            pass
+
+    # Track active power when GM cues a single AI power to start or resume its impulse / phase turn
     if not args.dry_run and from_role == "GM" and len(recipient_roles) == 1 and recipient_roles[0] in ALL_POWERS:
         mlow = message.lower()
+        target_p = recipient_roles[0]
         if any(k in mlow for k in ("your impulse", "your spring deployment", "your declarations of war", "action phase")):
             cue_phase = "spring" if "spring deployment" in mlow else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
             try:
                 with runtime_lock(path):
                     fresh_rt = load_runtime(path, session)
-                    reset_impulse_ledger(fresh_rt, active_power=recipient_roles[0])
+                    reset_impulse_ledger(fresh_rt, active_power=target_p)
                     fresh_rt["phase"] = cue_phase
                     save_runtime_atomic(path, fresh_rt)
+            except Exception:
+                pass
+        elif any(
+            k in mlow
+            for k in (
+                "proceed",
+                "all clear",
+                "cleared",
+                "continue",
+                "finish your impulse",
+                "resume",
+                "no interception",
+                "declines to",
+                "passes",
+                "retreats to",
+                "retreated to",
+            )
+        ):
+            try:
+                with runtime_lock(path):
+                    fresh_rt = load_runtime(path, session)
+                    if not fresh_rt.get("activePower") and (fresh_rt.get("impulse") or {}).get("power") == target_p:
+                        set_active_power(fresh_rt, target_p)
+                        save_runtime_atomic(path, fresh_rt)
             except Exception:
                 pass
 

@@ -16,8 +16,9 @@ import argparse
 import json
 import os
 import re
+import secrets
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -36,13 +37,13 @@ from bridge_common import (
     normalize_role,
     record_impulse_cp,
     split_csv_args,
+    transition_runtime_phase,
     update_impulse_runtime,
 )
 from board import (
     MINOR_POWERS,
     POWERS,
     DiplomacyState,
-    _match_nw_table_row,
     build_space_lookup,
     compute_assault,
     compute_field_battle,
@@ -61,6 +62,7 @@ from board import (
     plan_key_capture,
     plan_march,
     plan_sail,
+    resolve_new_world_outcome,
     resolve_space_name,
 )
 
@@ -68,7 +70,9 @@ from board import (
 def _parse_dice_results(lines: List[str]) -> List[int]:
     results: List[int] = []
     for ln in lines:
-        m = re.search(r"=\s*([\d,\s]+)", ln)
+        m = re.search(r"rolls?\s+\d+\s*d\d+[^:]*:\s*([0-9,\s]+)", ln, re.IGNORECASE)
+        if not m:
+            m = re.search(r"=\s*([0-9,\s]+)", ln)
         if m:
             nums = [int(x) for x in re.findall(r"\d+", m.group(1))]
             if nums:
@@ -823,7 +827,8 @@ def cmd_vp_audit(args: argparse.Namespace, base_url: str, viewer: str, _session:
         print(json.dumps(audit, indent=2))
         return 0
 
-    print(f"=== VP Audit (Turn {audit['turn']} | ProtSpaces={audit['protSpacesClean']} clean, {audit['protSpacesUnrest']} unrest | ProtElec={audit['protElectoratesClean']}/6) ===")
+    sl_s = f" | HapsElec={audit['hapsElectoratesClean']}/6 (SL)" if audit.get("sLeagueActive") else ""
+    print(f"=== VP Audit (Turn {audit['turn']} | ProtSpaces={audit['protSpacesClean']} clean, {audit['protSpacesUnrest']} unrest | ProtElec={audit['protElectoratesClean']}/6{sl_s}) ===")
     ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
     for p in ranked:
         row = audit["breakdown"][p]
@@ -846,65 +851,403 @@ def cmd_vp_audit(args: argparse.Namespace, base_url: str, viewer: str, _session:
     return 0
 
 
-def cmd_new_world(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
-    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map"})
-    plan = compute_new_world_plan(state)
+def _parse_nw_assignments(raw_values: Optional[List[str]]) -> Tuple[Dict[str, str], Optional[str]]:
+    """Parse repeatable/CSV `--explorer` / `--conquistador` specs (`Power=Name` or bare `Name`)."""
+    by_power: Dict[str, str] = {}
+    bare: Optional[str] = None
+    for tok in split_csv_args(raw_values or []):
+        if "=" in tok:
+            raw_p, raw_nm = tok.split("=", 1)
+            pwr = normalize_power(raw_p.strip())
+            if pwr:
+                by_power[pwr] = raw_nm.strip()
+        else:
+            bare = tok.strip()
+    return by_power, bare
+
+
+def _assign_nw_voyages(
+    plan: dict,
+    exp_by_p: Dict[str, str],
+    exp_bare: Optional[str],
+    conq_by_p: Dict[str, str],
+    conq_bare: Optional[str],
+    *,
+    auto_draw: bool,
+) -> Tuple[List[dict], List[dict]]:
+    """Resolve Explorer/Conquistador assignments & sort into Rule 20.2 / 20.3 resolution order."""
     nw_tbl = plan["tables"]
+    explorers_tbl = nw_tbl.get("explorers") or {}
+    conq_tbl = nw_tbl.get("conquistadors") or {}
+    avail_exp = {p: list(items) for p, items in (plan.get("availableExplorers") or {}).items()}
+    avail_conq = {p: list(items) for p, items in (plan.get("availableConquistadors") or {}).items()}
+    cabots = plan.get("cabotPieces") or {}
+    all_exp_pieces = plan.get("explorerPieces") or []
 
-    roll_outputs: List[dict] = []
-    if args.roll:
-        explorers_tbl = nw_tbl.get("explorers") or {}
-        conq_tbl = nw_tbl.get("conquistadors") or {}
-        has_smallpox = any("smallpox" in m.lower() for m in plan["modifiers"])
-        has_mercator = any("mercator" in m.lower() for m in plan["modifiers"])
+    def _lookup_rating(tbl_map: dict, pwr: str, nm: str) -> Tuple[str, int]:
+        for k, v in (tbl_map.get(pwr) or {}).items():
+            if norm_key(k) == norm_key(nm):
+                return k, int(v)
+        return nm, 0
 
-        for exp in plan["explorations"]:
-            pwr = exp["power"]
-            mod = int(args.mod)
-            leader_lbl = args.explorer or ""
+    assigned_exps: List[dict] = []
+    for exp in plan["explorations"]:
+        pwr = exp["power"]
+        piece_obj: Optional[dict] = None
+        drawn_randomly = False
+
+        if exp.get("isCabot"):
+            chosen_name = "Cabot"
+            piece_obj = cabots.get(pwr) or (
+                {"name": "Cabot", "power": pwr, "rating": 1, "id": exp["id"], "commands": exp.get("commands") or []}
+                if exp.get("explorerPieceId")
+                else None
+            )
+        else:
+            chosen_name = exp_by_p.get(pwr) or exp_bare or exp.get("drawnExplorer") or ""
+            if chosen_name:
+                # Find matching piece in available pool, Cabot pool, or anywhere on Map
+                if norm_key(chosen_name) == "cabot":
+                    piece_obj = cabots.get(pwr)
+                else:
+                    pool = avail_exp.get(pwr) or []
+                    for idx, cand in enumerate(pool):
+                        if norm_key(cand["name"]) == norm_key(chosen_name):
+                            piece_obj = pool.pop(idx)
+                            break
+                    if piece_obj is None:
+                        piece_obj = next(
+                            (c for c in all_exp_pieces if c["power"] == pwr and norm_key(c["name"]) == norm_key(chosen_name)),
+                            None,
+                        )
+            elif auto_draw:
+                pool = avail_exp.get(pwr) or []
+                if pool:
+                    picked_idx = secrets.randbelow(len(pool))
+                    piece_obj = pool.pop(picked_idx)
+                    chosen_name = piece_obj["name"]
+                    drawn_randomly = True
+
+        if piece_obj is not None:
+            leader_lbl = piece_obj["name"]
+            rating = int(piece_obj["rating"])
+            piece_id = piece_obj["id"]
+            piece_cmds = list(piece_obj.get("commands") or [])
+        elif chosen_name:
+            leader_lbl, rating = _lookup_rating(explorers_tbl, pwr, chosen_name)
+            piece_id = exp.get("explorerPieceId")
+            piece_cmds = list(exp.get("commands") or [])
+        else:
+            leader_lbl = exp["name"]
+            rating = int(exp.get("drawnRating") or 0)
+            piece_id = exp.get("explorerPieceId")
+            piece_cmds = list(exp.get("commands") or [])
+
+        assigned_exps.append({
+            **exp,
+            "leader": leader_lbl,
+            "rating": rating,
+            "pieceId": piece_id,
+            "pieceCommands": piece_cmds,
+            "drawnRandomly": drawn_randomly,
+        })
+
+    # Rule 20.2 resolution order: highest Explorer rating first; ties: England -> France -> Hapsburgs
+    exp_tie_order = {"England": 0, "France": 1, "Hapsburgs": 2}
+    assigned_exps.sort(key=lambda e: (-int(e["rating"]), exp_tie_order.get(e["power"], 9), str(e["id"])))
+
+    assigned_conqs: List[dict] = []
+    for conq in plan["conquests"]:
+        pwr = conq["power"]
+        chosen_name = conq_by_p.get(pwr) or conq_bare or conq.get("drawnConquistador") or ""
+        piece_obj = None
+        drawn_randomly = False
+
+        if chosen_name:
+            pool = avail_conq.get(pwr) or []
+            for idx, cand in enumerate(pool):
+                if norm_key(cand["name"]) == norm_key(chosen_name):
+                    piece_obj = pool.pop(idx)
+                    break
+        elif auto_draw:
+            pool = avail_conq.get(pwr) or []
+            if pool:
+                picked_idx = secrets.randbelow(len(pool))
+                piece_obj = pool.pop(picked_idx)
+                chosen_name = piece_obj["name"]
+                drawn_randomly = True
+
+        if piece_obj is not None:
+            leader_lbl = piece_obj["name"]
+            rating = int(piece_obj["rating"])
+            piece_id = piece_obj["id"]
+            piece_cmds = list(piece_obj.get("commands") or [])
+        elif chosen_name:
+            leader_lbl, rating = _lookup_rating(conq_tbl, pwr, chosen_name)
+            piece_id = conq.get("conqPieceId")
+            piece_cmds = list(conq.get("commands") or [])
+        else:
+            leader_lbl = conq["name"]
+            rating = int(conq.get("drawnRating") or 0)
+            piece_id = conq.get("conqPieceId")
+            piece_cmds = list(conq.get("commands") or [])
+
+        assigned_conqs.append({
+            **conq,
+            "leader": leader_lbl,
+            "rating": rating,
+            "pieceId": piece_id,
+            "pieceCommands": piece_cmds,
+            "drawnRandomly": drawn_randomly,
+        })
+
+    # Rule 20.3 resolution order: Hapsburgs -> England -> France
+    conq_order = {"Hapsburgs": 0, "England": 1, "France": 2}
+    assigned_conqs.sort(key=lambda c: (conq_order.get(c["power"], 9), str(c["id"])))
+    return assigned_exps, assigned_conqs
+
+
+def cmd_new_world(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
+    state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map"})
+    commands_by_id: Dict[str, List[str]] = {}
+    try:
+        cmd_map = http_get_json(
+            base_url,
+            "/api/map",
+            {
+                "name": "Map",
+                "viewer": viewer,
+                "locations": "Crossing Atlantic,Seville,Corunna",
+                "includeCommands": "true",
+            },
+        )
+        for pc in cmd_map.get("pieces") or []:
+            pid = pc.get("id")
+            if pid:
+                commands_by_id[pid] = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
+    except Exception:
+        pass
+
+    plan = compute_new_world_plan(state, commands_by_id=commands_by_id)
+    nw_tbl = plan["tables"]
+    has_smallpox = any("smallpox" in m.lower() for m in plan["modifiers"])
+    has_mercator = any("mercator" in m.lower() for m in plan["modifiers"]) or bool(getattr(args, "mercator", False))
+
+    # Circumnavigation roll helper (`--circumnavigate [Power=]Explorer`)
+    circ_spec = getattr(args, "circumnavigate", None)
+    if circ_spec:
+        update_impulse_runtime(sp, session, lambda rt: transition_runtime_phase(rt, "newworld"))
+        if "=" in circ_spec:
+            raw_p, raw_nm = circ_spec.split("=", 1)
+            pwr = normalize_power(raw_p.strip()) or raw_p.strip()
+            exp_name = raw_nm.strip()
+        else:
+            pwr = ""
+            exp_name = circ_spec.strip()
+        piece_obj = next(
+            (
+                c
+                for c in (plan.get("explorerPieces") or [])
+                if norm_key(c["name"]) == norm_key(exp_name) and (not pwr or c["power"] == pwr)
+            ),
+            None,
+        )
+        if piece_obj:
+            pwr = piece_obj["power"]
+            exp_name = piece_obj["name"]
+            rating = int(piece_obj["rating"])
+            piece_id = piece_obj["id"]
+            piece_cmds = list(piece_obj.get("commands") or [])
+            if not piece_cmds and piece_id:
+                try:
+                    detail = http_get_json(base_url, "/api/piece", {"id": piece_id, "viewer": viewer})
+                    piece_cmds = [str(c.get("name") or "") for c in ((detail.get("piece") or detail).get("commands") or []) if c.get("name")]
+                except Exception:
+                    pass
+        else:
             rating = 0
-            if leader_lbl:
-                for nm, val in (explorers_tbl.get(pwr) or {}).items():
-                    if norm_key(nm) == norm_key(leader_lbl):
-                        rating = int(val)
-                        leader_lbl = nm
+            piece_id = None
+            piece_cmds = []
+            for mp, tbl_e in (nw_tbl.get("explorers") or {}).items():
+                if pwr and mp != pwr:
+                    continue
+                for k, v in tbl_e.items():
+                    if norm_key(k) == norm_key(exp_name):
+                        pwr = mp
+                        exp_name = k
+                        rating = int(v)
                         break
-            if exp.get("uncharted"):
-                mod -= 1
-            if has_mercator:
-                mod += 1
-            r = http_post_json(base_url, "/api/dice/roll", {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Exploration — {pwr} ({leader_lbl or exp['name']})"})
-            dice = _parse_dice_results(r.get("newLogLines") or [])
-            total = sum(dice[:2]) + rating + mod
-            outcome = _match_nw_table_row(nw_tbl.get("explorationTable") or [], total)
-            roll_outputs.append({"type": "exploration", "power": pwr, "leader": leader_lbl or exp["name"], "dice": dice[:2], "rating": rating, "mod": mod, "total": total, "outcome": outcome})
 
-        for conq in plan["conquests"]:
-            pwr = conq["power"]
-            mod = int(args.mod)
-            leader_lbl = args.conquistador or ""
-            rating = 0
-            if leader_lbl:
-                for nm, val in (conq_tbl.get(pwr) or {}).items():
-                    if norm_key(nm) == norm_key(leader_lbl):
-                        rating = int(val)
-                        leader_lbl = nm
-                        break
-            if has_smallpox:
-                mod += 2
-            r = http_post_json(base_url, "/api/dice/roll", {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Conquest — {pwr} ({leader_lbl or conq['name']})"})
-            dice = _parse_dice_results(r.get("newLogLines") or [])
-            total = sum(dice[:2]) + rating + mod
-            outcome = _match_nw_table_row(nw_tbl.get("conquestsTable") or [], total)
-            roll_outputs.append({"type": "conquest", "power": pwr, "leader": leader_lbl or conq["name"], "dice": dice[:2], "rating": rating, "mod": mod, "total": total, "outcome": outcome})
-
-    if args.json:
-        print(json.dumps({**plan, "tables": None, "rolls": roll_outputs}, indent=2))
+        mod = int(args.mod) + (2 if has_mercator else 0)
+        r = http_post_json(
+            base_url,
+            "/api/dice/roll",
+            {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"Circumnavigation — {pwr or '?'} ({exp_name})"},
+        )
+        dice = _parse_dice_results(r.get("newLogLines") or [])
+        total = sum(dice[:2]) + rating + mod
+        outcome = resolve_new_world_outcome(
+            "circumnavigation",
+            total,
+            set(plan["claimedDiscoveries"].keys()),
+            piece_commands=piece_cmds,
+            tables={"newWorld": nw_tbl},
+        )
+        res = {
+            "type": "circumnavigation",
+            "power": pwr or "?",
+            "leader": exp_name,
+            "pieceId": piece_id,
+            "dice": dice[:2],
+            "rating": rating,
+            "mod": mod,
+            "total": total,
+            "outcome": outcome,
+        }
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        print("=== Circumnavigation Roll (Rule 20.2; never includes -1 Uncharted) ===")
+        print(f"  [CIRCUMNAV] {res['power']} ({exp_name}): 2d6={dice[:2]} + rating({rating:+d}) + mod({mod:+d}) = {total} -> {outcome['summary']}")
+        if piece_id and outcome.get("command"):
+            if outcome["status"] in ("circumnavigated", "circumnavigated_card"):
+                print(f"    Apply: `./his command {piece_id} \"{outcome['command']}\"`")
+            else:
+                print(f"    Apply (only if he did NOT claim Pacific Strait): `./his command {piece_id} \"{outcome['command']}\"`")
+        if outcome.get("drawCard") and pwr in MAJOR_POWERS:
+            print(f"    Spice cargo bonus: `./his draw 1 --to {pwr}`")
         return 0
 
-    print("=== Phase 7: New World Status ===")
-    print("  Explorations underway: " + (", ".join(f"{e['power']}:{e['name']}{' (-1 Uncharted)' if e['uncharted'] else ''}" for e in plan["explorations"]) or "(none)"))
-    print("  Conquests underway:    " + (", ".join(f"{c['power']}:{c['name']}" for c in plan["conquests"]) or "(none)"))
+    exp_by_p, exp_bare = _parse_nw_assignments(getattr(args, "explorer", None))
+    conq_by_p, conq_bare = _parse_nw_assignments(getattr(args, "conquistador", None))
+    do_draw = bool(getattr(args, "draw", False))
+    do_roll = bool(args.roll)
+
+    if do_draw or do_roll:
+        update_impulse_runtime(sp, session, lambda rt: transition_runtime_phase(rt, "newworld"))
+
+    assigned_exps: List[dict] = []
+    assigned_conqs: List[dict] = []
+    roll_outputs: List[dict] = []
+
+    if do_draw or do_roll:
+        assigned_exps, assigned_conqs = _assign_nw_voyages(
+            plan, exp_by_p, exp_bare, conq_by_p, conq_bare, auto_draw=True
+        )
+
+    if do_roll:
+        claimed_disc: Set[str] = set(plan["claimedDiscoveries"].keys())
+        claimed_conq: Set[str] = set(plan["claimedConquests"].keys())
+        flipped_uncharted: Set[str] = set()
+
+        for exp in assigned_exps:
+            pwr = exp["power"]
+            mod = int(args.mod)
+            uncharted_applies = bool(exp.get("uncharted")) and (pwr not in flipped_uncharted)
+            if uncharted_applies:
+                mod -= 1
+                flipped_uncharted.add(pwr)
+            if has_mercator:
+                mod += 2
+            rating = int(exp["rating"])
+            leader_lbl = exp["leader"]
+            r = http_post_json(
+                base_url,
+                "/api/dice/roll",
+                {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Exploration — {pwr} ({leader_lbl})"},
+            )
+            dice = _parse_dice_results(r.get("newLogLines") or [])
+            total = sum(dice[:2]) + rating + mod
+            outcome = resolve_new_world_outcome(
+                "exploration",
+                total,
+                claimed_disc,
+                piece_commands=exp.get("pieceCommands"),
+                tables={"newWorld": nw_tbl},
+            )
+            if outcome.get("claimedProp"):
+                claimed_disc.add(str(outcome["claimedProp"]))
+            roll_outputs.append({
+                "type": "exploration",
+                "power": pwr,
+                "leader": leader_lbl,
+                "pieceId": exp.get("pieceId"),
+                "markerId": exp.get("id"),
+                "unchartedApplied": uncharted_applies,
+                "chartsCmd": exp.get("chartsCmd"),
+                "dice": dice[:2],
+                "rating": rating,
+                "mod": mod,
+                "total": total,
+                "outcome": outcome["summary"],
+                "detail": outcome,
+            })
+
+        for conq in assigned_conqs:
+            pwr = conq["power"]
+            mod = int(args.mod) + (2 if has_smallpox else 0)
+            rating = int(conq["rating"])
+            leader_lbl = conq["leader"]
+            r = http_post_json(
+                base_url,
+                "/api/dice/roll",
+                {"actor": pwr if pwr in MAJOR_POWERS else "GM", "count": 2, "label": f"New World Conquest — {pwr} ({leader_lbl})"},
+            )
+            dice = _parse_dice_results(r.get("newLogLines") or [])
+            total = sum(dice[:2]) + rating + mod
+            outcome = resolve_new_world_outcome(
+                "conquest",
+                total,
+                claimed_conq,
+                piece_commands=conq.get("pieceCommands"),
+                tables={"newWorld": nw_tbl},
+            )
+            if outcome.get("claimedProp"):
+                claimed_conq.add(str(outcome["claimedProp"]))
+            roll_outputs.append({
+                "type": "conquest",
+                "power": pwr,
+                "leader": leader_lbl,
+                "pieceId": conq.get("pieceId"),
+                "markerId": conq.get("id"),
+                "dice": dice[:2],
+                "rating": rating,
+                "mod": mod,
+                "total": total,
+                "outcome": outcome["summary"],
+                "detail": outcome,
+            })
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    **plan,
+                    "tables": None,
+                    "drawnExplorations": assigned_exps if (do_draw or do_roll) else None,
+                    "drawnConquests": assigned_conqs if (do_draw or do_roll) else None,
+                    "rolls": roll_outputs,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print("=== Phase 8: New World Status ===")
+    print(
+        "  Explorations underway: "
+        + (
+            ", ".join(
+                f"{e['power']}:{e['name']} (id={e['id']}{', -1 Uncharted' if e['uncharted'] else ', 0 Charts Available'})"
+                for e in plan["explorations"]
+            )
+            or "(none)"
+        )
+    )
+    print(
+        "  Conquests underway:    "
+        + (", ".join(f"{c['power']}:{c['name']} (id={c['id']})" for c in plan["conquests"]) or "(none)")
+    )
     print("  Active Colonies:       " + (", ".join(f"{c['name']}@{c['location']}" for c in plan["colonies"]) or "(none)"))
     if plan["modifiers"]:
         print("  Active Modifiers:      " + ", ".join(plan["modifiers"]))
@@ -912,12 +1255,65 @@ def cmd_new_world(args: argparse.Namespace, base_url: str, viewer: str, _session
         print("  Claimed Discoveries:   " + ", ".join(f"{k}={v}" for k, v in plan["claimedDiscoveries"].items()))
     if plan["claimedConquests"]:
         print("  Claimed Conquests:     " + ", ".join(f"{k}={v}" for k, v in plan["claimedConquests"].items()))
-    if roll_outputs:
+
+    # Show live unplaced Explorer / Conquistador pools
+    exp_pools = plan.get("availableExplorers") or {}
+    conq_pools = plan.get("availableConquistadors") or {}
+    if any(exp_pools.values()):
+        print("  Available Explorers:")
+        for mp in ("Hapsburgs", "England", "France"):
+            items = exp_pools.get(mp) or []
+            if items:
+                s = ", ".join(f"{x['name']}({x['rating']:+d}, id={x['id']})" for x in items)
+                print(f"    {mp:<10}: {s}")
+    if any(conq_pools.values()):
+        print("  Available Conquistadors:")
+        for mp in ("Hapsburgs", "England", "France"):
+            items = conq_pools.get(mp) or []
+            if items:
+                s = ", ".join(f"{x['name']}({x['rating']:+d}, id={x['id']})" for x in items)
+                print(f"    {mp:<10}: {s}")
+
+    if do_draw and not do_roll:
+        print("\n=== Random Draw & Resolution Order (Rules 20.2-20.3) ===")
+        for idx, e in enumerate(assigned_exps, start=1):
+            un_s = " | -1 Uncharted" if e["uncharted"] else " | 0 Charts Available"
+            tag = " [drawn]" if e.get("drawnRandomly") else ""
+            pid_s = f" piece={e['pieceId']}" if e.get("pieceId") else ""
+            print(f"  {idx}. [EXPLORATION] {e['power']:<10} {e['leader']} ({e['rating']:+d}){tag}{un_s} | marker={e['id']}{pid_s}")
+        for idx, c in enumerate(assigned_conqs, start=1):
+            tag = " [drawn]" if c.get("drawnRandomly") else ""
+            pid_s = f" piece={c['pieceId']}" if c.get("pieceId") else ""
+            print(f"  {idx}. [CONQUEST]    {c['power']:<10} {c['leader']} ({c['rating']:+d}){tag} | marker={c['id']}{pid_s}")
+        cmd_parts = ["./his new-world --roll"]
+        non_cabot_exps = [e for e in assigned_exps if not e.get("isCabot")]
+        if non_cabot_exps:
+            cmd_parts.append("--explorer " + ",".join(f"{e['power']}={e['leader']}" for e in non_cabot_exps))
+        if assigned_conqs:
+            cmd_parts.append("--conquistador " + ",".join(f"{c['power']}={c['leader']}" for c in assigned_conqs))
+        print("\n  Next: `" + " ".join(cmd_parts) + "`")
+    elif roll_outputs:
         print("\n=== New World Rolls ===")
         for ro in roll_outputs:
+            det = ro["detail"]
             print(f"  [{ro['type'].upper()}] {ro['power']} ({ro['leader']}): 2d6={ro['dice']} + rating({ro['rating']:+d}) + mod({ro['mod']:+d}) = {ro['total']} -> {ro['outcome']}")
+            pid = ro.get("pieceId")
+            mid = ro.get("markerId")
+            if ro["type"] == "exploration" and ro.get("unchartedApplied") and ro.get("chartsCmd") and mid:
+                print(f"    Flip marker: `./his command {mid} \"{ro['chartsCmd']}\"` (then `./his delete {mid}` when cleared)")
+            elif mid and mid != pid:
+                print(f"    Clear underway marker: `./his delete {mid}`")
+            if det.get("choice"):
+                for opt in det.get("choices") or []:
+                    cmd_hint = f"`./his command {pid} \"{opt['command']}\"`" if (pid and opt.get("command")) else "(no command needed)"
+                    extra = f" then `./his new-world --circumnavigate {ro['power']}={ro['leader']}`" if opt.get("circumnavigate") else ""
+                    print(f"    Option: {opt['label']} -> {cmd_hint}{extra}")
+            elif det.get("command") and pid:
+                print(f"    Apply:  `./his command {pid} \"{det['command']}\"`")
+            elif det.get("status") == "none":
+                print("    Apply:  No discovery/conquest — explorer/conquistador stays in pool.")
     elif plan["explorations"] or plan["conquests"]:
-        print("  Tip: pass `--roll [--explorer Name] [--conquistador Name]` to roll native VASSAL 2d6 and evaluate tables.")
+        print("  Tip: run `./his new-world --draw` to randomly draw & sort voyages, or `--roll` to draw+roll in one step.")
     return 0
 
 
@@ -965,6 +1361,7 @@ def cmd_turn_advance(args: argparse.Namespace, base_url: str, viewer: str, sessi
         print(f"  [1] Checkpoint saved: {saved or '(skipped)'}")
 
     http_post_json(base_url, "/api/turn", {"action": "next", "actor": "GM"})
+    update_impulse_runtime(sp, session, lambda rt: transition_runtime_phase(rt, "card_draw"))
     print(f"  [2] TurnTracker advanced -> Turn {target_turn}.")
 
     if turn_deck_count > 0:
@@ -1116,10 +1513,13 @@ def register_gameplay_subcommands(
     subparsers.add_parser("vp-audit", help="Recompute exact per-power VP from live board, diff VASSAL counters & check victory triggers.")
     register_handler("vp-audit", cmd_vp_audit)
 
-    p_nw = subparsers.add_parser("new-world", help="Phase 7 New World status and optional --roll for underway explorations/conquests.")
-    p_nw.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 for underway voyages and evaluate tables.")
-    p_nw.add_argument("--explorer", default=None, help="Explorer name for rating lookup (e.g. Magellan, Cartier).")
-    p_nw.add_argument("--conquistador", default=None, help="Conquistador name for rating lookup (e.g. Cortez, Pizarro).")
+    p_nw = subparsers.add_parser("new-world", help="Phase 8 New World status, --draw random explorers/conquistadors, --roll, or --circumnavigate.")
+    p_nw.add_argument("--draw", action="store_true", help="Randomly draw available Explorers/Conquistadors & sort into Rule 20.2/20.3 resolution order.")
+    p_nw.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 for underway voyages (auto-drawing omitted leaders) and print VASSAL commands.")
+    p_nw.add_argument("--circumnavigate", default=None, help="Roll Circumnavigation Table for '[Power=]Explorer' (e.g. Hapsburgs=DeSoto; never includes -1 Uncharted).")
+    p_nw.add_argument("--explorer", action="append", default=[], help="Explorer assignment: 'Power=Name' or 'Name' (repeatable or comma-separated).")
+    p_nw.add_argument("--conquistador", action="append", default=[], help="Conquistador assignment: 'Power=Name' or 'Name' (repeatable or comma-separated).")
+    p_nw.add_argument("--mercator", action="store_true", help="Apply +2 Mercator's Map modifier explicitly.")
     p_nw.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
     register_handler("new-world", cmd_new_world)
 
