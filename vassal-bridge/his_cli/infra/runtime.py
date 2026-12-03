@@ -16,7 +16,7 @@ import re
 import tempfile
 import time
 import unicodedata
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 
 DEFAULT_SESSION_NAME = ".his-session.json"
@@ -379,6 +379,48 @@ def cursor_path_for(role: str, session_path: Optional[str]) -> str:
     return os.path.join(base_dir, DEFAULT_CURSORS_DIR, f"{safe}.cursor")
 
 
+def seen_cards_path_for(role: str, session_path: Optional[str]) -> str:
+    """Return per-viewer seen-card-ID cache under `<base>/.his-cursors/<role>.seen_cards.json`."""
+    base_dir = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (role or "gm").strip().lower())
+    return os.path.join(base_dir, DEFAULT_CURSORS_DIR, f"{safe}.seen_cards.json")
+
+
+def load_seen_card_ids(role: str, session_path: Optional[str]) -> Set[str]:
+    """Load the set of card piece IDs whose full text has already been shown to `role`."""
+    path = seen_cards_path_for(role, session_path)
+    if not os.path.isfile(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return {str(x) for x in data if x is not None}
+    except Exception:
+        pass
+    return set()
+
+
+def save_seen_card_ids(role: str, session_path: Optional[str], card_ids: Iterable[str]) -> None:
+    """Persist the set of currently seen card piece IDs for `role`."""
+    path = seen_cards_path_for(role, session_path)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_write_json(path, sorted({str(x) for x in card_ids if x}), prefix=".his-seen.")
+    except Exception:
+        pass
+
+
+def clear_seen_card_ids(role: str, session_path: Optional[str]) -> None:
+    """Clear the seen-card-ID cache for `role` (e.g. on turn start or reset)."""
+    path = seen_cards_path_for(role, session_path)
+    try:
+        if os.path.isfile(path):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
 # ==================== Shared Runtime, Diplomacy, Baton & Barrier Helpers ====================
 
 def is_pass_reply(text: str) -> bool:
@@ -408,6 +450,8 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
         "refoAttemptsRemaining": 0,
         "refoTargetZone": None,
         "refoBonusDice": 0,
+        "carlstadtActive": False,
+        "tetzelActive": False,
         "debaterBonusUsed": False,
         "translationBonusUsed": False,
         "debateFlipsRemaining": 0,
@@ -420,7 +464,7 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
         "drawAllowed": 0,
         "navalMovedIds": [],
         "siegesStarted": [],
-        "battleLosers": [],
+        "overrides": [],
     }
 
 
@@ -492,6 +536,8 @@ def load_runtime(session_path: str, session: dict) -> dict:
             "refoAttemptsRemaining": int(imp.get("refoAttemptsRemaining") or 0),
             "refoTargetZone": imp.get("refoTargetZone"),
             "refoBonusDice": int(imp.get("refoBonusDice") or 0),
+            "carlstadtActive": bool(imp.get("carlstadtActive", False)),
+            "tetzelActive": bool(imp.get("tetzelActive", False)),
             "debaterBonusUsed": bool(imp.get("debaterBonusUsed", False)),
             "translationBonusUsed": bool(imp.get("translationBonusUsed", False)),
             "debateFlipsRemaining": int(imp.get("debateFlipsRemaining") or 0),
@@ -504,7 +550,7 @@ def load_runtime(session_path: str, session: dict) -> dict:
             "drawAllowed": int(imp.get("drawAllowed") or 0),
             "navalMovedIds": list(imp.get("navalMovedIds") or []),
             "siegesStarted": list(imp.get("siegesStarted") or []),
-            "battleLosers": list(imp.get("battleLosers") or []),
+            "overrides": list(imp.get("overrides") or []),
         }
     rt["impulse"] = imp
     return rt
@@ -650,6 +696,31 @@ def record_impulse_cp(runtime: dict, power: str, cp_delta: int) -> Tuple[dict, O
             f"{budget} CP from '{imp.get('card') or 'card'}' (verify event bonuses/CP rules)."
         )
     return imp, warn
+
+
+def record_override_audit(
+    runtime: dict,
+    power: str,
+    command: str,
+    reason: str,
+    *,
+    now: Optional[float] = None,
+) -> dict:
+    """Append an audited rule override entry into `runtime['impulse']['overrides']`."""
+    imp = runtime.get("impulse")
+    if not isinstance(imp, dict):
+        imp = default_impulse_ledger(power if power in MAJOR_POWERS else None)
+    entry = {
+        "power": power,
+        "command": command,
+        "reason": sanitize_single_line(reason),
+        "ts": time.time() if now is None else float(now),
+    }
+    ov = list(imp.get("overrides") or [])
+    ov.append(entry)
+    imp["overrides"] = ov[-20:]
+    runtime["impulse"] = imp
+    return entry
 
 
 def update_impulse_runtime(
@@ -1102,6 +1173,36 @@ def find_live_barrier_by_kind(
         return None
     matches.sort(key=lambda x: x[0], reverse=True)
     _, owner, barrier = matches[0]
+    return owner, barrier
+
+
+def find_pending_barrier_for_role(
+    runtime: dict,
+    role: str,
+    now: Optional[float] = None,
+) -> Optional[Tuple[str, dict]]:
+    """
+    Find the most relevant live barrier waiting on `role` (preferring `react` barriers
+    over `poll` barriers, newest first). Returns `(owner, barrier)` or `None`.
+    """
+    barriers = runtime.get("barriers")
+    if not isinstance(barriers, dict):
+        return None
+    canon = normalize_role(role) or role
+    cur = time.time() if now is None else now
+    matches: List[Tuple[int, float, str, dict]] = []
+    for owner, barrier in barriers.items():
+        if _is_barrier_expired(barrier, cur):
+            continue
+        pending = barrier.get("pending") or []
+        if canon in pending:
+            prio = 0 if barrier.get("kind") == "react" else 1
+            created = float(barrier.get("createdAt") or 0.0)
+            matches.append((prio, -created, owner, barrier))
+    if not matches:
+        return None
+    matches.sort(key=lambda x: (x[0], x[1]))
+    _, _, owner, barrier = matches[0]
     return owner, barrier
 
 

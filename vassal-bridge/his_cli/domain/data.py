@@ -222,6 +222,10 @@ UNIT_SPEC_TOKEN_RE = re.compile(
     r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:dns?|uadron)?s?|cor(?:sair)?s?|ships?)$",
     re.IGNORECASE,
 )
+SIGNED_UNIT_SPEC_TOKEN_RE = re.compile(
+    r"^(?P<sign>[+-])(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:dns?|uadron)?s?|cor(?:sair)?s?|ships?)$",
+    re.IGNORECASE,
+)
 
 
 def normalize_unit_kind(raw: str) -> Optional[str]:
@@ -243,6 +247,24 @@ def parse_unit_spec(raw: str) -> Dict[str, int]:
             raise ValueError(f"Invalid unit spec token '{tok}'.")
         totals[kind] = totals.get(kind, 0) + cnt
     return totals
+
+
+def parse_signed_unit_spec(raw: str) -> Dict[str, int]:
+    """Parse signed specs like '-1merc,-3reg', '-2sqdn,-1cor', or '+2merc,+1reg' into signed per-kind deltas."""
+    totals: Dict[str, int] = {}
+    for tok in re.split(r"[,;\s]+", (raw or "").strip()):
+        if not tok:
+            continue
+        m = SIGNED_UNIT_SPEC_TOKEN_RE.match(tok)
+        if not m:
+            raise ValueError(f"Invalid signed unit spec token '{tok}'. Use e.g. '-1merc,-3reg' or '+2merc'.")
+        cnt = int(m.group("count"))
+        sign = -1 if m.group("sign") == "-" else 1
+        kind = normalize_unit_kind(m.group("kind"))
+        if not kind or cnt <= 0:
+            raise ValueError(f"Invalid signed unit spec token '{tok}'.")
+        totals[kind] = totals.get(kind, 0) + (sign * cnt)
+    return {k: v for k, v in totals.items() if v != 0}
 
 
 # ==================== Static Rules Reference Loaders ====================

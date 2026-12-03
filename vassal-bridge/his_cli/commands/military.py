@@ -8,6 +8,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from his_cli.domain import (
+    NAVAL_UNIT_KINDS,
     POWERS,
     DiplomacyState,
     compute_assault,
@@ -21,13 +22,16 @@ from his_cli.domain import (
     is_schmalkaldic_active,
     load_map_json,
     make_validation,
+    parse_signed_unit_spec,
     plan_build,
     plan_deploy,
     plan_intercept_or_avoid,
     plan_key_capture,
     plan_march,
+    plan_march_route,
     plan_retreat,
     plan_sail,
+    plan_transport,
     plan_unit_adjustment,
     resolve_space_name,
     sea_zone_move_payload,
@@ -39,8 +43,10 @@ from his_cli.infra import (
     default_impulse_ledger,
     http_get_json,
     http_post_json,
+    http_request_status,
     norm_key,
     normalize_power,
+    normalize_role,
     record_impulse_cp,
     roll_vassal_dice,
     split_csv_args,
@@ -52,15 +58,76 @@ from .context import (
     SubparserAdder,
     check_cp_precondition,
     check_phase_and_turn_block,
+    emit_override_audit,
     enforce_power_ownership,
     fetch_commands_by_id,
     format_cp_summary,
     is_gm_caller,
     load_runtime_optional,
+    post_batch,
     print_blockers_and_fail,
     print_validation_lines,
     resolve_actor,
+    resolve_override,
+    resolve_override_values,
 )
+from .orchestration import _evaluate_watch_exclusions, check_reactions
+
+
+def _check_post_roll_gate(
+    ctx: CliContext,
+    *,
+    trigger: str,
+    attacker: str,
+    combat_sides: Optional[List[str]] = None,
+) -> dict:
+    """
+    Fog-of-war-safe 0ms post-roll eligibility check (`field_battle_post`, `naval_combat_post`,
+    `assault_post`). Never exposes rival cardholder names — returns only counts & booleans.
+    """
+    if trigger == "field_battle_post":
+        sides_norm = {normalize_role(s) or s for s in (combat_sides or [])}
+        if "Ottoman" not in sides_norm:
+            return {"trigger": trigger, "allClear": True, "otherEligibleCount": 0, "attackerEligible": False, "checked": True}
+    rt = load_runtime_optional(ctx, ignore_errors=True) or {}
+    human_power = normalize_role(ctx.session.get("humanPower"))
+    payload: Dict[str, Any] = {"trigger": trigger, "actor": attacker, "includeAttacker": True}
+    if combat_sides:
+        payload["combatSides"] = list(combat_sides)
+    excl = _evaluate_watch_exclusions(rt, attacker)
+    if excl:
+        payload["excludeCardsBySide"] = excl
+    try:
+        code, resp = http_request_status("POST", ctx.base_url, "/api/reactions/eligible", payload=payload)
+    except Exception:
+        return {"trigger": trigger, "allClear": False, "otherEligibleCount": 0, "attackerEligible": False, "checked": False}
+    if code != 200 or not resp.get("ok"):
+        return {"trigger": trigger, "allClear": False, "otherEligibleCount": 0, "attackerEligible": False, "checked": False}
+    raw_sides = [normalize_role(str(s)) or str(s) for s in (resp.get("eligibleSides") or [])]
+    att_norm = normalize_role(attacker) or attacker
+    att_elig = att_norm in raw_sides
+    others = [s for s in raw_sides if s != att_norm and s != human_power and s != "GM"]
+    return {
+        "trigger": trigger,
+        "allClear": len(others) == 0,
+        "otherEligibleCount": len(others),
+        "attackerEligible": att_elig,
+        "checked": True,
+    }
+
+
+def _add_react_flags(p: argparse.ArgumentParser) -> None:
+    """Attach optional inline `--react` gating flags to a military verb."""
+    p.add_argument("--react", action="store_true", help="Run zero-leak reaction gate BEFORE mutating VASSAL (holds cleanly if any response is needed).")
+    p.add_argument("--announce", default="", help="Custom silent [ACT] narration for --react (auto-generated if omitted).")
+    p.add_argument("--to", action="append", default=[], help="Extra explicit target power(s) for --react.")
+    p.add_argument("--label", default="", help="Custom barrier label for --react.")
+    p.add_argument("--include-halleys", action="store_true", help="Also gate Halley's Comet during --react.")
+
+
+def _add_override_flag(p: argparse.ArgumentParser) -> None:
+    """Attach audited `--override '<card/rule reason>'` flag."""
+    p.add_argument("--override", default=None, help="Audited CDG rule/CP override reason (e.g. --override 'Roxelana: immediate assault').")
 
 
 def _check_combat_mod_allowed(
@@ -101,12 +168,19 @@ def _parse_leaders_arg(raw_leaders: Any) -> Optional[List[str]]:
 
 
 def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Execute or dry-run a Rule 13.1 1-step land march with auto counter-splitting."""
+    """Execute or dry-run a Rule 13.1 1-step or multi-step land march with optional inline --react and auto-flip."""
     resolved = _resolve_power_and_actor(args, ctx)
     if resolved is None:
         return 2
     power, actor = resolved
-    force = bool(getattr(args, "force", False))
+    force, is_free, override_reason = resolve_override(args, ctx)
+
+    spaces_arg = list(getattr(args, "spaces", None) or [])
+    if not spaces_arg and getattr(args, "origin", None) and getattr(args, "dest", None):
+        spaces_arg = [args.origin, args.dest]
+    if len(spaces_arg) < 2:
+        print("ERROR: Provide origin and destination space(s) (e.g. `./his march Vienna Buda` or `./his march Brussels Liege Metz`).", file=sys.stderr)
+        return 2
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
@@ -123,30 +197,33 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
 
     leaders = _parse_leaders_arg(args.leaders)
     try:
-        plan = plan_march(
+        plan = plan_march_route(
             live_map,
             pool_pieces,
             map_json,
             power,
-            args.origin,
-            args.dest,
+            spaces_arg,
             unit_spec=args.units,
             leader_names=leaders,
             move_all=bool(args.all),
             actor=actor,
             schmalkaldic_active=sl_active,
+            auto_flip=bool(getattr(args, "flip", False)),
         )
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
+    route_str = " -> ".join(plan.get("route") or [plan["origin"], plan["dest"]])
     if args.dry_run:
         if ctx.as_json:
             print(json.dumps(plan, indent=2))
         else:
-            print(f"[DRY-RUN] March {power}: {plan['origin']} -> {plan['dest']} ({plan['edgeType']}, {plan['cpCost']} CP)")
+            print(f"[DRY-RUN] March {power}: {route_str} ({plan['edgeType']}, {plan['cpCost']} CP)")
             print(f"  Force: {plan['movingTotal']} unit(s) {plan['movingCounts']} | leaders={plan['leaders']} | cap={plan['commandCap']}")
             print(f"  Outcome: {plan['outcome']} | ops={len(plan['actions'])}")
+            if plan.get("autoFlipped"):
+                print(f"  Auto-flip: {', '.join(plan['autoFlipped'])}")
             for n in plan["notes"]:
                 print(f"  Note: {n}")
             for b in plan.get("blockers") or []:
@@ -163,20 +240,49 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
         pre_blockers.append(ph_blk)
     if plan.get("blockers") and not force:
         pre_blockers.extend(plan["blockers"])
-    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, int(plan["cpCost"]), free=bool(args.free), force=force)
+    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, int(plan["cpCost"]), free=is_free, force=force)
     if cp_blk:
         pre_blockers.append(cp_blk)
     if pre_blockers:
         rc = print_blockers_and_fail(pre_blockers, plan.get("warnings"))
         if plan.get("blockers"):
-            print("Re-run with --force to override if permitted by a special card/rule.", file=sys.stderr)
+            print("Re-run with --override '<reason>' (or --force) if permitted by a special card/rule.", file=sys.stderr)
         return rc
 
-    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+    u_desc = ", ".join(f"{v} {k}" for k, v in plan["movingCounts"].items()) or "0 units"
+    ldr_desc = f" + {', '.join(format_leader_badge(x) for x in plan['leaders'])}" if plan["leaders"] else ""
+
+    if getattr(args, "react", False) and ctx.session_path and ctx.session:
+        ann = getattr(args, "announce", "") or f"{power} marches {u_desc}{ldr_desc}: {route_str} ({plan['cpCost']} CP)."
+        lbl = getattr(args, "label", "") or f"{power} march {route_str}"
+        rc_r, outcome_r = check_reactions(
+            ctx,
+            sender=cp_power,
+            trigger="move",
+            origin=plan["origin"],
+            dest=plan["dest"],
+            route=plan["route"] if len(plan.get("route") or []) > 2 else [],
+            to=list(getattr(args, "to", None) or []),
+            leader=bool(plan["leaders"]),
+            include_halleys=bool(getattr(args, "include_halleys", False)),
+            label=lbl,
+            announce=ann,
+        )
+        if rc_r != 0:
+            return rc_r
+        if outcome_r in ("waiting", "escalated"):
+            print(
+                f"[HOLD] March {route_str} NOT yet executed in VASSAL while reaction check resolves. "
+                "Once cleared, re-run without `--react`."
+            )
+            return 0
+
+    post_batch(ctx, plan["actions"], actor=actor)
+    emit_override_audit(ctx, "march", override_reason, power=cp_power)
 
     cp_warn: Optional[str] = None
     cp_summary = ""
-    if not args.free:
+    if not is_free:
         def _upd(rt: dict) -> Tuple[dict, Optional[str]]:
             imp, w = record_impulse_cp(rt, cp_power, plan["cpCost"])
             if plan["startsSiege"] and plan["dest"] not in imp["siegesStarted"]:
@@ -205,11 +311,11 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
         print(json.dumps({**plan, "cpWarning": cp_warn, "validation": val}, indent=2))
         return 0
 
-    u_desc = ", ".join(f"{v} {k}" for k, v in plan["movingCounts"].items()) or "0 units"
-    ldr_desc = f" + {', '.join(format_leader_badge(x) for x in plan['leaders'])}" if plan["leaders"] else ""
-    print(f"Marched {power}: {plan['origin']} -> {plan['dest']} ({plan['edgeType']}, {plan['cpCost']} CP): {u_desc}{ldr_desc}{cp_summary}")
+    print(f"Marched {power}: {route_str} ({plan['edgeType']}, {plan['cpCost']} CP): {u_desc}{ldr_desc}{cp_summary}")
     for n in plan["notes"]:
         print(f"  Split: {n}")
+    if plan.get("autoFlipped"):
+        print(f"  Auto-flipped unfortified space(s) -> {power}: {', '.join(plan['autoFlipped'])}")
     print_validation_lines(val)
 
     oc = plan["outcome"]
@@ -219,8 +325,142 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"  Status: CONTESTED FORT ({plan['dstEnemyUnits']} defender(s) in {plan['dest']}) — check Field Battle or Withdrawal into Fortifications (siege started if defender withdraws).")
     elif oc == "field_battle":
         print(f"  Status: FIELD BATTLE in {plan['dest']} ({plan['dstEnemyUnits']} defender(s)) — run `./his battle {plan['dest']} --origin {plan['origin']}`.")
-    elif oc == "unfortified_capture":
-        print(f"  Status: UNFORTIFIED ENEMY SPACE ({plan['dstController']}) — flip control via `./his flip {plan['dest']} --control {power}` if you have LOC.")
+    elif oc == "unfortified_capture" and plan["dest"] not in (plan.get("autoFlipped") or []):
+        print(f"  Status: UNFORTIFIED ENEMY SPACE ({plan['dstController']}) — spend 1 CP via `./his flip {plan['dest']} --control {power}` (or pass `--flip` on march) to take control (Rule 12.2).")
+    return 0
+
+
+def cmd_transport(args: argparse.Namespace, ctx: CliContext) -> int:
+    """Execute or dry-run a Rule 16.3 Naval Transport (port -> friendly sea chain -> port)."""
+    resolved = _resolve_power_and_actor(args, ctx)
+    if resolved is None:
+        return 2
+    power, actor = resolved
+    force, is_free, override_reason = resolve_override(args, ctx)
+
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
+    live_map = state["maps"]["Map"]
+    pool_pieces = (state["maps"].get("Land/Naval Units") or {}).get("pieces") or []
+    gp = state.get("globalProperties") or {}
+    sl_active = is_schmalkaldic_active(gp) if "SLeague" in gp else None
+    diplo = DiplomacyState.from_map(live_map)
+    enforce_power_ownership(
+        ctx, power, what="transport", diplo=diplo, allow_allied_minor=True,
+        force=force, explicit_actor=getattr(args, "actor", None),
+    )
+    cp_power = diplo.major_controller(power) if power not in MAJOR_POWERS else power
+
+    leaders = _parse_leaders_arg(args.leaders)
+    try:
+        plan = plan_transport(
+            live_map,
+            pool_pieces,
+            map_json,
+            power,
+            args.origin,
+            args.dest,
+            unit_spec=args.units,
+            leader_names=leaders,
+            move_all=bool(args.all),
+            actor=actor,
+            schmalkaldic_active=sl_active,
+            auto_flip=bool(getattr(args, "flip", False)),
+        )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    via_s = " -> ".join(f"[{z}]" for z in plan["seaPath"]) if plan["seaPath"] else "(no sea path)"
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(f"[DRY-RUN] Transport {power}: {plan['origin']} -> {via_s} -> {plan['dest']} ({plan['cpCost']} CP)")
+            print(f"  Force: {plan['movingTotal']} unit(s) {plan['movingCounts']} | leaders={plan['leaders']} | cap={plan['commandCap']} (max 5)")
+            print(f"  Outcome: {plan['outcome']} | ops={len(plan['actions'])}")
+            for b in plan.get("blockers") or []:
+                print(f"  BLOCKER: {b}")
+            for w in plan["warnings"]:
+                if w not in (plan.get("blockers") or []):
+                    print(f"  WARN: {w}")
+        return 0
+
+    rt_pre = load_runtime_optional(ctx, ignore_errors=True)
+    pre_blockers: List[str] = []
+    ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="transport", force=force)
+    if ph_blk:
+        pre_blockers.append(ph_blk)
+    if plan.get("blockers") and not force:
+        pre_blockers.extend(plan["blockers"])
+    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, int(plan["cpCost"]), free=is_free, force=force)
+    if cp_blk:
+        pre_blockers.append(cp_blk)
+    if pre_blockers:
+        return print_blockers_and_fail(pre_blockers, plan.get("warnings"))
+
+    u_desc = ", ".join(f"{v} {k}" for k, v in plan["movingCounts"].items()) or "0 units"
+    ldr_desc = f" + {', '.join(format_leader_badge(x) for x in plan['leaders'])}" if plan["leaders"] else ""
+
+    if getattr(args, "react", False) and ctx.session_path and ctx.session:
+        ann = getattr(args, "announce", "") or f"{power} naval transports {u_desc}{ldr_desc}: {plan['origin']} -> {via_s} -> {plan['dest']} ({plan['cpCost']} CP)."
+        lbl = getattr(args, "label", "") or f"{power} transport {plan['origin']}->{plan['dest']}"
+        rc_r, outcome_r = check_reactions(
+            ctx,
+            sender=cp_power,
+            trigger="naval_transport",
+            origin=plan["origin"],
+            dest=plan["dest"],
+            to=list(getattr(args, "to", None) or []),
+            leader=bool(plan["leaders"]),
+            include_halleys=bool(getattr(args, "include_halleys", False)),
+            label=lbl,
+            announce=ann,
+        )
+        if rc_r != 0:
+            return rc_r
+        if outcome_r in ("waiting", "escalated"):
+            print(
+                f"[HOLD] Transport {plan['origin']} -> {plan['dest']} NOT yet executed in VASSAL while reaction check resolves. "
+                "Once cleared, re-run without `--react`."
+            )
+            return 0
+
+    post_batch(ctx, plan["actions"], actor=actor)
+    emit_override_audit(ctx, "transport", override_reason, power=cp_power)
+
+    cp_warn: Optional[str] = None
+    cp_summary = ""
+    if not is_free:
+        def _upd_tr(rt: dict) -> Tuple[dict, Optional[str]]:
+            imp, w = record_impulse_cp(rt, cp_power, plan["cpCost"])
+            if plan["startsSiege"] and plan["dest"] not in imp["siegesStarted"]:
+                imp["siegesStarted"].append(plan["dest"])
+            return imp, w
+
+        upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _upd_tr)
+        if upd_res:
+            imp, cp_warn = upd_res
+            cp_summary = format_cp_summary(imp)
+
+    violations = list(plan.get("blockers") or [])
+    if cp_warn:
+        violations.append(cp_warn)
+    val = make_validation(
+        violations,
+        [w for w in plan["warnings"] if w not in violations],
+        notes=[f"Rule 16.3 transport via {via_s} ({plan['cpCost']} CP)"] if not violations else [],
+    )
+    if ctx.as_json:
+        print(json.dumps({**plan, "cpWarning": cp_warn, "validation": val}, indent=2))
+        return 0
+
+    print(f"Transported {power}: {plan['origin']} -> {via_s} -> {plan['dest']} ({plan['cpCost']} CP): {u_desc}{ldr_desc}{cp_summary}")
+    for n in plan["notes"]:
+        print(f"  Split: {n}")
+    if plan.get("autoFlipped"):
+        print(f"  Auto-flipped unfortified port -> {power}: {', '.join(plan['autoFlipped'])}")
+    print_validation_lines(val)
     return 0
 
 
@@ -230,8 +470,7 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
     if resolved is None:
         return 2
     power, actor = resolved
-    force = bool(getattr(args, "force", False))
-    is_free = bool(getattr(args, "free", False))
+    force, is_free, override_reason = resolve_override(args, ctx)
 
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
@@ -250,6 +489,7 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
             power,
             args.origin,
             args.dest,
+            unit_spec=getattr(args, "units", None),
             count=args.count,
             unit_type=args.type,
             leader_names=leaders,
@@ -286,7 +526,31 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
     if pre_blockers:
         return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
 
-    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+    if getattr(args, "react", False) and ctx.session_path and ctx.session:
+        ann = getattr(args, "announce", "") or f"{power} sails {plan['shipsMoved']} ship(s): {plan['origin']} -> {plan['dest']}."
+        lbl = getattr(args, "label", "") or f"{power} sail {plan['origin']}->{plan['dest']}"
+        rc_r, outcome_r = check_reactions(
+            ctx,
+            sender=cp_power,
+            trigger="naval_move",
+            origin=plan["origin"],
+            dest=plan["dest"],
+            to=list(getattr(args, "to", None) or []),
+            include_halleys=bool(getattr(args, "include_halleys", False)),
+            label=lbl,
+            announce=ann,
+        )
+        if rc_r != 0:
+            return rc_r
+        if outcome_r in ("waiting", "escalated"):
+            print(
+                f"[HOLD] Sail {plan['origin']} -> {plan['dest']} NOT yet executed in VASSAL while reaction check resolves. "
+                "Once cleared, re-run without `--react`."
+            )
+            return 0
+
+    post_batch(ctx, plan["actions"], actor=actor)
+    emit_override_audit(ctx, "sail", override_reason, power=cp_power)
 
     cp_summary = ""
     cp_warn: Optional[str] = None
@@ -335,7 +599,7 @@ def cmd_deploy(args: argparse.Namespace, ctx: CliContext) -> int:
     if resolved is None:
         return 2
     power, actor = resolved
-    force = bool(getattr(args, "force", False))
+    force, _is_free, override_reason = resolve_override(args, ctx)
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
@@ -406,7 +670,8 @@ def cmd_deploy(args: argparse.Namespace, ctx: CliContext) -> int:
     if pre_blockers:
         return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
 
-    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+    post_batch(ctx, plan["actions"], actor=actor)
+    emit_override_audit(ctx, "deploy", override_reason, power=power)
     if ctx.as_json:
         print(json.dumps(plan, indent=2))
         return 0
@@ -427,7 +692,7 @@ def cmd_build(args: argparse.Namespace, ctx: CliContext) -> int:
     if resolved is None:
         return 2
     power, actor = resolved
-    force = bool(getattr(args, "force", False))
+    force, is_free, override_reason = resolve_override(args, ctx)
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
@@ -482,17 +747,18 @@ def cmd_build(args: argparse.Namespace, ctx: CliContext) -> int:
         pre_blockers.append(ph_blk)
     if not force and not is_gm_caller(ctx) and plan["validation"]["violations"]:
         pre_blockers.extend(plan["validation"]["violations"])
-    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, int(plan["cpCost"]), free=bool(args.free), force=force)
+    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, int(plan["cpCost"]), free=is_free, force=force)
     if cp_blk:
         pre_blockers.append(cp_blk)
     if pre_blockers:
         return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
 
-    http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+    post_batch(ctx, plan["actions"], actor=actor)
+    emit_override_audit(ctx, "build", override_reason, power=cp_power)
 
     cp_summary = ""
     val = dict(plan["validation"])
-    if not args.free:
+    if not is_free:
         upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, plan["cpCost"]))
         if upd:
             imp, cp_warn = upd
@@ -511,13 +777,40 @@ def cmd_build(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
-def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str) -> int:
+def execute_intercept_or_avoid(
+    ctx: CliContext,
+    *,
+    mode: str,
+    origin: str,
+    dest: str,
+    power_arg: Optional[str] = None,
+    units: Optional[str] = None,
+    leaders_arg: Optional[List[str]] = None,
+    move_all: bool = False,
+    attacker_origin: Optional[str] = None,
+    mod: int = 0,
+    roll: bool = False,
+    apply: bool = False,
+    no_apply: bool = False,
+    explicit_actor: Optional[str] = None,
+    override: Optional[str] = None,
+    force: bool = False,
+) -> Tuple[int, Optional[dict]]:
     """Shared handler for land/naval Interception (Rule 13.2/16.2) and Avoid Battle (Rule 13.3/16.2)."""
-    resolved = _resolve_power_and_actor(args, ctx)
-    if resolved is None:
-        return 2
-    power, actor = resolved
-    force = bool(getattr(args, "force", False))
+    actor = (
+        (normalize_role(explicit_actor) or normalize_power(explicit_actor) or str(explicit_actor))
+        if explicit_actor
+        else (ctx.actor or ctx.caller_role or "GM")
+    )
+    power = (
+        normalize_power(power_arg)
+        if power_arg
+        else (actor if actor in POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None))
+    )
+    if not power:
+        print("ERROR: Specify --power <Power> (or run inside a power pane).", file=sys.stderr)
+        return 2, None
+    eff_force, _is_free, override_reason = resolve_override_values(ctx, override=override, force=force)
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
@@ -526,34 +819,35 @@ def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str
     diplo = DiplomacyState.from_map(live_map)
     enforce_power_ownership(
         ctx, power, what=mode, diplo=diplo, allow_allied_minor=True,
-        force=force, explicit_actor=getattr(args, "actor", None),
+        force=eff_force, explicit_actor=explicit_actor,
     )
 
-    leaders = _parse_leaders_arg(args.leaders)
+    leaders = _parse_leaders_arg(leaders_arg)
     try:
         plan = plan_intercept_or_avoid(
             live_map,
             pool_pieces,
             map_json,
             power,
-            args.origin,
-            args.dest,
+            origin,
+            dest,
             mode=mode,
-            unit_spec=args.units,
+            unit_spec=units,
             leader_names=leaders,
-            move_all=bool(args.all),
-            attacker_origin=getattr(args, "attacker_origin", None),
-            mod=int(args.mod),
+            move_all=bool(move_all),
+            attacker_origin=attacker_origin,
+            mod=int(mod or 0),
             actor=actor,
         )
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        return 2
+        return 2, None
 
     is_naval = plan.get("modeKind") == "naval"
-    want_roll = bool(args.roll or args.apply)
-    if want_roll and not force and not is_gm_caller(ctx) and plan["validation"]["violations"]:
-        return print_blockers_and_fail(plan["validation"]["violations"], plan["validation"].get("warnings"))
+    want_roll = bool(roll or apply)
+    do_apply = want_roll and (not bool(no_apply))
+    if want_roll and not eff_force and not is_gm_caller(ctx) and plan["validation"]["violations"]:
+        return print_blockers_and_fail(plan["validation"]["violations"], plan["validation"].get("warnings")), None
 
     roll_res: Optional[dict] = None
     applied = False
@@ -569,9 +863,10 @@ def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str
         raw_sum = sum(dice[:2])
         total = raw_sum + plan["battleRating"] + cav_mod + plan["mod"]
         success = total >= 9
-        if success and args.apply and plan["actions"]:
-            http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+        if success and do_apply and plan["actions"]:
+            post_batch(ctx, plan["actions"], actor=actor)
             applied = True
+        emit_override_audit(ctx, mode, override_reason, power=power)
         roll_res = {
             "dice": dice[:2],
             "rawSum": raw_sum,
@@ -583,9 +878,10 @@ def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str
             "applied": applied,
         }
 
+    out_obj = {**plan, "roll": roll_res}
     if ctx.as_json:
-        print(json.dumps({**plan, "roll": roll_res}, indent=2))
-        return 0
+        print(json.dumps(out_obj, indent=2))
+        return 0, out_obj
 
     if is_naval:
         title = "Naval Interception (Rule 16.2)" if mode == "intercept" else "Naval Avoid Battle (Rule 16.2)"
@@ -600,13 +896,35 @@ def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str
         print(f"  Hint:    Response card 'Professional Rowers' (+/-2 to naval intercept/avoid) may be played before rolling (`./his react --trigger {trig}`).")
     if roll_res:
         verdict = "SUCCESS!" if roll_res["success"] else "FAILED (< 9)"
-        app_s = " [MOVED IN VASSAL]" if applied else (" (pass `--apply` to move stack)" if roll_res["success"] else "")
+        app_s = " [MOVED IN VASSAL]" if applied else (" (pass without `--no-apply` to move stack)" if roll_res["success"] else "")
         cav_roll_s = f" + cav({cav_mod:+d})" if cav_mod else ""
         print(f"  Roll:    2d6={roll_res['dice']} ({roll_res['rawSum']}) + battle({roll_res['battleRating']:+d}){cav_roll_s} + mod({roll_res['mod']:+d}) = {roll_res['total']} -> {verdict}{app_s}")
     else:
-        print("  Tip:     Pass `--roll --apply` to roll 2d6 and move the stack automatically on 9+.")
+        print("  Tip:     Pass `--roll` to roll 2d6 and move the stack automatically on 9+ (use `--no-apply` to roll without moving).")
     print_validation_lines(plan["validation"])
-    return 0
+    return 0, out_obj
+
+
+def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str) -> int:
+    rc, _ = execute_intercept_or_avoid(
+        ctx,
+        mode=mode,
+        origin=args.origin,
+        dest=args.dest,
+        power_arg=getattr(args, "power", None),
+        units=getattr(args, "units", None),
+        leaders_arg=list(getattr(args, "leaders", None) or []),
+        move_all=bool(getattr(args, "all", False)),
+        attacker_origin=getattr(args, "attacker_origin", None),
+        mod=int(getattr(args, "mod", 0) or 0),
+        roll=bool(getattr(args, "roll", False)),
+        apply=bool(getattr(args, "apply", False)),
+        no_apply=bool(getattr(args, "no_apply", False)),
+        explicit_actor=getattr(args, "actor", None),
+        override=getattr(args, "override", None),
+        force=bool(getattr(args, "force", False)),
+    )
+    return rc
 
 
 def cmd_intercept(args: argparse.Namespace, ctx: CliContext) -> int:
@@ -625,7 +943,7 @@ def cmd_retreat(args: argparse.Namespace, ctx: CliContext) -> int:
     if resolved is None:
         return 2
     power, actor = resolved
-    force = bool(getattr(args, "force", False))
+    force, _is_free, override_reason = resolve_override(args, ctx)
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
@@ -676,7 +994,8 @@ def cmd_retreat(args: argparse.Namespace, ctx: CliContext) -> int:
         return print_blockers_and_fail(plan["validation"]["violations"], plan["validation"].get("warnings"))
 
     if plan["actions"]:
-        http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+        post_batch(ctx, plan["actions"], actor=actor)
+    emit_override_audit(ctx, "retreat", override_reason, power=power)
     if ctx.as_json:
         print(json.dumps(plan, indent=2))
         return 0
@@ -718,8 +1037,9 @@ def _run_naval_battle(
         else [],
     )
     roll_res: Optional[dict] = None
+    post_gate: Optional[dict] = None
     if want_roll:
-        force = bool(getattr(args, "force", False))
+        force, _is_free, override_reason = resolve_override(args, ctx)
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
         pre_blockers: List[str] = []
         mod_blk = _check_combat_mod_allowed(ctx, rt_pre, int(args.att_mod), int(args.def_mod), force=force)
@@ -738,6 +1058,7 @@ def _run_naval_battle(
         lbl = f"Naval Battle in {loc_lbl}"
         d_att = roll_vassal_dice(ctx.base_url, count=info["attDice"], actor=info["attacker"], label=f"{lbl} — {info['attacker']}")["dice"]
         d_def = roll_vassal_dice(ctx.base_url, count=info["defDice"], actor=def_actor, label=f"{lbl} — {def_side}")["dice"]
+        emit_override_audit(ctx, "battle", override_reason, power=attacker)
         h_att = sum(1 for x in d_att if x >= 5)
         h_def = sum(1 for x in d_def if x >= 5)
         winner = info["attacker"] if h_att > h_def else def_side
@@ -748,6 +1069,8 @@ def _run_naval_battle(
         att_rem = (int(af.get("squadrons") or 0) - att_loss["squadronsLost"]) + (int(af.get("corsairs") or 0) - att_loss["corsairsLost"])
         def_rem = (int(df.get("squadrons") or 0) - def_loss["squadronsLost"]) + (int(df.get("corsairs") or 0) - def_loss["corsairsLost"])
         both_elim_survivor = (info["attacker"] if info["attDice"] > info["defDice"] else def_side) if (att_rem <= 0 and def_rem <= 0) else None
+        involved_sides = sorted({p for p in (info.get("attPowers") or [info["attacker"]]) + (info.get("defPowers") or [def_side]) if p in MAJOR_POWERS})
+        post_gate = _check_post_roll_gate(ctx, trigger="naval_combat_post", attacker=info["attacker"], combat_sides=involved_sides)
         roll_res = {
             "attRolls": d_att,
             "attHits": h_att,
@@ -757,10 +1080,11 @@ def _run_naval_battle(
             "attLosses": att_loss,
             "defLosses": def_loss,
             "bothEliminatedSurvivor": both_elim_survivor,
+            "postRollGate": post_gate,
         }
 
     if ctx.as_json:
-        print(json.dumps({**info, "validation": val, "roll": roll_res}, indent=2))
+        print(json.dumps({**info, "validation": val, "roll": roll_res, "postRollGate": post_gate}, indent=2))
         return 0
 
     af, df = info["attForces"], info["defForces"]
@@ -799,7 +1123,11 @@ def _run_naval_battle(
             print(f"  Tie-Breaker (Rule 16.2 Step 8): Both sides eliminated -> {roll_res['bothEliminatedSurvivor']} retains 1 naval unit ({info['attDice']}d vs {info['defDice']}d).")
         involved = set(info.get("attPowers") or [info["attacker"]]) | set(info.get("defPowers") or [])
         jan_s = " or Ottoman 'Janissaries' (+4d)" if "Ottoman" in involved else ""
-        print(f"  Post-Roll: Check 'Professional Rowers' (+/-3d){jan_s} via `./his react --trigger naval_combat_post` before applying casualties & `./his retreat`.")
+        if post_gate and post_gate.get("checked") and post_gate.get("allClear"):
+            att_note = " (you hold an eligible post-roll card if you wish to play it)" if post_gate.get("attackerEligible") else ""
+            print(f"  Post-Roll: [ALL CLEAR] 0 rival AI post-roll cards eligible{att_note} — apply casualties (`./his adjust`) & `./his retreat`!")
+        else:
+            print(f"  Post-Roll: [CHECK NEEDED] Eligible post-roll card(s) exist ('Professional Rowers'{jan_s}) — run `./his react --trigger naval_combat_post` before applying casualties & `./his retreat`.")
     print_validation_lines(val)
     return 0
 
@@ -834,8 +1162,9 @@ def _run_field_battle(
         else [],
     )
     roll_res: Optional[dict] = None
+    post_gate: Optional[dict] = None
     if want_roll:
-        force = bool(getattr(args, "force", False))
+        force, _is_free, override_reason = resolve_override(args, ctx)
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
         pre_blockers: List[str] = []
         mod_blk = _check_combat_mod_allowed(ctx, rt_pre, int(args.att_mod), int(args.def_mod), force=force)
@@ -852,13 +1181,23 @@ def _run_field_battle(
         lbl = f"Field Battle at {info['space']}"
         d_att = roll_vassal_dice(ctx.base_url, count=info["attDice"], actor=info["attacker"], label=f"{lbl} — {info['attacker']}")["dice"]
         d_def = roll_vassal_dice(ctx.base_url, count=info["defDice"], actor=def_actor, label=f"{lbl} — {info['primaryDefender']}")["dice"]
+        emit_override_audit(ctx, "battle", override_reason, power=attacker)
         h_att = sum(1 for x in d_att if x >= 5)
         h_def = sum(1 for x in d_def if x >= 5)
         winner = info["attacker"] if h_att > h_def else info["primaryDefender"]
-        roll_res = {"attRolls": d_att, "attHits": h_att, "defRolls": d_def, "defHits": h_def, "winner": winner}
+        involved_sides = sorted({p for p in (info.get("attPowers") or []) + (info.get("defPowers") or []) if p in MAJOR_POWERS})
+        post_gate = _check_post_roll_gate(ctx, trigger="field_battle_post", attacker=info["attacker"], combat_sides=involved_sides)
+        roll_res = {
+            "attRolls": d_att,
+            "attHits": h_att,
+            "defRolls": d_def,
+            "defHits": h_def,
+            "winner": winner,
+            "postRollGate": post_gate,
+        }
 
     if ctx.as_json:
-        print(json.dumps({**info, "validation": val, "roll": roll_res}, indent=2))
+        print(json.dumps({**info, "validation": val, "roll": roll_res, "postRollGate": post_gate}, indent=2))
         return 0
 
     af, df = info["attForces"], info["defForces"]
@@ -872,6 +1211,11 @@ def _run_field_battle(
         print(f"  Roll Attacker ({info['attDice']}d6): {roll_res['attRolls']} -> {roll_res['attHits']} hit(s) (defender takes {roll_res['attHits']} loss(es))")
         print(f"  Roll Defender ({info['defDice']}d6): {roll_res['defRolls']} -> {roll_res['defHits']} hit(s) (attacker takes {roll_res['defHits']} loss(es))")
         print(f"  Winner: {roll_res['winner']} (ties go to defender). Apply simultaneous losses with `./his adjust` and retreat loser (`./his retreat`).")
+        if post_gate and post_gate.get("checked") and post_gate.get("allClear"):
+            att_note = " (you hold Janissaries if you wish to play it)" if post_gate.get("attackerEligible") else ""
+            print(f"  Post-Roll: [ALL CLEAR] 0 rival AI post-roll cards eligible{att_note}.")
+        elif post_gate and post_gate.get("checked"):
+            print("  Post-Roll: [CHECK NEEDED] Ottoman holds 'Janissaries' — run `./his react --trigger field_battle_post` before applying losses!")
     print_validation_lines(val)
     return 0
 
@@ -885,9 +1229,10 @@ def cmd_battle(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
     diplo = DiplomacyState.from_map(live_map)
+    force, _is_free, _ov = resolve_override(args, ctx)
     enforce_power_ownership(
         ctx, attacker, what="battle", diplo=diplo, allow_allied_minor=True,
-        force=bool(getattr(args, "force", False)), explicit_actor=getattr(args, "actor", None),
+        force=force, explicit_actor=getattr(args, "actor", None),
     )
     sp_idx, sea_idx = get_space_lookup()
     _sp_canon, sea_canon = resolve_space_name(args.space, sp_idx, sea_idx)
@@ -900,13 +1245,12 @@ def cmd_battle(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Validate & compute (and optionally `--roll` / `--capture`) a Rule 15.1 Siege Assault."""
+    """Validate & compute (and optionally --roll / --react) a Rule 15.1 Siege Assault."""
     attacker = normalize_power(args.attacker) if args.attacker else resolve_actor(args, ctx)
     if attacker not in POWERS:
         print("ERROR: Specify --attacker <Power> (or run inside a Power AI pane).", file=sys.stderr)
         return 2
-    force = bool(getattr(args, "force", False))
-    is_free = bool(getattr(args, "free", False))
+    force, is_free, override_reason = resolve_override(args, ctx)
 
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
@@ -959,10 +1303,35 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
         if pre_blockers:
             rc = print_blockers_and_fail(pre_blockers, info.get("warnings"))
             if not info["legal"]:
-                print("Re-run with --force only if permitted by a special event (e.g. Roxelana / Scots Raid).", file=sys.stderr)
+                print("Re-run with --override '<reason>' (or --force) only if permitted by a special event (e.g. Roxelana / Scots Raid).", file=sys.stderr)
             return rc
 
+        if getattr(args, "react", False) and ctx.session_path and ctx.session:
+            ann = getattr(args, "announce", "") or f"{attacker} declares Siege Assault on {info['space']} ({info['attDice']}d6 vs {info['defDice']}d6)."
+            lbl = getattr(args, "label", "") or f"{attacker} assault {info['space']}"
+            att_has_leader = bool((info.get("attForces") or {}).get("leaders"))
+            rc_r, outcome_r = check_reactions(
+                ctx,
+                sender=cp_power,
+                trigger="assault",
+                dest=info["space"],
+                to=list(getattr(args, "to", None) or []),
+                leader=att_has_leader,
+                include_halleys=bool(getattr(args, "include_halleys", False)),
+                label=lbl,
+                announce=ann,
+            )
+            if rc_r != 0:
+                return rc_r
+            if outcome_r in ("waiting", "escalated"):
+                print(
+                    f"[HOLD] Siege Assault on {info['space']} NOT yet rolled while reaction check resolves. "
+                    "Once cleared, re-run without `--react`."
+                )
+                return 0
+
     roll_res: Optional[dict] = None
+    post_gate: Optional[dict] = None
     captured = False
     cp_warn: Optional[str] = None
     if args.roll:
@@ -983,30 +1352,38 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
         def_eliminated = (h_att >= 1) if info["emptyFort"] else (h_att >= info["defForces"]["total"])
         att_survives = (info["attForces"]["total"] - h_def) > 0
         falls = def_eliminated and att_survives
+        involved_sides = sorted({p for p in [info["attacker"]] + list(info.get("defPowers") or []) if p in MAJOR_POWERS})
+        post_gate = _check_post_roll_gate(ctx, trigger="assault_post", attacker=info["attacker"], combat_sides=involved_sides)
         roll_res = {
             "attRolls": d_att,
             "attHits": h_att,
             "defRolls": d_def,
             "defHits": h_def,
             "fortFalls": falls,
+            "postRollGate": post_gate,
         }
+        emit_override_audit(ctx, "assault", override_reason, power=cp_power)
         if assault_cp > 0:
             upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, assault_cp))
             if upd:
                 _imp, cp_warn = upd
 
-        if falls and args.capture:
+        want_capture = bool(getattr(args, "capture", False)) or (
+            not bool(getattr(args, "no_capture", False))
+            and bool(post_gate and post_gate.get("checked") and post_gate.get("allClear"))
+        )
+        if falls and want_capture:
             if info["key"]:
                 plan = plan_key_capture(live_map, state["maps"]["Power Cards"], map_json, info["space"], attacker, actor=attacker)
                 if plan["actions"]:
-                    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+                    post_batch(ctx, plan["actions"], actor=attacker)
                     captured = True
             else:
                 decoded, _ = decode_spaces(live_map, map_json)
                 hid = decoded[info["space"]].get("hexMarkerId")
                 cmd = (POWERS.get(attacker) or {}).get("controlCommand")
                 if hid and cmd:
-                    http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": hid, "command": cmd, "actor": attacker})
+                    http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": hid, "command": cmd, "actor": attacker, "viewer": ctx.viewer})
                     captured = True
     elif rt_cur is not None:
         imp = rt_cur.get("impulse") or {}
@@ -1027,7 +1404,7 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
     )
 
     if ctx.as_json:
-        print(json.dumps({**info, "roll": roll_res, "captured": captured, "validation": val}, indent=2))
+        print(json.dumps({**info, "roll": roll_res, "captured": captured, "postRollGate": post_gate, "validation": val}, indent=2))
         return 0
 
     af, df = info["attForces"], info["defForces"]
@@ -1047,10 +1424,15 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"  Roll Attacker ({info['attDice']}d6): {roll_res['attRolls']} -> {roll_res['attHits']} hit(s)")
         if info["defDice"] > 0:
             print(f"  Roll Defender ({info['defDice']}d6): {roll_res['defRolls']} -> {roll_res['defHits']} hit(s)")
+        if post_gate and post_gate.get("checked") and post_gate.get("allClear"):
+            att_note = " (you hold Siege Artillery if you wish to play it)" if post_gate.get("attackerEligible") else ""
+            print(f"  Post-Roll: [ALL CLEAR] 0 rival AI 'Siege Artillery' cards eligible{att_note}.")
+        elif post_gate and post_gate.get("checked"):
+            print("  Post-Roll: [CHECK NEEDED] Eligible 'Siege Artillery' card exists — run `./his react --trigger assault_post` before finalizing capture/casualties!")
         if roll_res["fortFalls"]:
             print(
                 f"  RESULT: {info['space']} FALLS to {attacker}!"
-                + (" (Control/Key captured!)" if captured else f" Run `./his {'capture-key' if info['key'] else 'flip'} {info['space']}` & apply casualties.")
+                + (" (Control/Key captured!)" if captured else f" Run `./his flip {info['space']} --controller {attacker}` & apply casualties.")
             )
         else:
             print("  RESULT: Assault repulsed — apply casualties (`./his adjust`) and check Rule 15.3 siege outnumbering.")
@@ -1059,9 +1441,8 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Compute (and optionally `--roll`) Rule 16.4 Ottoman Piracy & Anti-Piracy dice."""
-    force = bool(getattr(args, "force", False))
-    is_free = bool(getattr(args, "free", False))
+    """Compute (and optionally `--roll` / `--react`) Rule 16.4 Ottoman Piracy & Anti-Piracy dice."""
+    force, is_free, override_reason = resolve_override(args, ctx)
     enforce_power_ownership(
         ctx, "Ottoman", what="piracy", allowed_powers=("Ottoman",),
         force=force, explicit_actor=getattr(args, "actor", None),
@@ -1071,8 +1452,10 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: Unknown target power '{args.target}'.", file=sys.stderr)
         return 2
     map_json = load_map_json()
-    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards,Land/Naval Units"})
     live_map = state["maps"]["Map"]
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+    pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
     gp = state.get("globalProperties") or {}
     try:
         info = compute_piracy_combat(live_map, map_json, args.sea_zone, target, global_props=gp)
@@ -1084,6 +1467,8 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
     rt_for_val: Optional[dict] = None
     cp_warn: Optional[str] = None
     pir_cp = 0 if is_free else 2
+    marker_placed = False
+    corsairs_eliminated = 0
     if args.roll:
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
         pre_val = validate_piracy_posthoc(live_map, map_json, info["seaZone"], target, info, global_props=gp, runtime=rt_pre)
@@ -1099,6 +1484,28 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
         if pre_blockers:
             return print_blockers_and_fail(pre_blockers, pre_val.get("warnings"))
 
+        if getattr(args, "react", False) and ctx.session_path and ctx.session:
+            ann = getattr(args, "announce", "") or f"Ottoman initiates Piracy in {info['seaZone']} targeting {target} (2 CP)."
+            lbl = getattr(args, "label", "") or f"Ottoman piracy {info['seaZone']} vs {target}"
+            rc_r, outcome_r = check_reactions(
+                ctx,
+                sender="Ottoman",
+                trigger="piracy",
+                dest=info["seaZone"],
+                to=list(getattr(args, "to", None) or []) + ([target] if target in MAJOR_POWERS else []),
+                include_halleys=bool(getattr(args, "include_halleys", False)),
+                label=lbl,
+                announce=ann,
+            )
+            if rc_r != 0:
+                return rc_r
+            if outcome_r in ("waiting", "escalated"):
+                print(
+                    f"[HOLD] Piracy in {info['seaZone']} vs {target} NOT yet rolled while reaction check resolves. "
+                    "Once cleared, re-run without `--react`."
+                )
+                return 0
+
         anti_dice = int(info["antiPiracyDice"])
         pir_dice = int(info["piracyDice"])
         d_anti: List[int] = []
@@ -1113,7 +1520,51 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
         if surviving_dice > 0:
             d_pir = roll_vassal_dice(ctx.base_url, count=surviving_dice, actor="Ottoman", label=f"Ottoman Piracy in {info['seaZone']} vs {target}")["dice"]
             h_pir = sum(1 for x in d_pir if x >= 5)
-        roll_res = {"antiRolls": d_anti, "antiHits": h_anti, "survivingPiracyDice": surviving_dice, "piracyRolls": d_pir, "piracyHits": h_pir}
+
+        if not bool(getattr(args, "no_apply", False)):
+            apply_actions: List[dict] = []
+            # Move an offboard Piracy marker from Power Cards to the target sea zone
+            pir_piece = next(
+                (p for p in (pc_map.get("pieces") or []) if norm_key(str(p.get("basicName") or "")) == "piracy"),
+                None,
+            )
+            if pir_piece is not None:
+                dest_sz = sea_zone_move_payload(info["seaZone"], map_json)
+                apply_actions.append({"op": "move", "pieceId": pir_piece["id"], "actor": "Ottoman", **dest_sz})
+                marker_placed = True
+            # Auto-remove corsairs eliminated by anti-piracy hits (Rule 16.4 Step 3 -> next Turn Track)
+            loss_n = min(h_anti, int(info["corsairs"]))
+            if loss_n > 0:
+                _, sea_pieces = decode_spaces(live_map, map_json)
+                try:
+                    adj_plan = plan_unit_adjustment(
+                        None,
+                        sea_pieces.get(info["seaZone"], []),
+                        pool_pieces,
+                        "Ottoman",
+                        "corsair",
+                        -loss_n,
+                        dest_payload=sea_zone_move_payload(info["seaZone"], map_json),
+                        actor="Ottoman",
+                        eliminated_ships=True,
+                    )
+                    apply_actions.extend(adj_plan["actions"])
+                    corsairs_eliminated = loss_n
+                except ValueError:
+                    pass
+            if apply_actions:
+                post_batch(ctx, apply_actions, actor="Ottoman")
+
+        emit_override_audit(ctx, "piracy", override_reason, power="Ottoman")
+        roll_res = {
+            "antiRolls": d_anti,
+            "antiHits": h_anti,
+            "survivingPiracyDice": surviving_dice,
+            "piracyRolls": d_pir,
+            "piracyHits": h_pir,
+            "markerPlaced": marker_placed,
+            "corsairsEliminated": corsairs_eliminated,
+        }
         if pir_cp > 0:
             upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: (*record_impulse_cp(rt, "Ottoman", pir_cp), dict(rt)))
             if upd:
@@ -1140,8 +1591,10 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
     ldrs = ", ".join(f"{l['name']}(+{l['piracy']})" for l in info["ottomanLeaders"]) or "none"
     print(f"  Ottoman Piracy: {info['corsairs']} corsair(s) | leaders={ldrs} => {info['piracyDice']}d6 | Piracy VP={info['currentPiracyVP']}/10")
     if roll_res:
-        print(f"  Anti-Piracy Roll: {roll_res['antiRolls']} -> {roll_res['antiHits']} hit(s) (eliminate {roll_res['antiHits']} corsair(s))")
-        print(f"  Piracy Roll ({roll_res['survivingPiracyDice']}d6): {roll_res['piracyRolls']} -> {roll_res['piracyHits']} hit(s)!")
+        elim_s = f" [{corsairs_eliminated} corsair(s) sent to Turn Track]" if corsairs_eliminated else (f" (eliminate {roll_res['antiHits']} corsair(s))" if roll_res["antiHits"] else "")
+        mk_s = " [Piracy marker placed]" if marker_placed else ""
+        print(f"  Anti-Piracy Roll: {roll_res['antiRolls']} -> {roll_res['antiHits']} hit(s){elim_s}")
+        print(f"  Piracy Roll ({roll_res['survivingPiracyDice']}d6): {roll_res['piracyRolls']} -> {roll_res['piracyHits']} hit(s)!{mk_s}")
         if roll_res["piracyHits"] > 0:
             print(f"  Target ({target}) must satisfy {roll_res['piracyHits']} piracy hit(s): +1 Piracy VP (max {info['vpCapRemaining']} left), give 1 random card, or eliminate 1 squadron in/bordering {info['seaZone']}.")
     print_validation_lines(val)
@@ -1149,17 +1602,34 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Remove casualties (`-N`) or add event units (`+N`) with automatic 1/2/4/6 denomination making-change."""
+    """Remove casualties (`--units -1merc,-3reg` or `--type ... --delta -N`) or add event units (`+N`)."""
     actor = resolve_actor(args, ctx)
     power = normalize_power(args.power) if args.power else (actor if actor in POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None))
     if not power:
         print("ERROR: Specify --power <Power> (or run inside a power pane).", file=sys.stderr)
         return 2
+    force, _is_free, override_reason = resolve_override(args, ctx)
 
-    delta = int(args.delta) if getattr(args, "delta", None) is not None else int(getattr(args, "count", 0))
-    if delta == 0:
-        print("ERROR: Provide non-zero --delta (e.g. -1 for casualty, or +2 for event units).", file=sys.stderr)
-        return 2
+    raw_units = getattr(args, "units", None)
+    deltas_by_kind: Dict[str, int] = {}
+    if raw_units:
+        try:
+            deltas_by_kind = parse_signed_unit_spec(raw_units)
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+        if not deltas_by_kind:
+            print("ERROR: Provide non-zero --units (e.g. --units -1merc,-3reg or +2merc).", file=sys.stderr)
+            return 2
+    else:
+        if not args.type:
+            print("ERROR: Provide --units (e.g. '-1merc,-3reg') or --type <kind> --delta <N>.", file=sys.stderr)
+            return 2
+        delta = int(args.delta) if getattr(args, "delta", None) is not None else int(getattr(args, "count", 0) or 0)
+        if delta == 0:
+            print("ERROR: Provide non-zero --delta (e.g. -1 for casualty, or +2 for event units).", file=sys.stderr)
+            return 2
+        deltas_by_kind = {args.type: delta}
 
     map_json = load_map_json()
     sp_idx, sea_idx = get_space_lookup()
@@ -1175,7 +1645,7 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
     diplo = DiplomacyState.from_map(live_map)
     enforce_power_ownership(
         ctx, power, what="adjust", diplo=diplo, allow_allied_minor=True,
-        force=bool(getattr(args, "force", False)), explicit_actor=getattr(args, "actor", None),
+        force=force, explicit_actor=getattr(args, "actor", None),
     )
     pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
     decoded, sea_pieces = decode_spaces(live_map, map_json)
@@ -1187,83 +1657,151 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
     else:
         dest_payload = sea_zone_move_payload(sea_name, map_json)
 
-    plan = plan_unit_adjustment(
-        decoded[sp_name] if sp_name else None,
-        sea_pieces.get(sea_name, []) if sea_name else None,
-        pool_pieces,
-        power,
-        args.type,
-        delta,
-        dest_payload=dest_payload,
-        actor=actor,
-        eliminated_ships=bool(getattr(args, "eliminated", False)),
-        commands_by_id=commands_by_id,
-    )
-
+    to_pool = bool(getattr(args, "to_pool", False))
+    plans: List[dict] = []
+    all_actions: List[dict] = []
+    used_pool_ids: set = set()
+    used_removed_ids: set = set()
+    all_violations: List[str] = []
+    all_warnings: List[str] = []
+    all_notes: List[str] = []
     rt = load_runtime_optional(ctx)
-    val = validate_build_posthoc(
-        decoded[sp_name] if sp_name else None,
-        power,
-        plan["kind"],
-        delta,
-        diplo=diplo,
-        runtime=rt,
-        sl_active=sl_active,
-        global_props=gp,
+
+    for raw_kind, delta_v in deltas_by_kind.items():
+        # Default naval removals to next Turn Track (`eliminated_ships=True`) per Rule 16.2/16.4 unless `--to-pool`
+        is_naval_removal = delta_v < 0 and (raw_kind in NAVAL_UNIT_KINDS or norm_key(raw_kind) in ("sq", "sqdn", "squadron", "ship", "cor", "corsair"))
+        eff_elim = bool(getattr(args, "eliminated", False)) or (is_naval_removal and not to_pool)
+        avail_pool = [p for p in pool_pieces if p.get("id") not in used_pool_ids]
+        sp_obj_adj = None
+        if sp_name:
+            sp_obj_adj = dict(decoded[sp_name])
+            sp_obj_adj["landUnits"] = [u for u in sp_obj_adj["landUnits"] if u["id"] not in used_removed_ids]
+            sp_obj_adj["navalUnits"] = [u for u in sp_obj_adj["navalUnits"] if u["id"] not in used_removed_ids]
+        sea_adj = [p for p in sea_pieces.get(sea_name, []) if p.get("id") not in used_removed_ids] if sea_name else None
+
+        sub_plan = plan_unit_adjustment(
+            sp_obj_adj,
+            sea_adj,
+            avail_pool,
+            power,
+            raw_kind,
+            delta_v,
+            dest_payload=dest_payload,
+            actor=actor,
+            eliminated_ships=eff_elim,
+            commands_by_id=commands_by_id,
+        )
+        for act in sub_plan["actions"]:
+            if act.get("op") == "move" and act.get("map") == "Map" and act.get("pieceId"):
+                used_pool_ids.add(act["pieceId"])
+            elif act.get("pieceId") and (act.get("map") == "Land/Naval Units" or act.get("op") == "command"):
+                used_removed_ids.add(act["pieceId"])
+        plans.append({**sub_plan, "delta": delta_v})
+        all_actions.extend(sub_plan["actions"])
+
+        sub_val = validate_build_posthoc(
+            decoded[sp_name] if sp_name else None,
+            power,
+            sub_plan["kind"],
+            delta_v,
+            diplo=diplo,
+            runtime=rt,
+            sl_active=sl_active,
+            global_props=gp,
+        )
+        all_violations.extend(sub_val.get("violations") or [])
+        all_warnings.extend(sub_val.get("warnings") or [])
+        all_notes.extend(sub_val.get("notes") or [])
+
+    val = make_validation(
+        list(dict.fromkeys(all_violations)),
+        list(dict.fromkeys(all_warnings)),
+        list(dict.fromkeys(all_notes)),
     )
+    primary_plan = plans[0] if len(plans) == 1 else {
+        "kind": ",".join(p["kind"] for p in plans),
+        "plans": plans,
+        "removed": [x for p in plans for x in p["removed"]],
+        "added": [x for p in plans for x in p["added"]],
+        "actions": all_actions,
+    }
 
     if args.dry_run:
         if ctx.as_json:
-            print(json.dumps({**plan, "validation": val}, indent=2))
+            print(json.dumps({**primary_plan, "validation": val}, indent=2))
             return 0
         loc_lbl = sp_name or sea_name
-        print(f"[DRY-RUN] Adjust {power} {plan['kind']} at {loc_lbl} (delta={delta:+d}):")
-        print(f"  Remove: {plan['removed'] or '(none)'}")
-        print(f"  Add:    {plan['added'] or '(none)'}")
-        print(f"  Batch:  {len(plan['actions'])} step(s)")
+        for sp_p in plans:
+            print(f"[DRY-RUN] Adjust {power} {sp_p['kind']} at {loc_lbl} (delta={sp_p['delta']:+d}): remove={sp_p['removed'] or '(none)'} | add={sp_p['added'] or '(none)'}")
+        print(f"  Batch:  {len(all_actions)} step(s)")
         print_validation_lines(val)
         return 0
 
-    resp = http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+    resp = post_batch(ctx, all_actions, actor=actor)
+    emit_override_audit(ctx, "adjust", override_reason, power=power)
     if ctx.as_json:
-        print(json.dumps({"plan": plan, "response": resp, "validation": val}, indent=2))
+        print(json.dumps({"plan": primary_plan, "response": resp, "validation": val}, indent=2))
         return 0
     loc_lbl = sp_name or sea_name
-    tot_s = f" ({plan['currentTotal']} -> {plan['targetTotal']})" if "currentTotal" in plan else ""
+    parts_s = ", ".join(
+        f"{p['delta']:+d} {p['kind']}" + (f" ({p['currentTotal']} -> {p['targetTotal']})" if "currentTotal" in p else "")
+        for p in plans
+    )
     print(
-        f"Adjusted {power} {plan['kind']} at {loc_lbl} ({delta:+d}){tot_s}: "
-        f"removed={len(plan['removed'])}, added={len(plan['added'])} (logSeq=#{resp.get('logSeq', '?')})"
+        f"Adjusted {power} at {loc_lbl}: {parts_s} "
+        f"(removed={len(primary_plan['removed'])}, added={len(primary_plan['added'])}, logSeq=#{resp.get('logSeq', '?')})"
     )
     print_validation_lines(val)
     return 0
 
 
 def register_military_subcommands(add_sub: SubparserAdder) -> None:
-    """Register military movement, recruitment, naval/land combat, assault, piracy, and unit-adjust subcommands."""
-    p_mc = add_sub("march", help="Piece-ID-free 1-step land march with auto counter-splitting and rules guardrails.")
-    p_mc.add_argument("origin", help="Origin space.")
-    p_mc.add_argument("dest", help="Adjacent destination space.")
+    """Register military movement, transport, recruitment, naval/land combat, assault, piracy, and unit-adjust subcommands."""
+    p_mc = add_sub("march", help="Land march (1-step or multi-step route) with auto-split, optional --flip (+1 CP/space), and --react.")
+    p_mc.add_argument("spaces", nargs="+", help="Origin followed by 1+ consecutive destination spaces (e.g. Vienna Buda or Brussels Liege Metz).")
     p_mc.add_argument("--units", default=None, help="Unit spec e.g. '4reg,2merc,1cav'.")
     p_mc.add_argument("--leaders", default=None, help="Comma-separated leader name(s) e.g. 'Suleiman,Ibrahim'.")
     p_mc.add_argument("--all", action="store_true", help="Move all own land units and army leaders in origin.")
+    p_mc.add_argument("--flip", action="store_true", help="Also spend +1 CP per unfortified enemy space entered (with LOC) to flip control (Rule 12.2).")
     p_mc.add_argument("--power", default=None, help="Moving power (auto-detected).")
     p_mc.add_argument("--actor", default=None, help="Actor attribution / override.")
+    _add_react_flags(p_mc)
     p_mc.add_argument("--free", action="store_true", help="Do not charge CP in impulse ledger (e.g. Event move).")
     p_mc.add_argument("--force", action="store_true", help="Override command-cap / solo-leader / war / turn-order guardrails.")
+    _add_override_flag(p_mc)
     p_mc.add_argument("--dry-run", action="store_true", help="Preview plan without mutating VASSAL.")
     p_mc.set_defaults(func=cmd_march)
 
-    p_sl = add_sub("sail", help="Piece-ID-free 1-step naval move (Port <-> Sea Zone or Sea <-> Sea) with adjacency checks.")
+    p_tr = add_sub("transport", help="Rule 16.3 Naval Transport (port -> friendly sea chain -> port) with auto-split, --flip, and --react.")
+    p_tr.add_argument("origin", help="Origin port space.")
+    p_tr.add_argument("dest", help="Destination port space.")
+    p_tr.add_argument("--units", default=None, help="Unit spec (max 5 land units, e.g. '4reg,1cav').")
+    p_tr.add_argument("--leaders", default=None, help="Comma-separated army leader name(s).")
+    p_tr.add_argument("--all", action="store_true", help="Transport all own land units (up to 5) and army leaders in origin.")
+    p_tr.add_argument("--flip", action="store_true", help="Also spend +1 CP to flip unfortified enemy destination port (with LOC, Rule 12.2).")
+    p_tr.add_argument("--power", default=None, help="Transporting power (auto-detected).")
+    p_tr.add_argument("--actor", default=None, help="Actor attribution / override.")
+    _add_react_flags(p_tr)
+    p_tr.add_argument("--free", action="store_true", help="Do not charge CP in impulse ledger.")
+    p_tr.add_argument("--force", action="store_true", help="Override transport / war / turn-order guardrails.")
+    _add_override_flag(p_tr)
+    p_tr.add_argument("--dry-run", action="store_true", help="Preview plan without mutating VASSAL.")
+    p_tr.set_defaults(func=cmd_transport)
+
+    p_sl = add_sub("sail", help="Rule 16.1 1-step naval move (Port <-> Sea or Sea <-> Sea) with --units and optional --react.")
     p_sl.add_argument("origin", help="Origin port or sea zone.")
     p_sl.add_argument("dest", help="Adjacent destination port or sea zone.")
-    p_sl.add_argument("--count", type=int, default=None, help="Number of naval units to move (default: all matching).")
-    p_sl.add_argument("--type", default=None, help="Filter by 'squadron' or 'corsair'.")
+    p_sl.add_argument("--units", default=None, help="Naval unit spec e.g. '2sqdn,1cor' (uniform grammar).")
+    p_sl.add_argument("--count", type=int, default=None, help="Legacy: number of naval units to move (prefer --units).")
+    p_sl.add_argument("--type", default=None, help="Legacy: filter by 'squadron' or 'corsair' (prefer --units).")
     p_sl.add_argument("--leaders", default=None, help="Comma-separated naval leader(s) e.g. 'Barbarossa'.")
     p_sl.add_argument("--all", action="store_true", help="Move all own naval units and naval leaders in origin.")
     p_sl.add_argument("--power", default=None, help="Moving power (auto-detected).")
     p_sl.add_argument("--actor", default=None, help="Actor attribution / override.")
+    _add_react_flags(p_sl)
     p_sl.add_argument("--free", action="store_true", help="Do not charge CP in impulse ledger.")
     p_sl.add_argument("--force", action="store_true", help="Override adjacency / port / turn-order guardrails.")
+    _add_override_flag(p_sl)
     p_sl.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_sl.set_defaults(func=cmd_sail)
 
@@ -1278,6 +1816,7 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_dp.add_argument("--power", default=None, help="Deploying power (auto-detected).")
     p_dp.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_dp.add_argument("--force", action="store_true", help="Override phase / turn-order / path guardrails.")
+    _add_override_flag(p_dp)
     p_dp.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_dp.set_defaults(func=cmd_deploy)
 
@@ -1288,10 +1827,11 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_bl.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_bl.add_argument("--free", action="store_true", help="Do not debit impulse CP ledger (e.g. Event free build).")
     p_bl.add_argument("--force", action="store_true", help="Override Rule 12 / phase / turn-order guardrails.")
+    _add_override_flag(p_bl)
     p_bl.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_bl.set_defaults(func=cmd_build)
 
-    p_ic = add_sub("intercept", help="Rule 13.2 Land / Rule 16.2 Naval Interception calculator, 2d6 roll (`--roll`), and optional auto-move (`--apply`).")
+    p_ic = add_sub("intercept", help="Rule 13.2 Land / Rule 16.2 Naval Interception (`--roll` auto-moves on 9+ unless `--no-apply`).")
     p_ic.add_argument("origin", help="Origin space, port, or sea zone of intercepting stack.")
     p_ic.add_argument("dest", help="Target space, port, or sea zone being entered.")
     p_ic.add_argument("--units", default=None, help="Unit spec e.g. '4reg,1cav' or '2sqdn,1cor' (default: all own units).")
@@ -1301,11 +1841,13 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_ic.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_ic.add_argument("--mod", type=int, default=0, help="Extra die modifier (note: Ottoman land cavalry +/-1 is auto-included).")
     p_ic.add_argument("--force", action="store_true", help="Override validation guardrails.")
-    p_ic.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6.")
-    p_ic.add_argument("--apply", action="store_true", help="Roll 2d6 and move the stack automatically if 9+.")
+    _add_override_flag(p_ic)
+    p_ic.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 and auto-move stack on 9+.")
+    p_ic.add_argument("--apply", action="store_true", help="Alias for --roll (auto-moves on 9+).")
+    p_ic.add_argument("--no-apply", action="store_true", help="Roll 2d6 without moving the stack on 9+.")
     p_ic.set_defaults(func=cmd_intercept)
 
-    p_av = add_sub("avoid", help="Rule 13.3 Land / Rule 16.2 Naval Avoid Battle calculator, 2d6 roll (`--roll`), and optional auto-move (`--apply`).")
+    p_av = add_sub("avoid", help="Rule 13.3 Land / Rule 16.2 Naval Avoid Battle (`--roll` auto-moves on 9+ unless `--no-apply`).")
     p_av.add_argument("origin", help="Attacked space or sea zone to avoid battle from.")
     p_av.add_argument("dest", help="Adjacent friendly space, port, or sea zone to avoid into.")
     p_av.add_argument("--units", default=None, help="Unit spec e.g. '4reg,1cav' or '2sqdn,1cor' (default: all own units).")
@@ -1316,8 +1858,10 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_av.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_av.add_argument("--mod", type=int, default=0, help="Extra die modifier (note: Ottoman land cavalry +/-1 is auto-included).")
     p_av.add_argument("--force", action="store_true", help="Override validation guardrails.")
-    p_av.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6.")
-    p_av.add_argument("--apply", action="store_true", help="Roll 2d6 and move the stack automatically if 9+.")
+    _add_override_flag(p_av)
+    p_av.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 and auto-move stack on 9+.")
+    p_av.add_argument("--apply", action="store_true", help="Alias for --roll (auto-moves on 9+).")
+    p_av.add_argument("--no-apply", action="store_true", help="Roll 2d6 without moving the stack on 9+.")
     p_av.set_defaults(func=cmd_avoid)
 
     p_rt = add_sub("retreat", help="Post-battle land (Rule 14) or naval (Rule 16.2) retreat with counter-splitting & validation.")
@@ -1330,10 +1874,11 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_rt.add_argument("--power", default=None, help="Retreating power (auto-detected).")
     p_rt.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_rt.add_argument("--force", action="store_true", help="Override retreat legality / ownership guardrails.")
+    _add_override_flag(p_rt)
     p_rt.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
     p_rt.set_defaults(func=cmd_retreat)
 
-    p_bt = add_sub("battle", help="Compute (and optionally --roll) a Rule 14 Field Battle or Rule 16.2 Naval Battle (`--naval` / sea zone).")
+    p_bt = add_sub("battle", help="Compute (and optionally --roll w/ inline post-roll gate) Rule 14 Land or Rule 16.2 Naval Battle.")
     p_bt.add_argument("space", help="Battle space or sea zone.")
     p_bt.add_argument("--attacker", default=None, help="Attacking power (auto-detected).")
     p_bt.add_argument("--defender", default=None, help="Specific defending power (for multi-power naval battles).")
@@ -1343,39 +1888,49 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_bt.add_argument("--def-mod", type=int, default=0, help="Defender extra dice (e.g. combat card).")
     p_bt.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_bt.add_argument("--force", action="store_true", help="Override ownership / modifier / validation guardrails.")
-    p_bt.add_argument("--roll", action="store_true", help="Roll native VASSAL dice for both sides.")
+    _add_override_flag(p_bt)
+    p_bt.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and run zero-leak post-roll gate.")
     p_bt.add_argument("--dry-run", action="store_true", help="Preview battle calculation without rolling dice.")
     p_bt.set_defaults(func=cmd_battle)
 
-    p_as = add_sub("assault", help="Validate & compute (and optionally --roll / --capture) a Rule 15.1 Siege Assault.")
+    p_as = add_sub("assault", help="Rule 15.1 Siege Assault (--roll checks post-roll gate & auto-captures on fall; supports --react).")
     p_as.add_argument("space", help="Besieged fortified space.")
     p_as.add_argument("--attacker", default=None, help="Attacking power (auto-detected).")
     p_as.add_argument("--att-mod", type=int, default=0, help="Attacker extra dice (e.g. Siege Artillery).")
     p_as.add_argument("--def-mod", type=int, default=0, help="Defender extra dice.")
     p_as.add_argument("--actor", default=None, help="Actor attribution / override.")
+    _add_react_flags(p_as)
     p_as.add_argument("--roll", action="store_true", help="Roll native VASSAL assault dice.")
-    p_as.add_argument("--capture", action="store_true", help="Auto-run capture-key / flip if the fortification falls.")
+    p_as.add_argument("--capture", action="store_true", help="Force auto-capture on fall (default when post-roll gate is ALL CLEAR).")
+    p_as.add_argument("--no-capture", action="store_true", help="Do not auto-capture fortification on fall.")
     p_as.add_argument("--free", action="store_true", help="Do not charge 1 CP to impulse ledger.")
     p_as.add_argument("--force", action="store_true", help="Override 2-impulse / LOC / blockade / turn-order blockers (e.g. Roxelana).")
+    _add_override_flag(p_as)
     p_as.set_defaults(func=cmd_assault)
 
-    p_pi = add_sub("piracy", help="Compute (and optionally --roll) Rule 16.4 Ottoman Piracy & Anti-Piracy dice.")
+    p_pi = add_sub("piracy", help="Rule 16.4 Ottoman Piracy (--roll places Piracy marker & removes sunk corsairs; supports --react).")
     p_pi.add_argument("sea_zone", help="Target sea zone.")
     p_pi.add_argument("--target", required=True, help="Target power being raided.")
     p_pi.add_argument("--actor", default=None, help="Actor attribution / override.")
+    _add_react_flags(p_pi)
     p_pi.add_argument("--free", action="store_true", help="Do not charge 2 CP to impulse ledger.")
     p_pi.add_argument("--force", action="store_true", help="Override phase / turn-order / piracy guardrails.")
-    p_pi.add_argument("--roll", action="store_true", help="Roll native VASSAL anti-piracy & piracy dice.")
+    _add_override_flag(p_pi)
+    p_pi.add_argument("--roll", action="store_true", help="Roll anti-piracy & piracy dice, place Piracy marker, and remove sunk corsairs.")
+    p_pi.add_argument("--no-apply", action="store_true", help="Roll dice without placing Piracy marker or removing sunk corsairs.")
     p_pi.set_defaults(func=cmd_piracy)
 
-    p_adj = add_sub("adjust", aliases=["recruit"], help="Remove casualties (`-N`) or add event units (`+N`) with automatic 1/2/4/6 making-change.")
+    p_adj = add_sub("adjust", help="Remove casualties (`--units -1merc,-3reg`) or add event units (`--units +2merc`); ships default to Turn Track.")
     p_adj.add_argument("space", help="Target space (or sea zone for naval units)")
-    p_adj.add_argument("--type", required=True, help="Unit type: regular, merc, cavalry, squadron, corsair")
-    p_adj.add_argument("--delta", type=int, default=None, help="Signed change (`-N` for casualties; `+N` for event units)")
-    p_adj.add_argument("--count", type=int, default=None, help="Positive count to add (alias for --delta +N)")
+    p_adj.add_argument("--units", default=None, help="Signed multi-type unit spec e.g. '-1merc,-3reg', '-2sqdn,-1cor', or '+2merc'.")
+    p_adj.add_argument("--type", default=None, help="Legacy single unit type: regular, merc, cavalry, squadron, corsair (prefer --units).")
+    p_adj.add_argument("--delta", type=int, default=None, help="Legacy signed change (`-N` for casualties; `+N` for event units).")
+    p_adj.add_argument("--count", type=int, default=None, help="Legacy positive count to add (alias for --delta +N).")
     p_adj.add_argument("--power", default=None, help="Unit owner power (defaults to own role)")
-    p_adj.add_argument("--eliminated", action="store_true", help="For removed ships, send to next Turn Track via 'Eliminated'")
+    p_adj.add_argument("--eliminated", action="store_true", help="Send removed ships to next Turn Track (default for negative naval deltas).")
+    p_adj.add_argument("--to-pool", action="store_true", help="Return removed ships to Force Pool instead of next Turn Track.")
     p_adj.add_argument("--actor", default=None, help="Actor attribution / override")
     p_adj.add_argument("--force", action="store_true", help="Override power ownership check (e.g. cross-power event effect)")
+    _add_override_flag(p_adj)
     p_adj.add_argument("--dry-run", action="store_true", help="Preview counter swap plan without mutating")
     p_adj.set_defaults(func=cmd_adjust)

@@ -42,15 +42,18 @@ from .context import (
     SubparserAdder,
     check_cp_precondition,
     check_phase_and_turn_block,
+    emit_override_audit,
     enforce_power_ownership,
     fetch_commands_by_id,
     format_cp_summary,
     is_gm_caller,
     load_runtime_optional,
+    post_batch,
     print_blockers_and_fail,
     print_validation_lines,
     resolve_actor,
     resolve_checkpoint_path,
+    resolve_override,
     run_debater_turn_setup,
 )
 from .orchestration import reset_panes
@@ -300,7 +303,7 @@ def cmd_winter_cleanup(args: argparse.Namespace, ctx: CliContext) -> int:
             return 0
         print("[DRY-RUN] Winter Cleanup (Rules 19.5-19.8):")
         print(f"  Remove Major Alliances ({len(major_allies)}): " + (", ".join(m["location"] for m in major_allies) or "(none)"))
-        print(f"  Remove Piracy Markers  ({len(piracy_markers)}): " + (", ".join(m["location"] for m in piracy_markers) or "(none)"))
+        print(f"  Return Piracy Markers  ({len(piracy_markers)}): " + (", ".join(m["location"] for m in piracy_markers) or "(none)"))
         cap_desc = ", ".join(
             f"{c['capital']} ({', '.join(c['added'])}{' swap ' + ','.join(c['removed']) if c['removed'] else ''})"
             for c in cap_adds
@@ -315,7 +318,7 @@ def cmd_winter_cleanup(args: argparse.Namespace, ctx: CliContext) -> int:
         auto_checkpoint_save(ctx.base_url, f"t{cur_turn}-pre-winter-cleanup", ctx.session_path)
 
     if plan["actions"]:
-        http_post_json(ctx.base_url, "/api/batch", {"actor": "GM", "actions": plan["actions"]})
+        post_batch(ctx, plan["actions"], actor="GM")
 
     update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: transition_runtime_phase(rt, "winter"))
 
@@ -324,7 +327,7 @@ def cmd_winter_cleanup(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     print("Winter Cleanup Complete:")
-    print(f"  Removed {len(major_allies)} major alliance(s) and {len(piracy_markers)} piracy marker(s).")
+    print(f"  Removed {len(major_allies)} major alliance(s) and returned {len(piracy_markers)} piracy marker(s) to Power Cards.")
     print(f"  Placed +1 regular in: {', '.join(c['capital'] for c in cap_adds) or '(none)'}.")
     if cap_skips:
         print(f"  Notes/Skipped: {'; '.join(cap_skips)}")
@@ -497,7 +500,7 @@ def _new_world_launch(
     if launch_kind not in ("explore", "colonize", "conquer"):
         print("ERROR: --launch must be one of: explore, colonize, conquer.", file=sys.stderr)
         return 2
-    force = bool(getattr(args, "force", False))
+    force, is_free, override_reason = resolve_override(args, ctx)
 
     pwr = normalize_role(args.power) if getattr(args, "power", None) else resolve_actor(args, ctx)
     if pwr not in ("Hapsburgs", "England", "France"):
@@ -517,11 +520,11 @@ def _new_world_launch(
     ev_effects = set(imp_pre.get("eventEffects") or [])
     if not is_gm_caller(ctx) and not force:
         if getattr(args, "cabot", False) and rt_pre is not None and "sebastian_cabot" not in ev_effects:
-            raise PermissionError("Event guardrail: `--cabot` requires playing 'Sebastian Cabot' first (or pass --force).")
+            raise PermissionError("Event guardrail: `--cabot` requires playing 'Sebastian Cabot' first (or pass --override).")
         if getattr(args, "smallpox", False) and rt_pre is not None and "smallpox" not in ev_effects and not any("smallpox" in m.lower() for m in plan["modifiers"]):
-            raise PermissionError("Event guardrail: `--smallpox` requires playing 'Smallpox' first (or pass --force).")
+            raise PermissionError("Event guardrail: `--smallpox` requires playing 'Smallpox' first (or pass --override).")
         if getattr(args, "mercator", False) and rt_pre is not None and "mercator" not in ev_effects and not any("mercator" in m.lower() for m in plan["modifiers"]):
-            raise PermissionError("Event guardrail: `--mercator` requires playing 'Mercator's Map' first (or pass --force).")
+            raise PermissionError("Event guardrail: `--mercator` requires playing 'Mercator's Map' first (or pass --override).")
 
     actor = resolve_actor(args, ctx) if getattr(args, "actor", None) else (ctx.caller_role or pwr)
     live_pieces = (state.get("maps") or {}).get("Map", {}).get("pieces") or []
@@ -536,7 +539,7 @@ def _new_world_launch(
 
     if launch_kind == "explore":
         is_cabot = bool(getattr(args, "cabot", False))
-        cp_cost = 0 if (getattr(args, "free", False) or is_cabot or bool(getattr(args, "mercator", False))) else 2
+        cp_cost = 0 if (is_free or is_cabot or bool(getattr(args, "mercator", False))) else 2
         avail = plan.get("availableExplorers", {}).get(pwr) or []
         if not is_cabot and not avail:
             violations.append(f"Rule 20.2: {pwr} has 0 remaining explorers in pool.")
@@ -547,7 +550,7 @@ def _new_world_launch(
             if not cab:
                 print(f"ERROR: Could not find Cabot ({adj}) counter in Corunna.", file=sys.stderr)
                 return 1
-            op_call = ("/api/pieces/move", {"pieceId": cab["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
+            op_call = ("/api/pieces/move", {"pieceId": cab["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor, "viewer": ctx.viewer})
             action_desc = f"Moved {cab['displayName']} ({cab['id']}) -> Crossing Atlantic"
             notes.append("Sebastian Cabot does not count against 1/turn explore limit")
         else:
@@ -566,12 +569,12 @@ def _new_world_launch(
                 print("ERROR: Could not find 'Crossing Atlantic' spawner piece on Map.", file=sys.stderr)
                 return 1
             cmd_name = f"{adj} Exploration ({'Uncharted' if is_uncharted else 'Charted'})"
-            op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": cmd_name, "actor": actor})
+            op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": cmd_name, "actor": actor, "viewer": ctx.viewer})
             action_desc = f"Placed {cmd_name} in Crossing Atlantic (spawner {spawner['id']})"
             notes.append(f"{'Uncharted (-1)' if is_uncharted else 'Charts Available (0)'} | {len(avail)} explorer(s) in pool")
 
     elif launch_kind == "conquer":
-        cp_cost = 0 if (getattr(args, "free", False) or bool(getattr(args, "smallpox", False))) else 4
+        cp_cost = 0 if (is_free or bool(getattr(args, "smallpox", False))) else 4
         avail = plan.get("availableConquistadors", {}).get(pwr) or []
         if not avail:
             violations.append(f"Rule 20.3: {pwr} has 0 remaining conquistadors/conquest counters in pool.")
@@ -581,19 +584,19 @@ def _new_world_launch(
             if not spawner:
                 print("ERROR: Could not find 'Crossing Atlantic' spawner piece on Map.", file=sys.stderr)
                 return 1
-            op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": "Hapsburg Conquest", "actor": actor})
+            op_call = ("/api/pieces/command", {"pieceId": spawner["id"], "command": "Hapsburg Conquest", "actor": actor, "viewer": ctx.viewer})
             action_desc = f"Placed Hapsburg Conquest in Crossing Atlantic (spawner {spawner['id']})"
         else:
             if not avail:
                 print(f"ERROR: No available {adj} Conquest counter in Corunna.", file=sys.stderr)
                 return 1
             pick = avail[0]
-            op_call = ("/api/pieces/move", {"pieceId": pick["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
+            op_call = ("/api/pieces/move", {"pieceId": pick["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor, "viewer": ctx.viewer})
             action_desc = f"Moved {pick['displayName']} ({pick['id']}) -> Crossing Atlantic"
         notes.append(f"{len(avail)} conquest counter(s)/conquistador(s) available")
 
     else:  # colonize
-        cp_cost = 0 if getattr(args, "free", False) else (2 if pwr == "Hapsburgs" else 3)
+        cp_cost = 0 if is_free else (2 if pwr == "Hapsburgs" else 3)
         colony_names = {
             "Hapsburgs": ("puerto rico", "hispaniola", "cuba"),
             "England": ("roanoke", "jamestown"),
@@ -619,7 +622,7 @@ def _new_world_launch(
             print(f"ERROR: No available {pwr} colony markers remaining in Seville/Corunna.", file=sys.stderr)
             return 1
         pick_col = pool_cols[0]
-        op_call = ("/api/pieces/move", {"pieceId": pick_col["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor})
+        op_call = ("/api/pieces/move", {"pieceId": pick_col["id"], "map": "Map", "zone": "Crossing Atlantic", "actor": actor, "viewer": ctx.viewer})
         action_desc = f"Moved Colony '{pick_col.get('name')}' ({pick_col['id']}) -> Crossing Atlantic"
         notes.append(f"{len(active_cols) + 1}/{col_cap} colonies")
 
@@ -645,7 +648,7 @@ def _new_world_launch(
         if ph_blk:
             pre_blockers.append(ph_blk)
         pre_blockers.extend(violations)
-        cp_blk = check_cp_precondition(ctx, rt_pre, pwr, cp_cost, free=bool(getattr(args, "free", False)), force=force)
+        cp_blk = check_cp_precondition(ctx, rt_pre, pwr, cp_cost, free=is_free, force=force)
         if cp_blk:
             pre_blockers.append(cp_blk)
         if pre_blockers:
@@ -653,6 +656,7 @@ def _new_world_launch(
 
     assert op_call is not None
     http_post_json(ctx.base_url, op_call[0], op_call[1])
+    emit_override_audit(ctx, f"new-world --launch {launch_kind}", override_reason, power=pwr)
     cp_summary = ""
     if cp_cost > 0:
         upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, pwr, cp_cost))
@@ -1372,6 +1376,7 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_nw.add_argument("--charted", action="store_true", help="With --launch explore: force '0: Charts Available' side.")
     p_nw.add_argument("--uncharted", action="store_true", help="With --launch explore: force '-1: Uncharted' side.")
     p_nw.add_argument("--free", action="store_true", help="With --launch: do not charge impulse CP ledger.")
+    p_nw.add_argument("--override", default=None, help="With --launch: audited card/rule override reason (implies --force/--free).")
     p_nw.add_argument("--force", action="store_true", help="With --launch: override phase / 1-per-turn / event guardrails.")
     p_nw.add_argument("--dry-run", action="store_true", help="With --launch: preview without mutating VASSAL.")
     p_nw.add_argument("--riches", action="store_true", help="Phase 2 Card Draw: roll New World Riches (Rule 20.4) + Raiders.")

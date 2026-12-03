@@ -278,8 +278,11 @@ class MockBridgeServer:
                 elif parsed.path == "/api/hand":
                     side = qs.get("side", "")
                     viewer = qs.get("viewer", "")
+                    extra = getattr(parent, "extra_hands", {})
                     if side == "France" and viewer in ("France", "gm"):
                         self._send(200, {"ok": True, "side": "France", "count": len(parent.france_hand), "pieces": parent.france_hand})
+                    elif side in extra and viewer in (side, "gm"):
+                        self._send(200, {"ok": True, "side": side, "count": len(extra[side]), "pieces": extra[side]})
                     else:
                         self._send(403, {"ok": False, "error": "Unauthorized hand access"})
                 elif parsed.path == "/api/map":
@@ -3298,15 +3301,18 @@ class TestWave2PyCliConsolidation(unittest.TestCase):
         choices = sub_action.choices
 
         military_cmds = (
-            "march", "sail", "deploy", "build", "intercept", "avoid",
-            "retreat", "battle", "assault", "piracy", "adjust", "recruit",
+            "march", "transport", "sail", "deploy", "build", "intercept", "avoid",
+            "retreat", "battle", "assault", "piracy", "adjust",
         )
         action_cmds = (
-            "play", "draw", "capture-key", "flip", "diplo-mark", "activate-minor",
+            "play", "retrieve", "leader", "draw", "capture-key", "flip", "diplo-mark", "activate-minor",
             "track", "sort-stacks", "tidy", "sort", "command", "move", "spawn",
             "delete", "prop", "roll", "chat", "button", "debate", "debater",
             "chateau", "pregnancy",
         )
+        self.assertNotIn("recruit", choices)
+        self.assertIn("respond", choices)
+        self.assertEqual(choices["respond"].get_default("func").__module__, "his_cli.commands.orchestration")
         for name in military_cmds:
             self.assertIn(name, choices)
             self.assertEqual(choices[name].get_default("func").__module__, "his_cli.commands.military")
@@ -4240,6 +4246,502 @@ class TestActionSpaceHardening(unittest.TestCase):
             {"HIS_ROLE": "France"},
         )
         self.assertEqual(rc_nx, 0, err_nx)
+
+
+class TestStreamlinedHarnessActions(unittest.TestCase):
+    """End-to-end tests for streamlined harness verbs, smart defaults, token diet, audit, and opt-in on-deck."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.bridge.extra_hands = {}
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "claude", "Ottoman": "claude", "England": "agy", "France": "agy", "Papacy": "claude", "Protestant": "agy"},
+        }
+        bridge_common.atomic_write_json(self.cfg_path, self.session)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "activePower": "France",
+            "consecutivePasses": 0,
+            "impulse": bridge_common.default_impulse_ledger("France"),
+            "impulsePassers": [],
+            "watchRules": {},
+            "barriers": {},
+        })
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_march_route_flip_react_transport_sail_units_and_multi_adjust(self):
+        map_j = board.load_map_json()
+        lyon = map_j["spaces"]["Lyon"]
+        dijon = map_j["spaces"]["Dijon"]
+        stdiz = map_j["spaces"]["St. Dizier"]
+        mars = map_j["spaces"]["Marseille"]
+        palma = map_j["spaces"]["Palma"]
+        gulf = map_j["seaZones"]["Gulf of Lyon"]
+        self.bridge.map_pieces = [
+            {"id": "war_fh", "basicName": "At War", "name": "At War", "location": "Hapsburgs and France", "zone": "MajorPowerDiplomacy", "properties": {}},
+            {"id": "key_lyon", "basicName": "French Key", "name": "N", "location": "Lyon", "zone": "", "x": lyon["x"], "y": lyon["y"], "properties": {"Power": "France", "Religion": "1", "Unrest": "N"}},
+            {"id": "hex_dij", "basicName": "", "name": "N", "location": "Dijon", "zone": "", "x": dijon["x"], "y": dijon["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "hex_std", "basicName": "", "name": "N", "location": "St. Dizier", "zone": "", "x": stdiz["x"], "y": stdiz["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "fr_4r", "basicName": "France 4", "name": "4 French regulars", "location": "Lyon", "zone": "", "x": lyon["x"], "y": lyon["y"], "properties": {}},
+            {"id": "fr_ldr", "basicName": "Francis I", "name": "Francis I", "location": "Lyon", "zone": "", "x": lyon["x"], "y": lyon["y"], "properties": {"Type": "Army Leader"}},
+            {"id": "key_mars", "basicName": "French Key", "name": "N", "location": "Marseille", "zone": "", "x": mars["x"], "y": mars["y"], "properties": {"Power": "France", "Religion": "1", "Unrest": "N"}},
+            {"id": "hex_palma", "basicName": "", "name": "N", "location": "Palma", "zone": "", "x": palma["x"], "y": palma["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "fr_m4", "basicName": "France 4", "name": "4 French regulars", "location": "Marseille", "zone": "", "x": mars["x"], "y": mars["y"], "properties": {}},
+            {"id": "fr_m2m", "basicName": "France 2", "name": "2 French mercenaries", "location": "Marseille", "zone": "", "x": mars["x"], "y": mars["y"], "properties": {}},
+            {"id": "fr_sq1", "basicName": "French Squadron", "name": "1 French Squadron", "location": "Gulf of Lyon", "zone": "Gulf of Lyon", "x": gulf["x"], "y": gulf["y"], "properties": {"ShipType": "French Squadron"}},
+            {"id": "fr_sq2", "basicName": "French Squadron", "name": "1 French Squadron", "location": "Gulf of Lyon", "zone": "Gulf of Lyon", "x": gulf["x"], "y": gulf["y"], "properties": {"ShipType": "French Squadron"}},
+        ]
+        self.bridge.pool_pieces = [
+            {"id": "p_fr2", "basicName": "France 2", "name": "2 French regulars", "location": "offboard", "properties": {}},
+            {"id": "p_fr1m", "basicName": "France 1", "name": "1 French mercenary", "location": "offboard", "properties": {}},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: bridge_common.record_impulse_card(rt, "France", "Test 5CP", 5, card_mode="cp"),
+        )
+
+        # 1. Multi-step march + --flip + inline --react (exact hasLeader=True)
+        self.bridge.eligible_sides = []
+        rc_m, out_m, err_m = _run_his(
+            ["--config", self.cfg_path, "march", "Lyon", "Dijon", "St. Dizier", "--units", "4reg", "--leaders", "Francis I", "--flip", "--react"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_m, 0, err_m)
+        self.assertIn("Auto-flipped unfortified space(s) -> France: Dijon, St. Dizier", out_m)
+        self.assertIn("4/5 (1 left)", out_m)  # 2 CP move + 2 CP flips
+        elig = [b for _, p, b in self.bridge.requests if p == "/api/reactions/eligible"]
+        self.assertTrue(elig and elig[-1].get("hasLeader") is True)
+        # Verify post_batch propagated viewer
+        batches = [b for _, p, b in self.bridge.requests if p == "/api/batch"]
+        self.assertEqual(batches[-1].get("viewer"), "France")
+
+        # 2. Rule 16.3 transport with --flip + --react
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="France"),
+                bridge_common.record_impulse_card(rt, "France", "Test 5CP", 5, card_mode="cp"),
+            ),
+        )
+        rc_t, out_t, err_t = _run_his(
+            ["--config", self.cfg_path, "transport", "Marseille", "Palma", "--units", "4reg", "--flip", "--react"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_t, 0, err_t)
+        self.assertIn("Transported France: Marseille -> [Gulf of Lyon] -> Palma (3 CP)", out_t)
+        self.assertIn("Auto-flipped", out_t)
+
+        # 3. sail --units + --react
+        rc_s, out_s, err_s = _run_his(
+            ["--config", self.cfg_path, "sail", "Gulf of Lyon", "Barbary Coast", "--units", "1sqdn", "--react"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_s, 0, err_s)
+        self.assertIn("Sailed France: Gulf of Lyon -> Barbary Coast (1 ship(s)", out_s)
+
+        # 4. Multi-type adjust --units -1merc,-2reg in single batch + naval default Turn Track vs --to-pool
+        rc_a, out_a, err_a = _run_his(
+            ["--config", self.cfg_path, "adjust", "Marseille", "--units", "-1merc,-2reg"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_a, 0, err_a)
+        self.assertIn("-1 mercenary", out_a)
+        self.assertIn("-2 regular", out_a)
+
+        self.bridge.requests.clear()
+        rc_an, out_an, err_an = _run_his(
+            ["--config", self.cfg_path, "adjust", "Gulf of Lyon", "--units", "-1sqdn"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_an, 0, err_an)
+        nav_batch = [b for _, p, b in self.bridge.requests if p == "/api/batch"][-1]
+        self.assertTrue(any(a.get("op") == "command" and a.get("command") == "Eliminated" for a in nav_batch["actions"]))
+
+    def test_flip_key_delegation_respond_verb_post_roll_gates_and_piracy(self):
+        map_j = board.load_map_json()
+        milan = map_j["spaces"]["Milan"]
+        turin = map_j["spaces"]["Turin"]
+        gren = map_j["spaces"]["Grenoble"]
+        lyon = map_j["spaces"]["Lyon"]
+        paris = map_j["spaces"]["Paris"]
+        dijon = map_j["spaces"]["Dijon"]
+        ionian = map_j["seaZones"]["Ionian Sea"]
+        self.bridge.map_pieces = [
+            {"id": "war_fh", "basicName": "At War", "name": "At War", "location": "Hapsburgs and France", "zone": "MajorPowerDiplomacy", "properties": {}},
+            {"id": "war_oh", "basicName": "At War", "name": "At War", "location": "Ottoman and Hapsburgs", "zone": "MajorPowerDiplomacy", "properties": {}},
+            {"id": "key_mil", "basicName": "Hapsburg Key", "name": "N", "location": "Milan", "zone": "", "x": milan["x"], "y": milan["y"], "properties": {"Power": "Hapsburgs", "Religion": "1", "Unrest": "N"}},
+            {"id": "hex_tur", "basicName": "", "name": "N", "location": "Turin", "zone": "", "x": turin["x"], "y": turin["y"], "properties": {"Status": "4", "Unrest": "N"}},
+            {"id": "hex_gren", "basicName": "", "name": "N", "location": "Grenoble", "zone": "", "x": gren["x"], "y": gren["y"], "properties": {"Status": "4", "Unrest": "N"}},
+            {"id": "key_lyon", "basicName": "French Key", "name": "N", "location": "Lyon", "zone": "", "x": lyon["x"], "y": lyon["y"], "properties": {"Power": "France", "Religion": "1", "Unrest": "N"}},
+            {"id": "fr_mil4", "basicName": "France 4", "name": "4 French regulars", "location": "Milan", "zone": "", "x": milan["x"], "y": milan["y"], "properties": {}},
+            {"id": "key_par", "basicName": "French Key", "name": "N", "location": "Paris", "zone": "", "x": paris["x"], "y": paris["y"], "properties": {"Power": "France", "Religion": "1", "Unrest": "N"}},
+            {"id": "fr_par4", "basicName": "France 4", "name": "4 French regulars", "location": "Paris", "zone": "", "x": paris["x"], "y": paris["y"], "properties": {}},
+            {"id": "fr_par_ldr", "basicName": "Francis I", "name": "Francis I", "location": "Paris", "zone": "", "x": paris["x"], "y": paris["y"], "properties": {"Type": "Army Leader"}},
+            {"id": "hex_dij", "basicName": "", "name": "N", "location": "Dijon", "zone": "", "x": dijon["x"], "y": dijon["y"], "properties": {"Status": "4", "Unrest": "N"}},
+            {"id": "ott_cor1", "basicName": "Ottoman Corsair", "name": "1 Ottoman Corsair", "location": "Ionian Sea", "zone": "Ionian Sea", "x": ionian["x"], "y": ionian["y"], "properties": {"ShipType": "Ottoman Corsair"}},
+            {"id": "ott_cor2", "basicName": "Ottoman Corsair", "name": "1 Ottoman Corsair", "location": "Ionian Sea", "zone": "Ionian Sea", "x": ionian["x"], "y": ionian["y"], "properties": {"ShipType": "Ottoman Corsair"}},
+            {"id": "hap_sq_ion", "basicName": "Hapsburg Squadron", "name": "1 Hapsburg Squadron", "location": "Ionian Sea", "zone": "Ionian Sea", "x": ionian["x"], "y": ionian["y"], "properties": {"ShipType": "Hapsburg Squadron"}},
+        ]
+        self.bridge.pc_pieces = [
+            {"id": "pc_fr_slot1", "basicName": "", "name": "", "zone": "French Keys", "location": "French Keys", "x": 100, "y": 200, "properties": {}},
+            {"id": "pc_fr_key", "basicName": "French Key", "name": "N", "zone": "French Keys", "location": "French Keys", "x": 100, "y": 200, "properties": {"Power": "France"}},
+            {"id": "pc_hap_slot1", "basicName": "", "name": "", "zone": "Hapsburg Keys", "location": "Hapsburg Keys", "x": 100, "y": 100, "properties": {}},
+            {"id": "pc_hap_slot2", "basicName": "", "name": "", "zone": "Hapsburg Keys", "location": "Hapsburg Keys", "x": 150, "y": 100, "properties": {}},
+            {"id": "pc_hap_key", "basicName": "Hapsburg Key", "name": "N", "zone": "Hapsburg Keys", "location": "Hapsburg Keys", "x": 100, "y": 100, "properties": {"Power": "Hapsburgs"}},
+            {"id": "pir_m1", "basicName": "Piracy", "name": "Piracy", "location": "offboard", "zone": "", "x": 720, "y": 430, "properties": {}},
+        ]
+        self.bridge.france_hand = [
+            {"id": "c_mb", "name": "Mercenaries Bribed", "basicName": "Mercenaries Bribed", "image": "HIS-026.png", "properties": {"CP": "3"}, "commands": [{"name": "Play as Combat"}, {"name": "Play for CP"}]},
+        ]
+
+        # 1. `flip <Key> --controller` auto-delegates Key swap
+        rc_fk, out_fk, err_fk = _run_his(
+            ["--config", self.cfg_path, "flip", "Milan", "--controller", "France"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_fk, 0, err_fk)
+        self.assertIn("captured Key -> France", out_fk)
+
+        # 2. `./his respond` covers pass, pass-impulse, --card, --intercept, --withdraw (auto-targeting barrier owner)
+        def _open_fr_barrier(trigger="move"):
+            bridge_common.update_impulse_runtime(
+                self.cfg_path, self.session,
+                lambda rt: bridge_common.open_barrier(
+                    rt, kind="react", owner="Ottoman", label=f"test-{trigger}",
+                    trigger=trigger, explicit_targets=["France"], order=["France"],
+                    timeout_sec=300.0,
+                ),
+            )
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]) as mock_del:
+            _open_fr_barrier("move")
+            rc_r1, out_r1, err_r1 = _run_his(["--config", self.cfg_path, "respond", "pass-impulse"], {"HIS_ROLE": "France"})
+            self.assertEqual(rc_r1, 0, err_r1)
+            self.assertIn("France", bridge_common.load_runtime(self.cfg_path, self.session).get("impulsePassers", []))
+            self.assertEqual(mock_del.call_count, 1)
+
+            _open_fr_barrier("field_battle_combat")
+            rc_r2, out_r2, err_r2 = _run_his(["--config", self.cfg_path, "respond", "--card", "Mercenaries Bribed"], {"HIS_ROLE": "France"})
+            self.assertEqual(rc_r2, 0, err_r2)
+            self.assertIn("Mercenaries Bribed", out_r2)
+            sent_payload = mock_del.call_args[0][0][0][2]
+            self.assertIn("[COMBAT CARD] Played #26 Mercenaries Bribed", sent_payload)
+
+            _open_fr_barrier("move")
+            self.bridge.dice_queue = [[5, 4]]  # 9 + B1 = 10 -> SUCCESS
+            rc_r3, out_r3, err_r3 = _run_his(
+                ["--config", self.cfg_path, "respond", "--intercept", "Paris", "Dijon", "--units", "4reg", "--leaders", "Francis I"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_r3, 0, err_r3)
+            self.assertIn("MOVED IN VASSAL", out_r3)
+            sent_int = mock_del.call_args[0][0][0][2]
+            self.assertIn("[INTERCEPT] France Paris -> Dijon", sent_int)
+            self.assertIn("SUCCESS (moved)", sent_int)
+
+            _open_fr_barrier("move")
+            rc_r4, out_r4, err_r4 = _run_his(["--config", self.cfg_path, "respond", "--withdraw", "Paris"], {"HIS_ROLE": "France"})
+            self.assertEqual(rc_r4, 0, err_r4)
+            sent_wd = mock_del.call_args[0][0][0][2]
+            self.assertIn("[WITHDRAW] France withdraws into fortifications at Paris", sent_wd)
+
+        # 3. Assault --roll triggers post-roll gate & auto-captures fallen Key when [ALL CLEAR]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="France"),
+                bridge_common.record_impulse_card(rt, "France", "Test 4CP", 4, card_mode="cp"),
+            ),
+        )
+        self.bridge.map_pieces.append({"id": "hap_mil1", "basicName": "Hapsburg 1", "name": "1 Hapsburg regular", "location": "Milan", "zone": "", "x": milan["x"], "y": milan["y"], "properties": {}})
+        self.bridge.eligible_sides = []
+        self.bridge.dice_queue = [[6, 5], [2]]  # Attacker gets 2 hits (>= 1 defender) -> fort falls!
+        self.bridge.requests.clear()
+        rc_as, out_as, err_as = _run_his(["--config", self.cfg_path, "assault", "Milan", "--roll"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_as, 0, err_as)
+        self.assertIn("Post-Roll: [ALL CLEAR]", out_as)
+        self.assertIn("RESULT: Milan FALLS to France! (Control/Key captured!)", out_as)
+        as_batches = [b for _, p, b in self.bridge.requests if p == "/api/batch"]
+        self.assertTrue(any(any(a.get("pieceId") == "pc_fr_key" for a in b["actions"]) for b in as_batches))
+
+        # 4. Piracy --roll places Piracy marker & eliminates anti-piracy corsair hit to Turn Track
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Ottoman"),
+                bridge_common.record_impulse_card(rt, "Ottoman", "Test 3CP", 3, card_mode="cp"),
+            ),
+        )
+        self.bridge.requests.clear()
+        self.bridge.dice_queue = [[6], [5]]  # Anti-piracy 1 hit (sinks 1 corsair), piracy 1 hit
+        rc_pir, out_pir, err_pir = _run_his(
+            ["--config", self.cfg_path, "piracy", "Ionian Sea", "--target", "Hapsburgs", "--roll"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_pir, 0, err_pir)
+        self.assertIn("[1 corsair(s) sent to Turn Track]", out_pir)
+        self.assertIn("[Piracy marker placed]", out_pir)
+        pir_batch = [b for _, p, b in self.bridge.requests if p == "/api/batch"][-1]
+        self.assertTrue(any(a.get("pieceId") == "pir_m1" and a.get("map") == "Map" for a in pir_batch["actions"]))
+        self.assertTrue(any(a.get("op") == "command" and a.get("command") == "Eliminated" for a in pir_batch["actions"]))
+
+    def test_refo_carlstadt_tetzel_home_cards_retrieve_leader_and_auto_apply(self):
+        map_j = board.load_map_json()
+        witt = map_j["spaces"]["Wittenberg"]
+        leip = map_j["spaces"]["Leipzig"]
+        magd = map_j["spaces"]["Magdeburg"]
+        vienna = map_j["spaces"]["Vienna"]
+        vall = map_j["spaces"]["Valladolid"]
+        self.bridge.map_pieces = [
+            {"id": "key_witt", "basicName": "Hapsburg Key", "name": "N", "location": "Wittenberg", "zone": "", "x": witt["x"], "y": witt["y"], "properties": {"Power": "Hapsburgs", "Religion": "2", "Unrest": "N"}},
+            {"id": "hex_leip", "basicName": "", "name": "N", "location": "Leipzig", "zone": "", "x": leip["x"], "y": leip["y"], "properties": {"Status": "2", "Religion": "1", "Unrest": "N"}, "commands": [{"name": "Unrest"}, {"name": "Convert to Protestant"}]},
+            {"id": "hex_magd", "basicName": "", "name": "N", "location": "Magdeburg", "zone": "", "x": magd["x"], "y": magd["y"], "properties": {"Status": "2", "Religion": "1", "Unrest": "N"}},
+            {"id": "key_vie", "basicName": "Hapsburg Key", "name": "N", "location": "Vienna", "zone": "", "x": vienna["x"], "y": vienna["y"], "properties": {"Power": "Hapsburgs", "Religion": "1", "Unrest": "N"}},
+            {"id": "key_val", "basicName": "Hapsburg Key", "name": "N", "location": "Valladolid", "zone": "", "x": vall["x"], "y": vall["y"], "properties": {"Power": "Hapsburgs", "Religion": "1", "Unrest": "N"}},
+            {"id": "ldr_cv", "basicName": "Charles V", "name": "Charles V", "location": "Valladolid", "zone": "", "x": vall["x"], "y": vall["y"], "properties": {"Type": "Army Leader"}, "commands": [{"name": "Excommunicate"}, {"name": "Captured by France"}]},
+            {"id": "ldr_alva", "basicName": "Duke of Alva", "name": "Duke of Alva", "location": "Valladolid", "zone": "", "x": vall["x"], "y": vall["y"], "properties": {"Type": "Army Leader"}},
+        ]
+        self.bridge.pc_pieces = [
+            {"id": "stp_cp", "basicName": "St. Peter's CP", "name": "St. Peter's CP", "zone": "StPeters", "location": "4", "commands": [{"name": "Add CP"}, {"name": "Remove CP"}]},
+            {"id": "stp_vp", "basicName": "St. Peter's VP", "name": "St. Peter's VP", "zone": "StPeters", "location": "0", "commands": [{"name": "Add VP"}]},
+        ]
+        self.bridge.global_props["StPetersCP"] = "4"
+        self.bridge.global_props["StPetersVP"] = "0"
+        self.bridge.religion_pieces = [
+            {"id": "deb_carl", "basicName": "Carlstadt", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "1", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_tetz", "basicName": "Tetzel", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "1", "Religion": "Catholic", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_luth", "basicName": "Luther", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "4", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+        ]
+
+        # 1. Carlstadt auto-Unrest on failed attempt + Next eligible printed
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Protestant"),
+                bridge_common.record_impulse_card(rt, "Protestant", "Test 3CP", 3, card_mode="cp"),
+            ),
+        )
+        self.bridge.dice_queue = [[1, 2], [6, 5]]  # Protestant fails -> Carlstadt places Unrest on Leipzig
+        rc_rc, out_rc, err_rc = _run_his(
+            ["--config", self.cfg_path, "refo", "Leipzig", "--roll", "--debater-bonus", "Carlstadt"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_rc, 0, err_rc)
+        self.assertIn("Carlstadt:  Placed Unrest on Leipzig", out_rc)
+        self.assertIn("Next eligible (German):", out_rc)
+
+        # 2. Tetzel auto +1 StPetersCP (4 -> 0 with +1 StPetersVP rollover!)
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Test 3CP", 3, card_mode="cp"),
+            ),
+        )
+        self.bridge.dice_queue = [[6, 5], [1]]
+        rc_rt, out_rt, err_rt = _run_his(
+            ["--config", self.cfg_path, "refo", "Wittenberg", "--counter", "--roll", "--debater-bonus", "Tetzel"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_rt, 0, err_rt)
+        self.assertIn("Tetzel:     +1 StPetersCP (4 -> 0) (+1 StPetersVP -> 1/5!)", out_rt)
+        self.assertIn("CONVERTED to Catholic!", out_rt)
+
+        # 3. Home cards: #2 Holy Roman Emperor (5 CP), #3 Six Wives --dow Scotland (At War + 5 CP), #37 Wartburg (Luther commit)
+        self.bridge.extra_hands["Hapsburgs"] = [
+            {"id": "c_hre", "name": "Holy Roman Emperor", "basicName": "Holy Roman Emperor", "image": "HIS-002.png", "properties": {"CP": "5", "Home": "1"}, "commands": [{"name": "Play as Event"}]},
+        ]
+        self.bridge.extra_hands["England"] = [
+            {"id": "c_6w", "name": "Six Wives of Henry VIII", "basicName": "Six Wives of Henry VIII", "image": "HIS-003.png", "properties": {"CP": "5", "Home": "1"}, "commands": [{"name": "Play as Event"}]},
+        ]
+        self.bridge.extra_hands["Protestant"] = [
+            {"id": "c_wart", "name": "The Wartburg", "basicName": "The Wartburg", "image": "HIS-037.png", "properties": {"CP": "4"}, "commands": [{"name": "Play as Response"}]},
+            {"id": "c_his", "name": "Here I Stand", "basicName": "Here I Stand", "image": "HIS-007.png", "properties": {"CP": "5", "Home": "1"}, "commands": [{"name": "Play as Event"}]},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="Hapsburgs")
+        )
+        rc_hre, out_hre, err_hre = _run_his(
+            ["--config", self.cfg_path, "play", "Holy Roman Emperor", "--as", "event"],
+            {"HIS_ROLE": "Hapsburgs"},
+        )
+        self.assertEqual(rc_hre, 0, err_hre)
+        self.assertIn("Impulse CP budget initialized: 5 CP", out_hre)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpBudget"], 5)
+
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="England")
+        )
+        rc_6w, out_6w, err_6w = _run_his(
+            ["--config", self.cfg_path, "play", "Six Wives", "--as", "event", "--dow", "Scotland"],
+            {"HIS_ROLE": "England"},
+        )
+        self.assertEqual(rc_6w, 0, err_6w)
+        self.assertIn("Declared war on Scotland", out_6w)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpBudget"], 5)
+
+        rc_wb, out_wb, err_wb = _run_his(
+            ["--config", self.cfg_path, "play", "The Wartburg", "--as", "response"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_wb, 0, err_wb)
+        self.assertIn("Committed Luther on Religion board (The Wartburg)", out_wb)
+
+        # 4. `./his retrieve` pulls card from Discard Pile under Here I Stand
+        self.bridge.discard_pieces = [
+            {"id": "disc_75", "basicName": "Erasmus", "name": "Erasmus", "image": "HIS-075.png", "properties": {"CP": "2"}},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Protestant"),
+                bridge_common.record_impulse_card(rt, "Protestant", "Here I Stand", None, card_mode="event", event_effects=["here_i_stand"]),
+            ),
+        )
+        rc_ret, out_ret, err_ret = _run_his(["--config", self.cfg_path, "retrieve", "Erasmus"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc_ret, 0, err_ret)
+        self.assertIn("Retrieved #75 Erasmus", out_ret)
+
+        # 5. `./his leader` --to --with and --capture
+        rc_l1, out_l1, err_l1 = _run_his(
+            ["--config", self.cfg_path, "leader", "Charles V", "--to", "Vienna", "--with", "Alva"],
+            {"HIS_ROLE": "Hapsburgs"},
+        )
+        self.assertEqual(rc_l1, 0, err_l1)
+        self.assertIn("Relocated Charles V -> Vienna", out_l1)
+        self.assertIn("Relocated Duke of Alva -> Vienna", out_l1)
+
+        rc_l2, out_l2, err_l2 = _run_his(
+            ["--config", self.cfg_path, "leader", "Charles V", "--capture", "France"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_l2, 0, err_l2)
+        self.assertIn("Captured by France", out_l2)
+
+        # 6. chateau --roll auto-updates VP AND auto-draws cards + prints discard reminder
+        self.bridge.map_pieces.append({"id": "fr_ch_ldr", "basicName": "Francis I", "name": "Francis I", "location": "Paris", "zone": "", "properties": {"Type": "Army Leader"}})
+        self.bridge.pc_pieces.append({"id": "ch_vp", "basicName": "Chateaux VP", "name": "Chateaux VP", "zone": "French Chateaux", "location": "1C", "commands": [{"name": "Add VP"}]})
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="France"),
+                bridge_common.record_impulse_card(rt, "France", "Patron of the Arts", None, card_mode="event", event_effects=["patron_of_the_arts"]),
+            ),
+        )
+        self.bridge.dice_queue = [[6]]  # 6 + 2 (Paris? actually 0) -> 6 -> +1 VP, Draw 1; pass --mod +2 -> 8 -> +1 VP, Draw 2, discard 1
+        self.bridge.requests.clear()
+        rc_ch, out_ch, err_ch = _run_his(["--config", self.cfg_path, "chateau", "--roll", "--mod", "2"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_ch, 0, err_ch)
+        self.assertIn("[ChateauxVP UPDATED]", out_ch)
+        self.assertIn("[DREW 2 CARD(S)]", out_ch)
+        self.assertIn("Discard 1 card", out_ch)
+        draw_reqs = [b for _, p, b in self.bridge.requests if p == "/api/decks/draw"]
+        self.assertTrue(draw_reqs and draw_reqs[-1]["count"] == 2 and draw_reqs[-1]["toSide"] == "France")
+
+    def test_role_help_token_diet_seen_cards_override_audit_and_on_deck(self):
+        # 1. Role-scoped --help hides GM-only & raw primitives for Power AI; --all-commands exposes them
+        p_ai = his.build_parser(caller_role="France", show_all_commands=False)
+        help_ai = p_ai.format_help()
+        self.assertNotIn("==SUPPRESS==", help_ai)
+        self.assertNotIn("deal-turn", help_ai)
+        self.assertNotIn("capture-key", help_ai)
+        self.assertIn("transport", help_ai)
+        self.assertIn("respond", help_ai)
+        self.assertIn("leader", help_ai)
+        # Hidden commands remain parseable when explicitly invoked
+        parsed_hidden = p_ai.parse_args(["move", "p1", "--to", "Paris"])
+        self.assertEqual(parsed_hidden.command, "move")
+
+        p_all = his.build_parser(caller_role="France", show_all_commands=True)
+        help_all = p_all.format_help()
+        self.assertIn("deal-turn", help_all)
+
+        # 2. Token diet: hand, space, sitrep hide piece IDs for Power AI & deduplicate seen card text
+        rc_h, out_h, err_h = _run_his(["--config", self.cfg_path, "hand"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_h, 0, err_h)
+        self.assertNotIn("id=card_patron", out_h)
+
+        rc_h_ids, out_h_ids, _ = _run_his(["--config", self.cfg_path, "hand", "--ids"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_h_ids, 0)
+        self.assertIn("id=card_patron", out_h_ids)
+
+        rc_sp, out_sp, err_sp = _run_his(["--config", self.cfg_path, "space", "Milan"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_sp, 0, err_sp)
+        self.assertNotIn("Markers:", out_sp)
+        self.assertNotIn("(fr4)", out_sp)
+
+        rc_s1, out_s1, err_s1 = _run_his(["--config", self.cfg_path, "sitrep"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_s1, 0, err_s1)
+        self.assertNotIn("previously seen card text(s) omitted", out_s1)
+
+        rc_s2, out_s2, err_s2 = _run_his(["--config", self.cfg_path, "sitrep"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_s2, 0, err_s2)
+        self.assertIn("previously seen card text(s) omitted", out_s2)
+
+        rc_s3, out_s3, err_s3 = _run_his(["--config", self.cfg_path, "sitrep", "--full-hand"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_s3, 0, err_s3)
+        self.assertNotIn("previously seen card text(s) omitted", out_s3)
+
+        # 3. --override "<reason>" emits [OVERRIDE] chat + runtime + appears in log --audit
+        self.bridge.requests.clear()
+        rc_ov, out_ov, err_ov = _run_his(
+            ["--config", self.cfg_path, "draw", "3", "--override", "Test Card: draw 3"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_ov, 0, err_ov)
+        chat_reqs = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
+        self.assertTrue(any("[OVERRIDE France draw] Test Card: draw 3" in m for m in chat_reqs))
+        rt_after = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertTrue(any(o["reason"] == "Test Card: draw 3" for o in rt_after["impulse"]["overrides"]))
+
+        self.bridge.log_entries.append({
+            "seq": 50,
+            "text": "<France> - [ACT] [OVERRIDE France draw] Test Card: draw 3",
+        })
+        rc_aud, out_aud, err_aud = _run_his(["--config", self.cfg_path, "log", "--all", "--audit"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_aud, 0, err_aud)
+        self.assertIn("--- Overrides (1) ---", out_aud)
+        self.assertIn("Test Card: draw 3", out_aud)
+
+        # 4. Opt-in `onDeck` triggers [ON-DECK] prep ping in `./his next`
+        self.session["onDeck"] = True
+        bridge_common.atomic_write_json(self.cfg_path, self.session)
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="England"),
+                bridge_common.record_impulse_card(rt, "England", "Test Card", 3, card_mode="cp"),
+            ),
+        )
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]) as mock_od:
+            rc_nx, out_nx, err_nx = _run_his(
+                ["--config", self.cfg_path, "next", "Played Test Card"],
+                {"HIS_ROLE": "England"},
+            )
+            self.assertEqual(rc_nx, 0, err_nx)
+            self.assertIn("Baton passed -> @France", out_nx)
+            self.assertEqual(mock_od.call_count, 1)
+            od_role, _od_pane, od_msg = mock_od.call_args[0][0][0]
+            self.assertEqual(od_role, "Papacy")
+            self.assertIn("[ON-DECK]", od_msg)
+            self.assertIn("READ-ONLY ONLY", od_msg)
 
 
 if __name__ == "__main__":

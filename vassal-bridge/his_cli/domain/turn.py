@@ -903,6 +903,29 @@ def compute_sitrep_alerts(
         rem_s = f", {bud - spent} left" if bud is not None else ""
         alerts.append(f"Impulse ledger: card={imp.get('card') or '?'} | CP spent={spent}/{bud if bud is not None else '?'}{rem_s}")
 
+    # Proactive watch-filter nudge for routine-trigger response cards (Foul Weather / Gout)
+    if hand_pieces and runtime is not None:
+        my_watch = ((runtime.get("watchRules") or {}).get(power) or {})
+        if not (isinstance(my_watch, dict) and my_watch.get("*")):
+            unwatched: List[str] = []
+            for hp in hand_pieces:
+                nm_raw = str(hp.get("name") or hp.get("basicName") or "")
+                nm_k = norm_key(nm_raw)
+                img = str(hp.get("image") or "")
+                if "foul weather" in nm_k or "his-031" in img.lower() or "his-31" in img.lower():
+                    if not isinstance(my_watch, dict) or ("foul weather" not in my_watch and "31" not in my_watch):
+                        if "Foul Weather" not in unwatched:
+                            unwatched.append("Foul Weather")
+                elif nm_k == "gout" or "his-032" in img.lower() or "his-32" in img.lower():
+                    if not isinstance(my_watch, dict) or ("gout" not in my_watch and "32" not in my_watch):
+                        if "Gout" not in unwatched:
+                            unwatched.append("Gout")
+            if unwatched:
+                first_c = unwatched[0]
+                alerts.append(
+                    f"Watch tip: {'/'.join(unwatched)} unwatched — set `./his watch --card \"{first_c}\" --actors <rivals>` (or `--off`) to skip unrelated wakeups"
+                )
+
     return alerts
 
 

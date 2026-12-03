@@ -866,12 +866,20 @@ public final class BridgeService {
     }
     String paletteFilter = Json.str(body, "palette");
     String actor = Json.str(body, "actor");
+    String viewerParam = Json.str(body, "viewer");
+    ViewerContext viewer = PieceSerializer.isBlank(viewerParam) ? null : resolveViewer(viewerParam);
     boolean snap = Json.bool(body, "snap", true);
     boolean report = Json.bool(body, "report", true);
 
     return withActorSide(actor, () -> {
       PieceSlot slot = DestinationResolver.findPieceSlotRequired(slotName, paletteFilter);
       Destination dest = DestinationResolver.resolveDestination(body, DestinationResolver.findMapRequired("Map"));
+      if (viewer != null && !viewer.gm && !viewer.omni
+          && DestinationResolver.isPrivateMap(dest.map) && !canViewMap(dest.map, viewer)) {
+        throw new HttpException(403,
+            "Fog-of-war violation: viewer '" + viewer.raw + "' cannot spawn pieces into private map '"
+            + dest.map.getMapName() + "'");
+      }
 
       GameModule gm = GameModule.getGameModule();
       GamePiece proto = slot.getPiece();
@@ -1653,6 +1661,8 @@ public final class BridgeService {
       throw new HttpException(400, "Provide 'actions' array");
     }
     String defaultActor = Json.str(body, "actor");
+    String defaultViewer = Json.str(body, "viewer");
+    ViewerContext topViewer = PieceSerializer.isBlank(defaultViewer) ? null : resolveViewer(defaultViewer);
     List<?> actions = (List<?>) rawActions;
 
     List<Map<String, Object>> stepResults = new ArrayList<>();
@@ -1664,6 +1674,14 @@ public final class BridgeService {
       Map<String, Object> step = new LinkedHashMap<>((Map<String, Object>) item);
       if (!step.containsKey("actor") && !PieceSerializer.isBlank(defaultActor)) {
         step.put("actor", defaultActor);
+      }
+      if (!PieceSerializer.isBlank(defaultViewer)) {
+        // Non-GM callers cannot widen viewer privileges inside individual batch steps
+        if (topViewer != null && !topViewer.gm && !topViewer.omni) {
+          step.put("viewer", defaultViewer);
+        } else if (!step.containsKey("viewer")) {
+          step.put("viewer", defaultViewer);
+        }
       }
       String op = Json.str(step, "op");
       if (PieceSerializer.isBlank(op)) op = Json.str(step, "action");

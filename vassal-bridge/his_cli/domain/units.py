@@ -874,8 +874,19 @@ def plan_winter_cleanup(
         elif ("piracy" in bn.lower() or "piracy" in nm.lower()) and zn not in ("Ottoman Piracy",):
             piracy_markers.append(p)
 
-    del_ids = [p["id"] for p in major_allies + piracy_markers]
+    del_ids = [p["id"] for p in major_allies]
+    returned_piracy_ids = [p["id"] for p in piracy_markers]
     actions: List[dict] = [{"op": "delete", "pieceId": pid, "actor": "GM"} for pid in del_ids]
+    for pid in returned_piracy_ids:
+        actions.append({
+            "op": "move",
+            "pieceId": pid,
+            "map": "Power Cards",
+            "x": 720,
+            "y": 430,
+            "snap": False,
+            "actor": "GM",
+        })
 
     cap_adds: List[dict] = []
     cap_skips: List[str] = []
@@ -926,6 +937,7 @@ def plan_winter_cleanup(
         "majorAlliances": [{"id": p["id"], "location": str(p.get("location") or "?")} for p in major_allies],
         "piracyMarkers": [{"id": p["id"], "location": str(p.get("location") or "?")} for p in piracy_markers],
         "deleteIds": del_ids,
+        "returnedPiracyIds": returned_piracy_ids,
         "capitalAdds": cap_adds,
         "capitalSkips": cap_skips,
         "actions": actions,

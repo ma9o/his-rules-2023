@@ -46,6 +46,7 @@ from his_cli.infra import (
     flush_all_pane_queues,
     format_baton_recap,
     format_duration,
+    format_on_deck_message,
     get_recent_baton_history,
     gm_queue_path_for,
     http_get_json,
@@ -328,6 +329,7 @@ def _fast_handoff_human_turn(
     try:
         with runtime_lock(config_path):
             session = load_session(config_path)
+            on_deck_enabled = bool(session.get("onDeck"))
             rt = load_runtime(config_path, session)
             if rt.get("diplomacyOpen"):
                 return None, None, False
@@ -375,6 +377,19 @@ def _fast_handoff_human_turn(
             http_request_status("POST", cfg.url, "/api/chat", payload={"actor": human_p, "message": chat_msg})
         except Exception:
             return None, None, False
+        on_deck_p = outcome.get("onDeckPower")
+        if on_deck_enabled and on_deck_p and on_deck_p in cfg.panes and on_deck_p != next_power:
+            od_msg = format_on_deck_message(
+                active_power=next_power,
+                on_deck_power=on_deck_p,
+                phase=phase,
+                recent_history=outcome.get("onDeckHistory"),
+            )
+            deliver_tmux(
+                [(on_deck_p, cfg.panes[on_deck_p], od_msg)],
+                session_path=config_path,
+                quiet_roles={on_deck_p},
+            )
     return next_power, skip_note.strip() or None, True
 
 

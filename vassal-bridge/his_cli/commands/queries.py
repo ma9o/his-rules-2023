@@ -54,6 +54,7 @@ from his_cli.domain import (
 from his_cli.infra import (
     DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
+    clear_seen_card_ids,
     cursor_path_for,
     default_impulse_ledger,
     format_baton_recap,
@@ -61,12 +62,14 @@ from his_cli.infra import (
     http_get_json,
     http_post_json,
     load_runtime,
+    load_seen_card_ids,
     norm_key,
     normalize_power,
     normalize_role,
     record_impulse_cp,
     repo_root,
     roll_vassal_dice,
+    save_seen_card_ids,
     split_csv_args,
     update_impulse_runtime,
 )
@@ -77,6 +80,7 @@ from .context import (
     check_cp_precondition,
     check_phase_and_turn_block,
     deploy_electorate_if_needed,
+    emit_override_audit,
     enforce_power_ownership,
     extract_hand_card_info,
     format_runtime_status_lines,
@@ -85,6 +89,7 @@ from .context import (
     print_blockers_and_fail,
     print_hand_cards,
     resolve_actor,
+    resolve_override,
 )
 
 
@@ -305,6 +310,7 @@ _AUDIT_DEFENSE_HEADER_RE = re.compile(
     r"^\*\s*\[([^\]]+)\]\s+(?:Reformation|Counter-Refo|.*Debate|.*Battle|Naval|Piracy)\b.*—\s*\w+",
     re.IGNORECASE,
 )
+_AUDIT_OVERRIDE_RE = re.compile(r"\[OVERRIDE\s+([^\]]+)\]", re.IGNORECASE)
 
 
 def _classify_log_entry(text: str) -> tuple:
@@ -324,6 +330,8 @@ def _classify_log_entry(text: str) -> tuple:
     tags: List[str] = []
     if "[ACT]" in text:
         tags.append("act")
+    if _AUDIT_OVERRIDE_RE.search(text):
+        tags.append("override")
     if not _AUDIT_SYSTEM_RE.search(text):
         if re.search(r"\b(?:plays?|discards?)\b", text, re.IGNORECASE):
             tags.append("card_play")
@@ -356,6 +364,7 @@ def _build_log_audit(
     """Group VASSAL log entries chronologically by actor/power and attach Turn, Hands, and VP Audit."""
     groups: List[dict] = []
     flagged: List[dict] = []
+    overrides: List[dict] = []
     current_group: Optional[dict] = None
     in_defense_roll = False
 
@@ -401,6 +410,8 @@ def _build_log_audit(
         for t in tags:
             current_group["counts"][t] += 1
         current_group["entries"].append({"seq": seq, "text": text, "tags": tags})
+        if "override" in tags:
+            overrides.append({"seq": seq, "actor": eff_actor, "text": text})
         if suspicious:
             flagged.append({"seq": seq, "actor": eff_actor, "text": text})
 
@@ -421,6 +432,7 @@ def _build_log_audit(
         "logSeq": state.get("logSeq", latest_seq),
         "hands": hand_counts,
         "groups": groups,
+        "overrides": overrides,
         "flagged": flagged,
         "vpAudit": audit,
         "vpStatus": "DRIFT" if drifts else "OK",
@@ -448,6 +460,7 @@ def _print_log_audit(report: dict) -> None:
             f"{lbl}={cnts[key]}"
             for key, lbl in (
                 ("act", "act"),
+                ("override", "OVR"),
                 ("card_play", "card"),
                 ("roll", "roll"),
                 ("movement", "move"),
@@ -464,6 +477,12 @@ def _print_log_audit(report: dict) -> None:
         for item in g["entries"]:
             tag_s = f"[{','.join(t.upper() for t in item['tags'])}] " if item["tags"] else ""
             print(f"      #{item['seq']}: {tag_s}{item['text']}")
+
+    overrides = report.get("overrides") or []
+    if overrides:
+        print(f"\n--- Overrides ({len(overrides)}) ---")
+        for ov in overrides:
+            print(f"  * [OVERRIDE] #{ov['seq']} ({ov['actor']}): {ov['text']}")
 
     flagged = report["flagged"]
     audit = report["vpAudit"]
@@ -547,7 +566,8 @@ def cmd_hand(args: argparse.Namespace, ctx: CliContext) -> int:
     if ctx.as_json:
         print(json.dumps(data, indent=2))
         return 0
-    print_hand_cards(side, data.get("pieces") or [], brief=bool(args.brief))
+    show_ids = is_gm_caller(ctx) or bool(getattr(args, "ids", False))
+    print_hand_cards(side, data.get("pieces") or [], brief=bool(args.brief), show_ids=show_ids)
     return 0
 
 
@@ -701,7 +721,25 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
     if target_power and target_power in MAJOR_POWERS:
         if hand_accessible:
             print()
-            print_hand_cards(target_power, hand_pieces, brief=bool(args.brief_hand or compact))
+            show_ids = is_gm_caller(ctx) or bool(getattr(args, "ids", False))
+            brief_hand = bool(args.brief_hand or compact)
+            full_hand = bool(getattr(args, "full_hand", False))
+            seen_ids: Optional[Set[str]] = None
+            if turn_start:
+                clear_seen_card_ids(target_power, ctx.session_path)
+            elif not brief_hand and not full_hand and not is_gm_caller(ctx):
+                seen_ids = load_seen_card_ids(target_power, ctx.session_path)
+            print_hand_cards(
+                target_power,
+                hand_pieces,
+                brief=brief_hand,
+                show_ids=show_ids,
+                seen_ids=seen_ids,
+            )
+            if should_advance and not brief_hand and not is_gm_caller(ctx):
+                cur_ids = [str(p.get("id")) for p in hand_pieces if p.get("id")]
+                prev_seen = seen_ids if seen_ids is not None else set()
+                save_seen_card_ids(target_power, ctx.session_path, prev_seen.union(cur_ids))
 
         if not compact and forces is not None:
             print(f"\n=== {target_power} Forces ===")
@@ -801,7 +839,12 @@ def cmd_forces(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
-def format_space_block(sp: dict, commands_by_id: Optional[Dict[str, List[str]]] = None) -> str:
+def format_space_block(
+    sp: dict,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+    *,
+    show_ids: bool = True,
+) -> str:
     tags = []
     if sp["capital"]:
         tags.append("Capital")
@@ -833,24 +876,31 @@ def format_space_block(sp: dict, commands_by_id: Optional[Dict[str, List[str]]] 
     if topo:
         lines.append("  Topology: " + " | ".join(topo))
 
-    marker_parts = []
-    if sp["keyMarkerId"]:
-        m = f"Key:{sp['keyMarkerId']}"
-        if commands_by_id and sp["keyMarkerId"] in commands_by_id:
-            m += f" cmds={commands_by_id[sp['keyMarkerId']]}"
-        marker_parts.append(m)
-    if sp["hexMarkerId"]:
-        m = f"Base:{sp['hexMarkerId']}"
-        if commands_by_id and sp["hexMarkerId"] in commands_by_id:
-            m += f" cmds={commands_by_id[sp['hexMarkerId']]}"
-        marker_parts.append(m)
-    if marker_parts:
-        lines.append("  Markers:  " + " ; ".join(marker_parts))
+    if show_ids or commands_by_id:
+        marker_parts = []
+        if sp["keyMarkerId"]:
+            m = f"Key:{sp['keyMarkerId']}"
+            if commands_by_id and sp["keyMarkerId"] in commands_by_id:
+                m += f" cmds={commands_by_id[sp['keyMarkerId']]}"
+            marker_parts.append(m)
+        if sp["hexMarkerId"]:
+            m = f"Base:{sp['hexMarkerId']}"
+            if commands_by_id and sp["hexMarkerId"] in commands_by_id:
+                m += f" cmds={commands_by_id[sp['hexMarkerId']]}"
+            marker_parts.append(m)
+        if marker_parts:
+            lines.append("  Markers:  " + " ; ".join(marker_parts))
 
     if sp["leaders"]:
-        lines.append("  Leaders:  " + ", ".join(f"{format_leader_badge(x['name'])} ({x['id']})" for x in sp["leaders"]))
+        if show_ids:
+            lines.append("  Leaders:  " + ", ".join(f"{format_leader_badge(x['name'])} ({x['id']})" for x in sp["leaders"]))
+        else:
+            lines.append("  Leaders:  " + ", ".join(format_leader_badge(x["name"]) for x in sp["leaders"]))
     if sp["reformers"]:
-        lines.append("  Reformer: " + ", ".join(f"{x['name']} ({x['id']})" for x in sp["reformers"]))
+        if show_ids:
+            lines.append("  Reformer: " + ", ".join(f"{x['name']} ({x['id']})" for x in sp["reformers"]))
+        else:
+            lines.append("  Reformer: " + ", ".join(x["name"] for x in sp["reformers"]))
     if sp["landUnits"]:
         by_owner: Dict[str, int] = Counter()
         for u in sp["landUnits"]:
@@ -858,7 +908,7 @@ def format_space_block(sp: dict, commands_by_id: Optional[Dict[str, List[str]]] 
         totals = ", ".join(f"{k}:{v}" for k, v in sorted(by_owner.items()))
         parts = []
         for u in sp["landUnits"]:
-            s = f"{u['label']} ({u['id']})"
+            s = f"{u['label']} ({u['id']})" if show_ids else u["label"]
             if commands_by_id and u["id"] in commands_by_id:
                 s += f" cmds={commands_by_id[u['id']]}"
             parts.append(s)
@@ -866,13 +916,13 @@ def format_space_block(sp: dict, commands_by_id: Optional[Dict[str, List[str]]] 
     if sp["navalUnits"]:
         parts = []
         for u in sp["navalUnits"]:
-            s = f"{u['label']} ({u['id']})"
+            s = f"{u['label']} ({u['id']})" if show_ids else u["label"]
             if commands_by_id and u["id"] in commands_by_id:
                 s += f" cmds={commands_by_id[u['id']]}"
             parts.append(s)
         lines.append("  Naval:    " + ", ".join(parts))
     if sp["markers"]:
-        detail = ", ".join(f"{m['label']} ({m['id']})" for m in sp["markers"])
+        detail = ", ".join(f"{m['label']} ({m['id']})" if show_ids else m["label"] for m in sp["markers"])
         lines.append(f"  Other:    {detail}")
     return "\n".join(lines)
 
@@ -961,10 +1011,11 @@ def cmd_space(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"  {name:<16} {sp['controller']:<12} {sp['religion']:<11} lang={sp['language'] or '-':<8}{tag}")
         return 0
 
+    show_ids = is_gm_caller(ctx) or bool(getattr(args, "ids", False)) or bool(args.commands)
     for i, name in enumerate(selected_spaces):
         if i > 0:
             print()
-        print(format_space_block(decoded[name], commands_by_id if args.commands else None))
+        print(format_space_block(decoded[name], commands_by_id if args.commands else None, show_ids=show_ids))
 
     for sea in selected_seas:
         sz = map_json["seaZones"][sea]
@@ -973,7 +1024,10 @@ def cmd_space(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"  Adjacent seas: {', '.join(sz.get('adjacent') or [])}")
         print(f"  Ports:         {', '.join(sz.get('ports') or [])}")
         if ps:
-            print("  Pieces:        " + ", ".join(f"{piece_display_name(p)} ({p['id']})" for p in ps))
+            if show_ids:
+                print("  Pieces:        " + ", ".join(f"{piece_display_name(p)} ({p['id']})" for p in ps))
+            else:
+                print("  Pieces:        " + ", ".join(piece_display_name(p) for p in ps))
         else:
             print("  Pieces:        (empty)")
     return 0
@@ -1057,9 +1111,10 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     )
 
     want_roll = bool(getattr(args, "roll", False) or getattr(args, "apply", False))
+    do_apply = want_roll and not bool(getattr(args, "no_apply", False))
     deb_bonus = getattr(args, "debater_bonus", None)
     extra_dice = int(getattr(args, "extra_dice", 0) or 0)
-    force = bool(getattr(args, "force", False))
+    force, is_free, override_reason = resolve_override(args, ctx)
 
     if not want_roll:
         if ctx.as_json:
@@ -1087,10 +1142,9 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"Context:     English ruler={english_ruler} | Papal ruler={papal_ruler} | PrintingPress={printing_press}")
         if info["ignoredAdjacent"]:
             print("Ignored adj: " + ", ".join(info["ignoredAdjacent"]))
-        print("Tip:         Run with `--roll --apply` (and optional `--debater-bonus <Name>`) to roll & flip in 1 call.")
+        print("Tip:         Run with `--roll` (and optional `--debater-bonus <Name>`) to roll & flip automatically (use `--no-apply` to roll only).")
         return 0
 
-    is_free = bool(getattr(args, "free", False))
     cp_arg = int(getattr(args, "cp", 0) or 0)
     if cp_arg < 0:
         print("ERROR: --cp must be non-negative.", file=sys.stderr)
@@ -1148,7 +1202,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             for r in (sp_o.get("reformers") or [])
         )
         if not cranmer_on_map:
-            pre_blockers.append("Rule 18.1: England may only Publish Treatise when Cranmer is on the Map (pass --force to override).")
+            pre_blockers.append("Rule 18.1: England may only Publish Treatise when Cranmer is on the Map (pass --override to force).")
 
     if not info["eligible"] and not force:
         err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
@@ -1158,21 +1212,23 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         if imp_pre.get("power") == att_side:
             if sp_name in (imp_pre.get("refoSpaces") or []):
                 pre_blockers.append(
-                    f"{sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3; pass --force to override)."
+                    f"{sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3; pass --override to force)."
                 )
             if deb_bonus and imp_pre.get("debaterBonusUsed"):
                 pre_blockers.append(
-                    "A debater bonus was already used this impulse (Rule 18.2 max 1/impulse; pass --force to override)."
+                    "A debater bonus was already used this impulse (Rule 18.2 max 1/impulse; pass --override to force)."
                 )
 
     deb_dice = 0
     deb_extra_attempts = 0
+    deb_unrest_on_fail = False
+    deb_st_peters_cp = False
     deb_match: Optional[dict] = None
     deb_notes: List[str] = []
     if deb_bonus:
         if att_side == "England" and not force and norm_key(deb_bonus) not in ("cranmer", "latimer", "wishart", "knox"):
             pre_blockers.append(
-                f"Rule 18.2: England may only allocate Cranmer, Latimer, Wishart, or Knox for Publish Treatise (got '{deb_bonus}'; pass --force to override)."
+                f"Rule 18.2: England may only allocate Cranmer, Latimer, Wishart, or Knox for Publish Treatise (got '{deb_bonus}'; pass --override to force)."
             )
         else:
             rel_state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion"})
@@ -1188,6 +1244,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             else:
                 deb_dice = int(ev_deb["dice"])
                 deb_extra_attempts = int(ev_deb["extraAttempts"])
+                deb_unrest_on_fail = bool(ev_deb.get("unrestOnFail"))
+                deb_st_peters_cp = bool(ev_deb.get("stPetersCp"))
                 deb_match = ev_deb["debater"]
                 deb_notes = list(ev_deb["notes"])
 
@@ -1197,6 +1255,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         or (not is_counter and att_side == "Protestant" and int(imp_pre.get("refoAttemptsRemaining") or 0) > 0)
     ) else 0
     imp_bonus_dice = int(imp_pre.get("refoBonusDice") or 0) if rem_attempts > 0 else 0
+    carlstadt_active = bool(deb_unrest_on_fail or (rem_attempts > 0 and imp_pre.get("carlstadtActive")))
+    tetzel_active = bool(deb_st_peters_cp or (rem_attempts > 0 and imp_pre.get("tetzelActive")))
 
     started_bundle = False
     if is_free:
@@ -1226,7 +1286,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         http_post_json(
             ctx.base_url,
             "/api/pieces/command",
-            {"pieceId": deb_match["id"], "command": "Commit", "actor": att_side},
+            {"pieceId": deb_match["id"], "command": "Commit", "actor": att_side, "viewer": ctx.viewer},
         )
         committed_deb = deb_match["name"]
 
@@ -1267,8 +1327,14 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         else:
             new_rem = deb_extra_attempts
         imp["refoAttemptsRemaining"] = new_rem
+        if deb_unrest_on_fail:
+            imp["carlstadtActive"] = True
+        if deb_st_peters_cp:
+            imp["tetzelActive"] = True
         if new_rem == 0:
             imp["refoBonusDice"] = 0
+            imp["carlstadtActive"] = False
+            imp["tetzelActive"] = False
         if eff_tzone and not imp.get("refoTargetZone"):
             imp["refoTargetZone"] = eff_tzone
         attempts_left_after = new_rem
@@ -1284,18 +1350,47 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     applied = False
     deployed_elec: List[str] = []
     elec_note: Optional[str] = None
+    carlstadt_unrest_placed = False
+    tetzel_stp_plan: Optional[dict] = None
     target_rel = "Catholic" if is_counter else "Protestant"
-    if att_wins and bool(getattr(args, "apply", False)):
-        sp_obj = decoded[sp_name]
-        pid = sp_obj.get("keyMarkerId") or sp_obj.get("hexMarkerId")
-        if pid:
-            cmd_flip_name = "Convert to Catholic" if is_counter else "Convert to Protestant"
-            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pid, "command": cmd_flip_name, "actor": att_side})
-            applied = True
-            if not is_counter and sp_obj.get("electorate"):
-                gp = state.get("globalProperties") or {}
-                sl_active = is_schmalkaldic_active(gp, diplo)
-                deployed_elec, elec_note = deploy_electorate_if_needed(ctx.base_url, live_map, sp_obj, sl_active)
+    sp_obj = decoded[sp_name]
+    pid = sp_obj.get("keyMarkerId") or sp_obj.get("hexMarkerId")
+
+    if att_wins and do_apply and pid:
+        cmd_flip_name = "Convert to Catholic" if is_counter else "Convert to Protestant"
+        http_post_json(
+            ctx.base_url,
+            "/api/pieces/command",
+            {"pieceId": pid, "command": cmd_flip_name, "actor": att_side, "viewer": ctx.viewer},
+        )
+        applied = True
+        sp_obj["religion"] = target_rel
+        if not is_counter and sp_obj.get("electorate"):
+            gp = state.get("globalProperties") or {}
+            sl_active = is_schmalkaldic_active(gp, diplo)
+            deployed_elec, elec_note = deploy_electorate_if_needed(ctx.base_url, live_map, sp_obj, sl_active)
+    elif (not att_wins) and carlstadt_active and do_apply and pid and not sp_obj.get("unrest"):
+        unrest_cmd = "Unrest"
+        try:
+            detail = http_get_json(ctx.base_url, "/api/piece", {"id": pid, "viewer": ctx.viewer})
+            cmds = [c.get("name", "") for c in ((detail.get("piece") or detail).get("commands") or [])]
+            unrest_cmd = next((c for c in cmds if "unrest" in c.lower()), "Unrest")
+        except Exception:
+            unrest_cmd = "Unrest"
+        http_post_json(
+            ctx.base_url,
+            "/api/pieces/command",
+            {"pieceId": pid, "command": unrest_cmd, "actor": att_side, "viewer": ctx.viewer},
+        )
+        sp_obj["unrest"] = True
+        carlstadt_unrest_placed = True
+
+    if tetzel_active and do_apply:
+        from .actions import advance_st_peters_cp
+
+        tetzel_stp_plan = advance_st_peters_cp(ctx, state, 1, actor="Papacy")
+
+    emit_override_audit(ctx, "refo", override_reason, power=att_side)
 
     post_rt = load_runtime(ctx.session_path, ctx.session) if (ctx.session_path and ctx.session) else None
     val = validate_refo_posthoc(
@@ -1307,6 +1402,27 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         cp_cost=eff_cp,
         runtime=post_rt,
     )
+
+    next_eligible: List[dict] = []
+    if attempts_left_after > 0:
+        scan_zone = eff_tzone or info.get("language") or "All"
+        targeted_set = set(((post_rt or {}).get("impulse") or {}).get("refoSpaces") or [sp_name])
+        for cand_name, cand_obj in sorted(decoded.items()):
+            if cand_name in targeted_set or not cand_obj["christian"]:
+                continue
+            if norm_key(scan_zone) != "all" and norm_key(cand_obj["language"]) != norm_key(scan_zone):
+                continue
+            cinfo = analyze_refo_space(
+                cand_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, scan_zone
+            )
+            if not cinfo["eligible"]:
+                continue
+            catt = cinfo["catholicDice"] if is_counter else cinfo["protestantTotalDice"]
+            cdef = cinfo["protestantTotalDice"] if is_counter else cinfo["catholicDice"]
+            cprob = round(exact_refo_win_prob(catt, cdef, cinfo["attackerWinsTies"]) * 100.0, 1)
+            next_eligible.append({"space": cand_name, "winProb": cprob, "attDice": catt, "defDice": cdef})
+        next_eligible.sort(key=lambda r: (-r["winProb"], -(r["attDice"] - r["defDice"]), r["space"]))
+        next_eligible = next_eligible[:5]
 
     result_obj = {
         "space": sp_name,
@@ -1325,6 +1441,9 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         "debaterNotes": deb_notes,
         "attemptsRemaining": attempts_left_after,
         "applied": applied,
+        "carlstadtUnrestPlaced": carlstadt_unrest_placed,
+        "tetzelStPeters": tetzel_stp_plan,
+        "nextEligible": next_eligible,
         "deployedElectorateTroops": deployed_elec,
         "electorateNote": elec_note,
         "cpCost": eff_cp,
@@ -1344,7 +1463,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     print(f"  {att_side:<10}: {d_att} (high={hi_att})")
     print(f"  {def_side:<10}: {d_def} (high={hi_def})" if def_dice > 0 else f"  {def_side:<10}: 0d6 (automatic win!)")
     if att_wins:
-        verb = f"CONVERTED to {target_rel}!" if applied else f"SUCCEEDS! Run `./his flip {sp_name} --religion {target_rel}` (or pass `--apply`)."
+        verb = f"CONVERTED to {target_rel}!" if applied else f"SUCCEEDS! Run `./his flip {sp_name} --religion {target_rel}` (--no-apply skipped flip)."
         print(f"  Result:     {att_side} WINS ({hi_att} vs {hi_def}) -> {sp_name} {verb}")
         if deployed_elec:
             print(f"  Electorate: Deployed {', '.join(deployed_elec)} from Electorate Display -> {sp_name} (Rule 18.2/21.6).")
@@ -1352,6 +1471,15 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"  Electorate: {elec_note}")
     else:
         print(f"  Result:     {def_side} HOLDS ({hi_def} vs {hi_att}) -> {sp_name} remains {info['religion']}.")
+        if carlstadt_unrest_placed:
+            print(f"  Carlstadt:  Placed Unrest on {sp_name} (failed attempt).")
+    if tetzel_stp_plan is not None:
+        vp_s = f" (+{tetzel_stp_plan['vpGain']} StPetersVP -> {tetzel_stp_plan['newVP']}/5!)" if tetzel_stp_plan["vpGain"] > 0 else ""
+        print(f"  Tetzel:     +1 StPetersCP ({tetzel_stp_plan['curVal']} -> {tetzel_stp_plan['newVal']}){vp_s}")
+    if next_eligible:
+        scan_zone = eff_tzone or info.get("language") or "All"
+        elig_s = ", ".join(f"{r['space']} ({r['winProb']:.0f}%)" for r in next_eligible)
+        print(f"  Next eligible ({scan_zone}): {elig_s}")
     for ln in format_validation_lines(val):
         print(ln)
     return 0
@@ -2100,6 +2228,8 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sit.add_argument("--power", default=None, help="Power whose forces to summarize (defaults to own role)")
     p_sit.add_argument("--log-limit", type=int, default=200, help="Max recent log lines to print (default: 200)")
     p_sit.add_argument("--brief-hand", action="store_true", help="Omit verbatim card text in hand section")
+    p_sit.add_argument("--full-hand", action="store_true", help="Expand verbatim card text even for previously seen cards")
+    p_sit.add_argument("--ids", action="store_true", help="Include internal VASSAL piece IDs & right-click command menus in hand output")
     p_sit.add_argument("--compact", action="store_true", help="Compact mode for fast reaction wakeups (brief hand, <=12 log lines without advancing cursor, omits forces)")
     p_sit.add_argument("--turn-start", action="store_true", help="Also append VP audit, active debaters, discards/removed cards, and New World summary in 1 call")
     p_sit.add_argument("--no-advance", action="store_true", help="Do not advance per-viewer log cursor")
@@ -2110,9 +2240,10 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_frc.add_argument("--all", action="store_true", help="Show all powers (default)")
     p_frc.set_defaults(func=cmd_forces)
 
-    p_hnd = add_sub("hand", help="Inspect own private hand (card #, CP, category, piece ID, enabled commands, text).")
+    p_hnd = add_sub("hand", help="Inspect own private hand (card #, CP, category, text; pass --ids for VASSAL piece IDs).")
     p_hnd.add_argument("--side", default=None, help="Power hand to read (defaults to own role)")
     p_hnd.add_argument("--brief", action="store_true", help="Omit verbatim card text")
+    p_hnd.add_argument("--ids", action="store_true", help="Include internal VASSAL piece IDs & right-click command menus")
     p_hnd.set_defaults(func=cmd_hand)
 
     p_st = add_sub("status", help="Compact Turn, VP, Hands, Keys, Rulers, Tracks, Flags, Decks, Diplomacy & Session overview.")
@@ -2125,7 +2256,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_log.add_argument("--limit", type=int, default=200, help="Max entries to fetch (default: 200)")
     p_log.add_argument("--no-advance", action="store_true", help="Do not advance stored log cursor")
     p_log.add_argument("--cursor-file", default=None, help="Custom cursor file path")
-    p_log.add_argument("--audit", action="store_true", help="GM baton-chain audit: group entries by power, flag violations, show Hands/Turn/VP Audit")
+    p_log.add_argument("--audit", action="store_true", help="GM baton-chain audit: group entries by power, flag violations & overrides, show Hands/Turn/VP Audit")
     p_log.set_defaults(func=cmd_log)
 
     p_sp = add_sub("space", aliases=["spaces"], help="Inspect 1+ named spaces/seas OR filter spaces across the map.")
@@ -2141,24 +2272,27 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sp.add_argument("--keys", action="store_true", help="Filter to Key spaces only")
     p_sp.add_argument("--electorates", action="store_true", help="Filter to Electorate spaces only")
     p_sp.add_argument("--ports", action="store_true", help="Filter to Port spaces only")
-    p_sp.add_argument("--commands", action="store_true", help="Also fetch enabled right-click commands")
+    p_sp.add_argument("--commands", action="store_true", help="Also fetch enabled right-click commands (implies --ids)")
+    p_sp.add_argument("--ids", action="store_true", help="Include internal VASSAL piece IDs & marker IDs")
     p_sp.add_argument("--verbose", action="store_true", help="Print full blocks even when >15 spaces match")
     p_sp.set_defaults(func=cmd_space)
 
-    p_refo = add_sub("refo", help="Compute (and optionally --roll / --apply) Rule 18.3 Reformation or --counter 18.4.")
+    p_refo = add_sub("refo", help="Compute (and `--roll` to auto-apply flip/Carlstadt/Tetzel) Rule 18.3 Reformation or --counter 18.4.")
     p_refo.add_argument("space", nargs="?", default=None, help="Target space name (omit with --zone for ranked scan)")
     p_refo.add_argument("--zone", default=None, help="Scan & rank eligible spaces in a zone (German, French, English, All)")
     p_refo.add_argument("--counter", action="store_true", help="Compute Counter Reformation (Rule 18.4)")
     p_refo.add_argument("--target-zone", default=None, help="Target language zone of the action/event")
     p_refo.add_argument("--limit", type=int, default=20, help="Max ranked targets in --zone scan (default: 20)")
-    p_refo.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and determine winner")
-    p_refo.add_argument("--apply", action="store_true", help="Roll and automatically flip space religion (and deploy Electorate regulars) if attacker wins")
+    p_refo.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and auto-apply flip (and Electorate/Carlstadt/Tetzel effects)")
+    p_refo.add_argument("--apply", action="store_true", help="(Default on --roll; retained for compatibility)")
+    p_refo.add_argument("--no-apply", action="store_true", help="Roll only without mutating religion/unrest/StPetersCP")
     p_refo.add_argument("--debater-bonus", default=None, help="Commit eligible debater for validated Rule 18.2 bonus (1 debater bonus/impulse)")
     p_refo.add_argument("--side", default=None, help="Reformation attacker side (Protestant or England; auto-detected)")
     p_refo.add_argument("--actor", default=None, help="Actor attribution / override")
     p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice override")
     p_refo.add_argument("--cp", type=int, default=0, help="Manual CP cost override (auto-charges Publish Treatise / Burn Books bundles when omitted)")
     p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger")
+    p_refo.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force/--free)")
     p_refo.add_argument("--force", action="store_true", help="Override eligibility, ownership, or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
 

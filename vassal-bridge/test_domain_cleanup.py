@@ -48,6 +48,7 @@ from his_cli.domain.data import (
     load_cards_json,
     load_map_json,
     load_tables_json,
+    parse_signed_unit_spec,
     sea_zone_move_payload,
     space_has_fortress,
     space_is_fortified,
@@ -63,8 +64,10 @@ from his_cli.domain.movement import (
     plan_deploy,
     plan_intercept_or_avoid,
     plan_march,
+    plan_march_route,
     plan_retreat,
     plan_sail,
+    plan_transport,
     trace_friendly_path,
     trace_loc,
 )
@@ -75,6 +78,7 @@ from his_cli.domain.turn import (
     compute_new_world_plan,
     compute_new_world_riches_plan,
     compute_pregnancy_plan,
+    compute_sitrep_alerts,
     compute_vp_audit,
     evaluate_chateau_roll,
     evaluate_pregnancy_roll,
@@ -483,7 +487,11 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertFalse(any("Dijon" in v for v in violations))
 
         cleanup = plan_winter_cleanup(live_map, pool, self.map_json)
-        self.assertEqual(cleanup["deleteIds"], ["ally_fh", "pir_ion"])
+        self.assertEqual(cleanup["deleteIds"], ["ally_fh"])
+        self.assertEqual(cleanup["returnedPiracyIds"], ["pir_ion"])
+        self.assertTrue(
+            any(a["op"] == "move" and a["pieceId"] == "pir_ion" and a["map"] == "Power Cards" for a in cleanup["actions"])
+        )
         by_cap = {c["capital"]: c for c in cleanup["capitalAdds"]}
         self.assertIn("Vienna", by_cap)
         self.assertIn("Valladolid", by_cap)
@@ -1067,6 +1075,102 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         )
         self.assertEqual(nav_port["movingCounts"], {"squadron": 1})
         self.assertEqual(nav_port["leaders"], [])
+
+    def test_streamline_domain_routes_transport_signed_units_and_watch_alert(self) -> None:
+        # 1. Signed multi-type unit specs
+        self.assertEqual(parse_signed_unit_spec("-1merc,-3reg,+2cav"), {"mercenary": -1, "regular": -3, "cavalry": 2})
+        self.assertEqual(parse_signed_unit_spec("-2sqdn,-1cor"), {"squadron": -2, "corsair": -1})
+        with self.assertRaises(ValueError):
+            parse_signed_unit_spec("2reg")  # missing leading +/- sign
+
+        # 2. Multi-step march route + simulated-LOC auto-flip + fortified intermediate blocker
+        lyon = self.map_json["spaces"]["Lyon"]
+        dijon = self.map_json["spaces"]["Dijon"]
+        stdiz = self.map_json["spaces"]["St. Dizier"]
+        besan = self.map_json["spaces"]["Besançon"]
+        live_map = {
+            "pieces": [
+                _piece("war_fh", name="At War", basic="At War", loc="Hapsburgs and France", zone="MajorPowerDiplomacy"),
+                _piece("key_lyon", name="N", basic="French Key", loc="Lyon", x=lyon["x"], y=lyon["y"], props={"Power": "France", "Religion": "1", "Unrest": "N"}),
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "2", "Unrest": "N"}),
+                _piece("hex_std", name="N", loc="St. Dizier", x=stdiz["x"], y=stdiz["y"], props={"Status": "2", "Unrest": "N"}),
+                _piece("hex_bes", name="N", loc="Besançon", x=besan["x"], y=besan["y"], props={"Status": "2", "Unrest": "N"}),
+                _piece("fr_4", name="4 French regulars", basic="France 4", loc="Lyon", x=lyon["x"], y=lyon["y"]),
+                _piece("fr_ldr", name="Francis I", basic="Francis I", loc="Lyon", x=lyon["x"], y=lyon["y"]),
+            ]
+        }
+        route_plan = plan_march_route(
+            live_map, [], self.map_json, "France", ["Lyon", "Dijon", "St. Dizier"],
+            unit_spec="4reg", leader_names=["Francis I"], auto_flip=True, actor="France",
+        )
+        self.assertEqual(route_plan["cpCost"], 4)  # 2 CP move + 2 CP Rule 12.2 Control Unfortified Space
+        self.assertEqual(route_plan["autoFlipped"], ["Dijon", "St. Dizier"])
+        self.assertTrue(any(a["op"] == "command" and a["pieceId"] == "hex_dij" and a["command"] == "French" for a in route_plan["actions"]))
+        self.assertTrue(any(a["op"] == "command" and a["pieceId"] == "hex_std" and a["command"] == "French" for a in route_plan["actions"]))
+        self.assertEqual(route_plan["blockers"], [])
+
+        # Traversing through fortified enemy space Besançon emits a Rule 13.1 blocker
+        blocked_plan = plan_march_route(
+            live_map, [], self.map_json, "France", ["Lyon", "Dijon", "Besancon", "Metz"],
+            unit_spec="4reg", leader_names=["Francis I"], auto_flip=True,
+        )
+        self.assertTrue(any("Besançon" in b and "fortified" in b.lower() for b in blocked_plan["blockers"]))
+
+        # 3. Rule 16.3 Naval Transport + sail --units
+        mars = self.map_json["spaces"]["Marseille"]
+        palma = self.map_json["spaces"]["Palma"]
+        gulf = self.map_json["seaZones"]["Gulf of Lyon"]
+        bar = self.map_json["seaZones"]["Barbary Coast"]
+        trans_map = {
+            "pieces": [
+                _piece("war_fh", name="At War", basic="At War", loc="Hapsburgs and France", zone="MajorPowerDiplomacy"),
+                _piece("key_mars", name="N", basic="French Key", loc="Marseille", x=mars["x"], y=mars["y"], props={"Power": "France", "Religion": "1", "Unrest": "N"}),
+                _piece("hex_palma", name="N", loc="Palma", x=palma["x"], y=palma["y"], props={"Status": "2", "Unrest": "N"}),
+                _piece("fr_4r", name="4 French regulars", basic="France 4", loc="Marseille", x=mars["x"], y=mars["y"]),
+                _piece("fr_2m", name="2 French mercenaries", basic="France 2", loc="Marseille", x=mars["x"], y=mars["y"]),
+                _piece("fr_ldr", name="Francis I", basic="Francis I", loc="Marseille", x=mars["x"], y=mars["y"]),
+                _piece("fr_sq_gulf", name="1 French Squadron", basic="French Squadron", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"], props={"ShipType": "French Squadron"}),
+                _piece("fr_sq_bar", name="1 French Squadron", basic="French Squadron", zone="Barbary Coast", loc="Barbary Coast", x=bar["x"], y=bar["y"], props={"ShipType": "French Squadron"}),
+            ]
+        }
+        tplan = plan_transport(
+            trans_map, [], self.map_json, "France", "Marseille", "Palma",
+            unit_spec="4reg", leader_names=["Francis I"], auto_flip=True, actor="France",
+        )
+        self.assertEqual(tplan["seaPath"], ["Gulf of Lyon"])
+        self.assertEqual(tplan["cpCost"], 3)  # 2 CP transport (1 sea + 1) + 1 CP Rule 12.2 flip
+        self.assertEqual(tplan["autoFlipped"], ["Palma"])
+        self.assertEqual(tplan["blockers"], [])
+
+        # Exceeding 5 land units triggers Rule 16.3 blocker
+        tplan_big = plan_transport(
+            trans_map, [], self.map_json, "France", "Marseille", "Palma",
+            move_all=True, auto_flip=False, actor="France",
+        )
+        self.assertTrue(any("5 land units" in v for v in tplan_big["blockers"]))
+
+        # sail --units selects exact naval formation
+        ott_map = {
+            "pieces": [
+                _piece("o_sq", name="1 Ottoman Squadron", basic="Ottoman Squadron", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"], props={"ShipType": "Ottoman Squadron"}),
+                _piece("o_cor1", name="1 Ottoman Corsair", basic="Ottoman Corsair", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"], props={"ShipType": "Ottoman Corsair"}),
+                _piece("o_cor2", name="1 Ottoman Corsair", basic="Ottoman Corsair", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"], props={"ShipType": "Ottoman Corsair"}),
+            ]
+        }
+        splan = plan_sail(ott_map, self.map_json, "Ottoman", "Gulf of Lyon", "Barbary Coast", unit_spec="1sqdn,1cor")
+        self.assertEqual(splan["shipsMoved"], 2)
+        self.assertEqual(splan["shipKinds"], {"squadron": 1, "corsair": 1})
+
+        # 4. Proactive Watch tip alert when holding #31 Foul Weather with no watch rule
+        hand_fw = [{"id": "c_fw", "name": "Foul Weather", "image": "HIS-031.png", "properties": {"CP": "2"}}]
+        empty_forces = {"sieges": [], "unrestSpaces": []}
+        alerts_no_watch = compute_sitrep_alerts("France", hand_fw, empty_forces, {}, runtime={"watchRules": {}})
+        self.assertTrue(any("Watch tip:" in a and "Foul Weather" in a for a in alerts_no_watch))
+        alerts_with_watch = compute_sitrep_alerts(
+            "France", hand_fw, empty_forces, {},
+            runtime={"watchRules": {"France": {"foul weather": {"actors": ["Hapsburgs"]}}}},
+        )
+        self.assertFalse(any("Watch tip:" in a for a in alerts_with_watch))
 
 
 if __name__ == "__main__":

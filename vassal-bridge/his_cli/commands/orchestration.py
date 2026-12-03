@@ -23,6 +23,7 @@ from his_cli.domain import (
     get_space_lookup,
     load_map_json,
     resolve_space_name,
+    space_is_fortified,
 )
 from his_cli.infra import (
     BATON_CUE_TAIL_RE,
@@ -34,21 +35,25 @@ from his_cli.infra import (
     advance_baton,
     atomic_write_json,
     auto_checkpoint_save,
+    clear_seen_card_ids,
     deliver_tmux,
     diplomacy_remaining_seconds,
     effective_memory_dir,
     fetch_hand_counts,
     find_live_barrier_by_kind,
+    find_pending_barrier_for_role,
     flush_all_pane_queues,
     format_barrier_summary,
     format_baton_recap,
     format_duration,
+    format_on_deck_message,
     get_pane_command,
     get_pane_id,
     get_pane_option,
     get_recent_baton_history,
     gm_queue_has_items,
     gm_queue_path_for,
+    http_get_json,
     http_request_status,
     infer_harness_name,
     is_tui_ready,
@@ -82,10 +87,13 @@ from his_cli.infra import (
 from .context import (
     CliContext,
     SubparserAdder,
+    emit_override_audit,
     format_runtime_status_lines,
     is_gm_caller,
+    match_hand_card,
     print_blockers_and_fail,
     require_session,
+    resolve_override,
 )
 
 
@@ -651,6 +659,7 @@ def init_session(
     human_name: Optional[str] = None,
     saves_dir: str = "saves",
     memory_dir: str = DEFAULT_MEMORY_DIR,
+    on_deck: bool = False,
     no_verify: bool = False,
     no_tag: bool = False,
     url: Optional[str] = None,
@@ -700,6 +709,8 @@ def init_session(
         "paneIds": {} if no_verify else collect_pane_ids(panes),
         "harnesses": {} if no_verify else detect_panes_harnesses(panes),
     }
+    if on_deck:
+        session["onDeck"] = True
     if human_name:
         session["humanName"] = human_name.strip()
 
@@ -781,6 +792,7 @@ def reset_panes(
             watch = dict(fresh_rt.get("watchRules") or {})
             for r in recipients:
                 watch.pop(r, None)
+                clear_seen_card_ids(r, path)
             fresh_rt["watchRules"] = watch
             save_runtime_atomic(path, fresh_rt)
 
@@ -998,15 +1010,15 @@ def _react_reply_hint(trigger: str, is_explicit: bool, reply_cmd: str) -> str:
     """Return a trigger-tailored reply hint for explicit or secret react targets."""
     if is_explicit:
         tail = _EXPLICIT_REACT_TAILS.get(trigger, _DEFAULT_EXPLICIT_REACT_TAIL)
-        return f'Reply via `{reply_cmd} "[PASS]"` {tail}'
+        return f'Reply via `./his respond pass` (or `{reply_cmd} "[PASS]"`) {tail}'
     pass_hint = (
-        '`"[PASS]"` (or `"[PASS IMPULSE]"` to skip further routine checks this impulse)'
+        '`./his respond pass` (or `./his respond pass-impulse` / `"[PASS IMPULSE]"` to skip further routine checks this impulse)'
         if trigger in IMPULSE_OPT_OUT_TRIGGERS
-        else '`"[PASS]"`'
+        else '`./his respond pass`'
     )
     return (
         f"Do you play an applicable Response/Combat card? "
-        f'Reply via `{reply_cmd}` with {pass_hint} or `"[RESPONSE] ..."`.'
+        f'Reply via {pass_hint}, `./his respond --card "<title>"`, or `{reply_cmd} "[RESPONSE] ..."`.'
     )
 
 
@@ -1398,6 +1410,7 @@ def cmd_init(args: argparse.Namespace, ctx: CliContext) -> int:
         human_name=args.human_name,
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
+        on_deck=bool(getattr(args, "on_deck", False)),
         no_verify=bool(args.no_verify),
         no_tag=bool(args.no_tag),
     )
@@ -1469,6 +1482,8 @@ def cmd_session_status(args: argparse.Namespace, ctx: CliContext) -> int:
     mem_dir = effective_memory_dir(session, runtime)
     if mem_dir:
         middle_lines.append(f"Memory dir:     {mem_dir}")
+    if session.get("onDeck"):
+        middle_lines.append("On-deck prep:   enabled")
     for line in format_runtime_status_lines(runtime, compact=False, middle_lines=middle_lines):
         print(line)
 
@@ -1580,6 +1595,7 @@ def cmd_bootstrap(args: argparse.Namespace, ctx: CliContext) -> int:
         human_name=args.human_name,
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
+        on_deck=bool(getattr(args, "on_deck", False)),
         no_verify=False,
         no_tag=False,
         url=url,
@@ -1995,6 +2011,260 @@ def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
     return rc
 
 
+def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
+    """
+    Unified 1-call reply to an active `./his react` or `./his poll` barrier:
+      - `./his respond pass [note]` / `./his respond pass-impulse [note]`
+      - `./his respond --card "<card>" [--as response|combat] [note]`
+      - `./his respond --intercept <origin> <dest> [--units ... --leaders ... --all --mod N]`
+      - `./his respond --avoid <origin> <dest> [--units ... --leaders ... --all --attacker-origin S --mod N]`
+      - `./his respond --withdraw <space> [note]`
+      - `./his respond <free text>`
+    Auto-targets the owner of the pending barrier waiting on this power (overridable via `--to`).
+    """
+    path, session = require_session(ctx)
+    panes = normalize_panes(session)
+    from_role = resolve_sender_role(args.sender, ctx, allow_gm=False)
+    if not from_role or from_role not in MAJOR_POWERS:
+        print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
+        return 2
+
+    force, _free, override_reason = resolve_override(args, ctx)
+    rt_cur = load_runtime(path, session)
+    found_barrier = find_pending_barrier_for_role(rt_cur, from_role)
+
+    target_owner: Optional[str] = None
+    barrier_trigger = ""
+    if getattr(args, "to", None):
+        target_owner = normalize_role(args.to)
+        if not target_owner:
+            print(f"ERROR: Unknown --to role '{args.to}'.", file=sys.stderr)
+            return 2
+        if found_barrier and found_barrier[0] == target_owner:
+            barrier_trigger = str(found_barrier[1].get("trigger") or "")
+    elif found_barrier:
+        target_owner, barrier_obj = found_barrier
+        barrier_trigger = str(barrier_obj.get("trigger") or "")
+    else:
+        print(
+            f"ERROR: No active reaction or poll barrier is currently waiting on {from_role} "
+            "(pass `--to <Owner>` explicitly or check `./his session`).",
+            file=sys.stderr,
+        )
+        return 2
+
+    extra_tokens = list(getattr(args, "message", None) or [])
+    extra_note_raw = sanitize_single_line(" ".join(extra_tokens)) if extra_tokens else ""
+    extra_suffix = f" — {extra_note_raw}" if extra_note_raw else ""
+
+    reply_text = ""
+
+    if getattr(args, "card", None):
+        from .actions import execute_play_card
+
+        play_mode = (getattr(args, "card_mode", None) or "").strip().lower()
+        if not play_mode:
+            hand_resp = http_get_json(ctx.base_url, "/api/hand", {"side": from_role, "viewer": ctx.viewer})
+            matched = match_hand_card(args.card, hand_resp.get("pieces") or [])
+            cinfo = matched["info"]
+            cat_k = norm_key(cinfo.get("category") or "")
+            cmds_low = " ".join(c.lower() for c in (cinfo.get("commands") or []))
+            if cat_k == "combat" or ("combat" in cmds_low and "response" not in cmds_low):
+                play_mode = "combat"
+            elif cat_k == "response" or "response" in cmds_low:
+                play_mode = "response"
+            elif "combat" in barrier_trigger:
+                play_mode = "combat"
+            else:
+                play_mode = "response"
+
+        rc_p, play_res = execute_play_card(
+            ctx,
+            card=args.card,
+            mode=play_mode,
+            explicit_actor=from_role,
+            override=getattr(args, "override", None),
+            force=bool(getattr(args, "force", False)),
+            dry_run=bool(args.dry_run),
+        )
+        if rc_p != 0 or not play_res:
+            return rc_p
+        cinfo = play_res["info"]
+        if "here i stand" in norm_key(cinfo.get("title") or ""):
+            tag = "[HERE I STAND]"
+        elif play_mode == "combat":
+            tag = "[COMBAT CARD]"
+        else:
+            tag = "[RESPONSE]"
+        reply_text = f"{tag} Played #{cinfo.get('number')} {cinfo.get('title')}{extra_suffix}"
+
+    elif getattr(args, "intercept", None):
+        from .military import execute_intercept_or_avoid
+
+        orig, dst = args.intercept
+        rc_i, res_i = execute_intercept_or_avoid(
+            ctx,
+            mode="intercept",
+            origin=orig,
+            dest=dst,
+            power_arg=from_role,
+            units=getattr(args, "units", None),
+            leaders_arg=list(getattr(args, "leaders", None) or []),
+            move_all=bool(getattr(args, "all", False)),
+            mod=int(getattr(args, "mod", 0) or 0),
+            roll=(not bool(args.dry_run)),
+            no_apply=bool(getattr(args, "no_apply", False)),
+            explicit_actor=from_role,
+            override=getattr(args, "override", None),
+            force=bool(getattr(args, "force", False)),
+        )
+        if rc_i != 0 or not res_i:
+            return rc_i
+        rr = res_i.get("roll") or {}
+        if args.dry_run:
+            reply_text = f"[INTERCEPT] {from_role} {res_i['origin']} -> {res_i['dest']} (dry-run){extra_suffix}"
+        else:
+            verdict = "SUCCESS (moved)" if rr.get("applied") else ("SUCCESS" if rr.get("success") else "FAILED")
+            reply_text = (
+                f"[INTERCEPT] {from_role} {res_i['origin']} -> {res_i['dest']} "
+                f"(2d6={rr.get('dice')} total={rr.get('total')}): {verdict}{extra_suffix}"
+            )
+
+    elif getattr(args, "avoid", None):
+        from .military import execute_intercept_or_avoid
+
+        orig, dst = args.avoid
+        rc_a, res_a = execute_intercept_or_avoid(
+            ctx,
+            mode="avoid",
+            origin=orig,
+            dest=dst,
+            power_arg=from_role,
+            units=getattr(args, "units", None),
+            leaders_arg=list(getattr(args, "leaders", None) or []),
+            move_all=bool(getattr(args, "all", False)),
+            attacker_origin=getattr(args, "attacker_origin", None),
+            mod=int(getattr(args, "mod", 0) or 0),
+            roll=(not bool(args.dry_run)),
+            no_apply=bool(getattr(args, "no_apply", False)),
+            explicit_actor=from_role,
+            override=getattr(args, "override", None),
+            force=bool(getattr(args, "force", False)),
+        )
+        if rc_a != 0 or not res_a:
+            return rc_a
+        rr = res_a.get("roll") or {}
+        if args.dry_run:
+            reply_text = f"[AVOID] {from_role} {res_a['origin']} -> {res_a['dest']} (dry-run){extra_suffix}"
+        else:
+            verdict = "SUCCESS (moved)" if rr.get("applied") else ("SUCCESS" if rr.get("success") else "FAILED")
+            reply_text = (
+                f"[AVOID] {from_role} {res_a['origin']} -> {res_a['dest']} "
+                f"(2d6={rr.get('dice')} total={rr.get('total')}): {verdict}{extra_suffix}"
+            )
+
+    elif getattr(args, "withdraw", None):
+        map_json = load_map_json()
+        live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
+        decoded, _ = decode_spaces(live_map, map_json)
+        diplo = DiplomacyState.from_map(live_map)
+        sp_idx, _ = get_space_lookup()
+        sp_name, _ = resolve_space_name(args.withdraw, sp_idx)
+        if not sp_name:
+            print(f"ERROR: Unknown space '{args.withdraw}'.", file=sys.stderr)
+            return 2
+        sp = decoded[sp_name]
+        if not is_gm_caller(ctx) and not force:
+            blockers: List[str] = []
+            if not space_is_fortified(sp):
+                blockers.append(f"Rule 13.4: {sp_name} is not fortified — cannot Withdraw into Fortifications.")
+            if sp["controller"] not in diplo.allies_of(from_role):
+                blockers.append(
+                    f"Rule 13.4: {sp_name} is controlled by {sp['controller']}, not {from_role} (or an ally)."
+                )
+            if blockers:
+                return print_blockers_and_fail(blockers)
+        if not args.dry_run:
+            post_act_silent(ctx.base_url, from_role, f"{from_role} withdraws into fortifications at {sp_name}.")
+            emit_override_audit(ctx, "respond --withdraw", override_reason, power=from_role)
+        reply_text = f"[WITHDRAW] {from_role} withdraws into fortifications at {sp_name}{extra_suffix}"
+
+    else:
+        if not extra_tokens:
+            print(
+                "ERROR: Specify `pass`, `pass-impulse`, `--card`, `--intercept`, `--avoid`, `--withdraw`, or a reply message.",
+                file=sys.stderr,
+            )
+            return 2
+        head_k = extra_tokens[0].strip().lower()
+        rest_txt = sanitize_single_line(" ".join(extra_tokens[1:])) if len(extra_tokens) > 1 else ""
+        if head_k in ("pass", "[pass]"):
+            reply_text = f"[PASS] {rest_txt}".strip()
+        elif head_k in ("pass-impulse", "pass_impulse", "passimpulse"):
+            reply_text = f"[PASS IMPULSE] {rest_txt}".strip()
+        else:
+            reply_text = extra_note_raw
+
+    if args.dry_run:
+        print(f"[DRY-RUN] Respond {from_role} -> {target_owner}: {reply_text}")
+        return 0
+
+    handled = False
+    delivery: Optional[Tuple[str, str]] = None
+    status_msg: Optional[str] = None
+    with runtime_lock(path):
+        fresh_rt = load_runtime(path, session)
+        handled, delivery, status_msg, dirty = record_barrier_reply(
+            fresh_rt, target_owner, from_role, reply_text
+        )
+        if dirty:
+            save_runtime_atomic(path, fresh_rt)
+
+    if handled:
+        if delivery is not None:
+            owner_role, payload = delivery
+            owner_target = panes.get(owner_role)
+            if not owner_target:
+                print(f"ERROR: No tmux pane registered for '{owner_role}' in {path}.", file=sys.stderr)
+                return 2
+            errors = deliver_tmux(
+                [(owner_role, owner_target, payload)],
+                enter_delay_sec=args.enter_delay,
+                dry_run=False,
+                session_path=path,
+                quiet_roles={owner_role},
+            )
+            if errors:
+                for e in errors:
+                    print(f"ERROR: {e}", file=sys.stderr)
+                return 1
+        if status_msg:
+            print(status_msg)
+        else:
+            print(f"Recorded {from_role} response to {target_owner}: {reply_text}")
+        return 0
+
+    if target_owner == "GM" and "GM" in panes:
+        errors = deliver_tmux(
+            [("GM", panes["GM"], f"[FROM {from_role}] {reply_text}")],
+            enter_delay_sec=args.enter_delay,
+            dry_run=False,
+            session_path=path,
+        )
+        if errors:
+            for e in errors:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        print(f"Sent {from_role} response directly to GM: {reply_text}")
+        return 0
+
+    print(
+        f"WARN: No pending barrier owned by {target_owner} is waiting on {from_role} (it may have already closed).",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     """
     Baton handoff to the next power in Impulse Order (`action`, `spring`, `dow`).
@@ -2007,14 +2277,14 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
         return 2
 
-    force = bool(getattr(args, "force", False))
+    force, _free, override_reason = resolve_override(args, ctx)
     rt_pre = load_runtime(path, session)
     rt_phase = str(rt_pre.get("phase") or "action").strip().lower()
     if args.phase:
         req_phase = args.phase.strip().lower()
         if not is_gm_caller(ctx) and not force and rt_phase in ("action", "spring", "dow") and req_phase != rt_phase:
             return print_blockers_and_fail([
-                f"Phase guardrail: runtime phase is '{rt_phase}', cannot pass `--phase {req_phase}` (pass --force to override)."
+                f"Phase guardrail: runtime phase is '{rt_phase}', cannot pass `--phase {req_phase}` (pass --override to force)."
             ])
         phase = req_phase
     else:
@@ -2024,14 +2294,14 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         active_p = rt_pre.get("activePower")
         if active_p and active_p != from_role:
             return print_blockers_and_fail([
-                f"Turn-order guardrail: cannot pass baton — active power is {active_p}, not {from_role} (pass --force to override)."
+                f"Turn-order guardrail: cannot pass baton — active power is {active_p}, not {from_role} (pass --override to force)."
             ])
         if phase == "action" and not args.passed and active_p == from_role:
             imp_pre = rt_pre.get("impulse") or {}
             if not (imp_pre.get("power") == from_role and imp_pre.get("card")):
                 return print_blockers_and_fail([
                     f"Rule 11 impulse guardrail: {from_role} has not played a card this impulse — "
-                    "play a card via `./his play`, pass explicitly with `--passed`, or pass `--force`."
+                    "play a card via `./his play`, pass explicitly with `--passed`, or pass `--override`."
                 ])
 
     summary = sanitize_single_line(" ".join(args.summary)) if args.summary else ""
@@ -2049,7 +2319,7 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
                     print(
                         f"BLOCKED (Rule 11 Illegal Pass): {from_role} cannot pass yet — "
                         + "; ".join(chk["reasons"])
-                        + " (pass --force if overridden by an event).",
+                        + " (pass --override if overridden by an event).",
                         file=sys.stderr,
                     )
                     return 2
@@ -2074,6 +2344,8 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         if not args.dry_run:
             save_runtime_atomic(path, runtime)
+
+    emit_override_audit(ctx, "next", override_reason, power=from_role, dry_run=bool(args.dry_run))
 
     next_power = baton["nextPower"]
     phase_ended = baton["phaseEnded"]
@@ -2142,6 +2414,24 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     if code != 200 or not resp.get("ok"):
         print(f"ERROR: Failed posting VASSAL baton chat: {resp}", file=sys.stderr)
         return 1
+
+    # Opt-in speculative [ON-DECK] read-only prep ping for the AI power after next_power
+    on_deck_p = baton.get("onDeckPower")
+    if session.get("onDeck") and on_deck_p and on_deck_p in panes and on_deck_p != next_power:
+        od_msg = format_on_deck_message(
+            active_power=next_power,
+            on_deck_power=on_deck_p,
+            phase=phase,
+            recent_history=baton.get("onDeckHistory"),
+        )
+        deliver_tmux(
+            [(on_deck_p, panes[on_deck_p], od_msg)],
+            enter_delay_sec=args.enter_delay,
+            dry_run=False,
+            session_path=path,
+            quiet_roles={on_deck_p},
+        )
+
     recap_note = f", recap: {len(recent)} impulse(s)" if len(recent) > 1 else ""
     print(f"{ok_prefix} (logSeq=#{resp.get('logSeq', '?')}{recap_note})")
     return 0
@@ -2456,6 +2746,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_init.add_argument("--human-name", default=None, help="Human's VASSAL player nickname (optional)")
     p_init.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_init.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Per-power memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
+    p_init.add_argument("--on-deck", action="store_true", help="Enable opt-in speculative [ON-DECK] read-only prep pings for next-in-line AIs")
     p_init.add_argument("--no-verify", action="store_true", help="Skip checking tmux pane existence")
     p_init.add_argument("--no-tag", action="store_true", help="Skip applying color-coded tmux pane border badges")
     p_init.set_defaults(func=cmd_init)
@@ -2471,6 +2762,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_boot.add_argument("--human-name", default=None, help="Human's VASSAL player nickname")
     p_boot.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_boot.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
+    p_boot.add_argument("--on-deck", action="store_true", help="Enable opt-in speculative [ON-DECK] read-only prep pings for next-in-line AIs")
     p_boot.add_argument("--agy-cmd", default="agy", help="Launch command for agy (default: agy)")
     p_boot.add_argument("--codex-cmd", default="codex", help="Launch command for codex (default: codex)")
     p_boot.add_argument("--claude-cmd", default="claude --dangerously-skip-permissions", help="Launch command for claude")
@@ -2536,6 +2828,28 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_react.add_argument("message", nargs="*", help="Extra prompt note, or status|cancel|flush")
     p_react.set_defaults(func=cmd_react)
 
+    p_resp = add_sub("respond", help="1-call reply to an active react/poll barrier (pass, pass-impulse, --card, --intercept, --avoid, --withdraw).")
+    p_resp.add_argument("--from", dest="sender", default=None, help="Responding power (auto-detected via HIS_ROLE)")
+    p_resp.add_argument("--to", default=None, help="Barrier owner (auto-detected from active barrier waiting on you)")
+    resp_g = p_resp.add_mutually_exclusive_group()
+    resp_g.add_argument("--card", default=None, help="Play a Response/Combat card from hand and report it into the barrier")
+    resp_g.add_argument("--intercept", nargs=2, metavar=("ORIGIN", "DEST"), default=None, help="Roll & apply interception (ORIGIN DEST) and report into barrier")
+    resp_g.add_argument("--avoid", nargs=2, metavar=("ORIGIN", "DEST"), default=None, help="Roll & apply avoid battle (ORIGIN DEST) and report into barrier")
+    resp_g.add_argument("--withdraw", default=None, metavar="SPACE", help="Declare Withdraw into Fortifications at SPACE and report into barrier")
+    p_resp.add_argument("--as", dest="card_mode", choices=["response", "combat"], default=None, help="Card play mode with --card (auto-detected if omitted)")
+    p_resp.add_argument("--units", default=None, help="Unit spec with --intercept/--avoid (e.g. '4reg,1merc' or '3sqdn')")
+    p_resp.add_argument("--leaders", action="append", default=[], help="Leader(s) with --intercept/--avoid")
+    p_resp.add_argument("--all", action="store_true", help="Move all own units/leaders with --intercept/--avoid")
+    p_resp.add_argument("--attacker-origin", default=None, help="Attacker origin space with --avoid (Rule 13.3)")
+    p_resp.add_argument("--mod", type=int, default=0, help="Extra die modifier with --intercept/--avoid")
+    p_resp.add_argument("--no-apply", action="store_true", help="Roll --intercept/--avoid without auto-moving on 9+")
+    p_resp.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force)")
+    p_resp.add_argument("--force", action="store_true", help="Override guardrails")
+    p_resp.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
+    p_resp.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL or sending reply")
+    p_resp.add_argument("message", nargs="*", help="`pass`, `pass-impulse`, optional note, or free-text reply")
+    p_resp.set_defaults(func=cmd_respond)
+
     p_watch = add_sub("watch", help="Set private standing Response card filters (avoid needless reaction wakeups).")
     p_watch.add_argument("--from", dest="sender", default=None, help="Own power (auto-detected via HIS_ROLE)")
     p_watch.add_argument("--card", default=None, help="Response card title or number (e.g. 'Foul Weather')")
@@ -2549,6 +2863,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_next.add_argument("--from", dest="sender", default=None, help="Power finishing its turn (auto-detected via HIS_ROLE)")
     p_next.add_argument("--phase", default=None, choices=["action", "spring", "dow"], help="Phase baton mode (defaults to active runtime phase)")
     p_next.add_argument("--passed", action="store_true", help="Mark this Action Phase impulse as a Pass")
+    p_next.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force)")
     p_next.add_argument("--force", action="store_true", help="Override phase / turn-order / card-play / pass-legality guardrails")
     p_next.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_next.add_argument("--dry-run", action="store_true", help="Preview next target without posting chat or messaging GM")

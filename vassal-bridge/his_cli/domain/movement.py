@@ -377,11 +377,11 @@ def trace_loc(
         if nxt in decoded and nxt not in visited_spaces and can_transit_space(decoded[nxt]):
             visited_spaces.add(nxt)
             q.append(("space", nxt, [target_space, nxt]))
-    if is_friendly(t_sp["controller"]) and not t_sp["unrest"] and not _has_enemy_pieces_in_space(t_sp, is_friendly):
-        for sz in t_sp["ports"]:
-            if sz in sea_friendly and sz not in visited_seas:
-                visited_seas.add(sz)
-                q.append(("sea", sz, [target_space, f"[{sz}]"]))
+    # Rule 12.1: path may end at a non-friendly port connected to a friendly sea zone
+    for sz in t_sp["ports"]:
+        if sz in sea_friendly and sz not in visited_seas:
+            visited_seas.add(sz)
+            q.append(("sea", sz, [target_space, f"[{sz}]"]))
 
     while q:
         kind, node, path = q.popleft()
@@ -1038,6 +1038,34 @@ def _select_naval_formation(
     }
 
 
+def _try_auto_flip_action(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    map_json: dict,
+    diplo: DiplomacyState,
+    power: str,
+    sp_name: str,
+    eff_actor: str,
+    sl_active: bool,
+) -> Optional[dict]:
+    """Return a Rule 12.2 control-flip command if `sp_name` is an unfortified non-Key enemy space with LOC."""
+    sp = decoded.get(sp_name)
+    if not sp or sp["fortified"] or sp["key"]:
+        return None
+    if sp["controller"] == power or diplo.are_allied(power, sp["controller"]):
+        return None
+    if power == "Protestant" and not sl_active:
+        return None
+    hid = sp.get("hexMarkerId")
+    ctrl_cmd = (POWERS.get(power) or {}).get("controlCommand")
+    if not hid or not ctrl_cmd:
+        return None
+    loc = trace_loc(decoded, sea_pieces, map_json, power, sp_name, diplo, schmalkaldic_active=sl_active)
+    if not loc.get("hasLoc"):
+        return None
+    return {"op": "command", "pieceId": hid, "command": ctrl_cmd, "actor": eff_actor}
+
+
 def plan_march(
     live_map: dict,
     pool_pieces: List[dict],
@@ -1051,13 +1079,14 @@ def plan_march(
     move_all: bool = False,
     actor: Optional[str] = None,
     schmalkaldic_active: Optional[bool] = None,
+    auto_flip: bool = False,
 ) -> dict:
     """
     Validate and build atomic move/split actions for a 1-step land march (`origin -> dest`).
     Checks adjacency (road=1 CP, pass=2 CP), formation command cap, Rule 13.4 fort bounce,
     Rule 15.3 breaking an active siege, Rule 21.6 pre-SL restrictions, and solo-leader auto-capture.
     """
-    canon_p, eff_actor, decoded, _, diplo, _, src, _, dst, _ = _resolve_move_endpoints(
+    canon_p, eff_actor, decoded, sea_pieces, diplo, _, src, _, dst, _ = _resolve_move_endpoints(
         live_map, map_json, power, origin, dest, actor=actor
     )
     assert src is not None and dst is not None
@@ -1171,10 +1200,22 @@ def plan_march(
         else:
             outcome = "unfortified_capture"
 
+    actions = _build_move_actions(
+        form["moveIds"], {"map": "Map", "region": dst_sp["vassalRegion"]}, eff_actor, form["preActions"]
+    )
+    auto_flipped: List[str] = []
+    if auto_flip and outcome == "unfortified_capture" and moving_total > 0:
+        flip_act = _try_auto_flip_action(decoded, sea_pieces, map_json, diplo, canon_p, dst, eff_actor, sl_active)
+        if flip_act:
+            actions.append(flip_act)
+            auto_flipped.append(dst)
+            cp_cost += 1  # Rule 12.2 Control Unfortified Space (+1 CP)
+
     return {
         "power": canon_p,
         "origin": src,
         "dest": dst,
+        "route": [src, dst],
         "edgeType": edge_type,
         "cpCost": cp_cost,
         "movingCounts": moving_counts,
@@ -1186,12 +1227,437 @@ def plan_march(
         "dstEnemyUnits": dst_enemy_total,
         "dstController": dst_sp["controller"],
         "dstFortified": dst_sp["fortified"],
+        "autoFlipped": auto_flipped,
         "warnings": warnings,
         "blockers": blockers,
         "notes": notes,
-        "actions": _build_move_actions(
-            form["moveIds"], {"map": "Map", "region": dst_sp["vassalRegion"]}, eff_actor, form["preActions"]
-        ),
+        "actions": actions,
+    }
+
+
+def plan_march_route(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    spaces: List[str],
+    *,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    actor: Optional[str] = None,
+    schmalkaldic_active: Optional[bool] = None,
+    auto_flip: bool = False,
+) -> dict:
+    """
+    Validate and build atomic actions for a 1-step or multi-step land march route (`[s0, s1, ..., sk]`).
+    Delegates 2-space calls directly to `plan_march`; for 3+ spaces sums road/pass CP costs, checks
+    legality and intermediate blocking spaces on every leg, and optionally auto-flips unfortified
+    enemy spaces traversed with valid Rule 12.1 LOC.
+    """
+    if len(spaces) < 2:
+        raise ValueError("Provide at least origin and destination space for march.")
+    if len(spaces) == 2:
+        return plan_march(
+            live_map,
+            pool_pieces,
+            map_json,
+            power,
+            spaces[0],
+            spaces[1],
+            unit_spec=unit_spec,
+            leader_names=leader_names,
+            move_all=move_all,
+            actor=actor,
+            schmalkaldic_active=schmalkaldic_active,
+            auto_flip=auto_flip,
+        )
+
+    canon_p = normalize_power(power) or power
+    eff_actor = actor or canon_p
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+
+    route: List[str] = []
+    for raw_sp in spaces:
+        resolved, _ = resolve_space_name(raw_sp, sp_idx)
+        if not resolved:
+            raise ValueError(f"Unknown space '{raw_sp}'.")
+        route.append(resolved)
+
+    edges: List[str] = []
+    total_cp = 0
+    for i in range(len(route) - 1):
+        a, b = route[i], route[i + 1]
+        if a == b:
+            raise ValueError(f"Consecutive identical spaces in route: '{a}'.")
+        a_sp = decoded[a]
+        if b in a_sp["roads"]:
+            edges.append("road")
+            total_cp += 1
+        elif b in a_sp["passes"]:
+            edges.append("pass")
+            total_cp += 2
+        else:
+            raise ValueError(f"{a} and {b} are not adjacent by road or pass (check `./his path {a} {b}`).")
+
+    src, dst = route[0], route[-1]
+    src_sp, dst_sp = decoded[src], decoded[dst]
+    form = _select_land_formation(
+        src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
+        move_all=move_all, actor=eff_actor,
+        naval_kind_error=lambda k: f"Cannot march naval unit kind '{k}'; use `./his sail`.",
+        missing_spec_error="Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.",
+    )
+    own_units, chosen_leaders = form["ownUnits"], form["chosenLeaders"]
+    moving_counts, moving_total, leader_name_list, cap = (
+        form["movingCounts"], form["movingTotal"], form["leaders"], form["commandCap"]
+    )
+    notes: List[str] = list(form["splitNotes"])
+    warnings: List[str] = []
+    blockers: List[str] = []
+
+    if moving_total > cap:
+        msg = (
+            f"Formation size {moving_total} exceeds command cap {cap} "
+            f"({'leaders: ' + ', '.join(leader_name_list) if leader_name_list else 'no army leader (max 4)'}) — Rule 13.1!"
+        )
+        blockers.append(msg)
+        warnings.append(msg)
+
+    src_enemies = sum(u["count"] for u in src_sp["landUnits"] if u["owner"] != canon_p and not diplo.are_allied(canon_p, u["owner"]))
+    leaving_own = sum(u["count"] for u in own_units) - moving_total
+    if src_sp["fortified"] and src_sp["controller"] != canon_p and not diplo.are_allied(canon_p, src_sp["controller"]):
+        if (src_enemies > 0 and leaving_own <= src_enemies) or (src_enemies == 0 and leaving_own == 0):
+            warnings.append(
+                f"Leaving {src} with {leaving_own} unit(s) vs {src_enemies} garrison BREAKS the siege (Rule 15.3)!"
+            )
+
+    sl_active = schmalkaldic_active if schmalkaldic_active is not None else is_schmalkaldic_active(diplo=diplo)
+    if not sl_active and canon_p == "Protestant":
+        msg = "Rule 21.6: Protestant cannot move military units prior to Schmalkaldic League!"
+        blockers.append(msg)
+        warnings.append(msg)
+
+    enemies = diplo.enemies_of(canon_p)
+    sim_decoded = {k: dict(v) for k, v in decoded.items()}
+    auto_flipped: List[str] = []
+    flip_actions: List[dict] = []
+
+    for idx in range(1, len(route)):
+        leg_sp_name = route[idx]
+        leg_sp = sim_decoded[leg_sp_name]
+        is_final = (idx == len(route) - 1)
+        leg_enemies = [u for u in leg_sp["landUnits"] if u["owner"] != canon_p and not diplo.are_allied(canon_p, u["owner"])]
+        leg_enemy_total = sum(u["count"] for u in leg_enemies)
+        leg_is_enemy_ctrl = leg_sp["controller"] != canon_p and not diplo.are_allied(canon_p, leg_sp["controller"])
+
+        if leg_is_enemy_ctrl:
+            ctrl = leg_sp["controller"]
+            if ctrl not in ("Independent", "None", ""):
+                ctrl_major = diplo.major_controller(ctrl)
+                if ctrl not in enemies and (not ctrl_major or ctrl_major not in enemies):
+                    msg = f"Rule 13.1: Entering {leg_sp_name} controlled by {ctrl} while {canon_p} is NOT at war with {ctrl} (and not allied)!"
+                    if msg not in blockers:
+                        blockers.append(msg)
+                        warnings.append(msg)
+        for eu in leg_enemies:
+            e_ow = eu["owner"]
+            if e_ow not in ("Independent", "None", ""):
+                e_maj = diplo.major_controller(e_ow)
+                ctrl = leg_sp["controller"]
+                ctrl_at_war = leg_is_enemy_ctrl and (ctrl in enemies or diplo.major_controller(ctrl) in enemies)
+                allied_to_enemy_ctrl = ctrl_at_war and diplo.are_allied(ctrl, e_ow)
+                if not allied_to_enemy_ctrl and e_ow not in enemies and (not e_maj or e_maj not in enemies):
+                    msg = f"Rule 13.1: Entering {leg_sp_name} containing {e_ow} units while {canon_p} is NOT at war with {e_ow}!"
+                    if msg not in blockers:
+                        blockers.append(msg)
+                        warnings.append(msg)
+
+        if not sl_active and leg_sp["electorate"]:
+            msg = f"Rule 21.6: Units may not move into Electorate {leg_sp_name} prior to Schmalkaldic League!"
+            if msg not in blockers:
+                blockers.append(msg)
+                warnings.append(msg)
+
+        if moving_total == 0 and chosen_leaders and leg_enemy_total > 0:
+            msg = f"Solo leader(s) ({', '.join(leader_name_list)}) entering enemy-occupied {leg_sp_name} would be AUTO-CAPTURED (Rule 13.1)!"
+            if msg not in blockers:
+                blockers.append(msg)
+                warnings.append(msg)
+
+        if not is_final:
+            if leg_enemy_total > 0:
+                msg = f"Rule 13.1: Cannot march through enemy-occupied intermediate space {leg_sp_name} ({leg_enemy_total} enemy unit(s)); stop there first."
+                blockers.append(msg)
+                warnings.append(msg)
+            elif leg_is_enemy_ctrl and leg_sp["fortified"]:
+                msg = f"Rule 13.1: Cannot march past enemy-controlled fortified space {leg_sp_name} without stopping."
+                blockers.append(msg)
+                warnings.append(msg)
+
+        if auto_flip and moving_total > 0 and leg_enemy_total == 0 and leg_is_enemy_ctrl and not leg_sp["fortified"] and not leg_sp["key"]:
+            fact = _try_auto_flip_action(sim_decoded, sea_pieces, map_json, diplo, canon_p, leg_sp_name, eff_actor, sl_active)
+            if fact:
+                flip_actions.append(fact)
+                auto_flipped.append(leg_sp_name)
+                sim_decoded[leg_sp_name]["controller"] = canon_p
+                total_cp += 1  # Rule 12.2 Control Unfortified Space (+1 CP)
+
+    dst_enemies = [u for u in dst_sp["landUnits"] if u["owner"] != canon_p and not diplo.are_allied(canon_p, u["owner"])]
+    dst_enemy_total = sum(u["count"] for u in dst_enemies)
+    dst_own_existing = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] == canon_p)
+    dst_is_enemy_ctrl = dst_sp["controller"] != canon_p and not diplo.are_allied(canon_p, dst_sp["controller"])
+
+    outcome = "friendly_move"
+    starts_siege = False
+    if dst_enemy_total > 0:
+        if dst_sp["fortified"] and dst_is_enemy_ctrl:
+            combined_att = moving_total + dst_own_existing
+            if dst_enemy_total <= 4 and combined_att <= dst_enemy_total:
+                warnings.append(
+                    f"Rule 13.4 Fort Bounce risk: {dst} is an enemy fort with {dst_enemy_total} defender(s); "
+                    f"entering with {combined_att} does NOT outnumber them (they may withdraw inside and bounce you out)!"
+                )
+            outcome = "contested_fort"
+            if combined_att > dst_enemy_total:
+                starts_siege = True
+        else:
+            outcome = "field_battle"
+    elif dst_is_enemy_ctrl:
+        if dst_sp["fortified"]:
+            outcome = "siege_empty_fort"
+            starts_siege = True
+        else:
+            outcome = "unfortified_capture"
+
+    actions = _build_move_actions(
+        form["moveIds"], {"map": "Map", "region": dst_sp["vassalRegion"]}, eff_actor, form["preActions"]
+    )
+    actions.extend(flip_actions)
+    edge_summary = "+".join(edges)
+    return {
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "route": route,
+        "edgeType": edge_summary,
+        "cpCost": total_cp,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "commandCap": cap,
+        "outcome": outcome,
+        "startsSiege": starts_siege,
+        "dstEnemyUnits": dst_enemy_total,
+        "dstController": dst_sp["controller"],
+        "dstFortified": dst_sp["fortified"],
+        "autoFlipped": auto_flipped,
+        "warnings": warnings,
+        "blockers": blockers,
+        "notes": notes,
+        "actions": actions,
+    }
+
+
+def plan_transport(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    actor: Optional[str] = None,
+    schmalkaldic_active: Optional[bool] = None,
+    auto_flip: bool = False,
+) -> dict:
+    """
+    Validate and plan a Rule 16.3 Naval Transport (`origin_port -> [sea_zones...] -> dest_port`):
+      - Both endpoints must be port spaces; origin must not be under siege.
+      - Formation <= 5 land units (+ army leaders) and <= command cap.
+      - Every traversed sea zone must contain >= 1 friendly/allied naval unit (CP = len(sea_path) + 1, min 2 CP).
+      - Destination port must contain no enemy naval units and satisfy Rule 13.1 war / pre-SL entry checks.
+    """
+    canon_p, eff_actor, decoded, sea_pieces, diplo, _, src, _, dst, _ = _resolve_move_endpoints(
+        live_map, map_json, power, origin, dest, actor=actor
+    )
+    assert src is not None and dst is not None
+    src_sp, dst_sp = decoded[src], decoded[dst]
+    if not src_sp["ports"]:
+        raise ValueError(f"Rule 16.3: Origin '{src}' is not a port space.")
+    if not dst_sp["ports"]:
+        raise ValueError(f"Rule 16.3: Destination '{dst}' is not a port space.")
+
+    form = _select_land_formation(
+        src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
+        move_all=move_all, actor=eff_actor,
+        naval_kind_error=lambda k: f"Cannot transport naval unit kind '{k}'; use `./his sail`.",
+        missing_spec_error="Specify `--all`, `--units <e.g. 4reg,1cav>`, and/or `--leaders <Name>`.",
+    )
+    moving_counts, moving_total, leader_name_list, cap = (
+        form["movingCounts"], form["movingTotal"], form["leaders"], form["commandCap"]
+    )
+    notes: List[str] = list(form["splitNotes"])
+    warnings: List[str] = []
+    blockers: List[str] = []
+
+    if moving_total > 5:
+        msg = f"Rule 16.3: Naval transport max is 5 land units (selected {moving_total})."
+        blockers.append(msg)
+        warnings.append(msg)
+    if moving_total > cap:
+        msg = (
+            f"Rule 13.1: Formation size {moving_total} exceeds command cap {cap} "
+            f"({'leaders: ' + ', '.join(leader_name_list) if leader_name_list else 'no army leader (max 4)'})."
+        )
+        blockers.append(msg)
+        warnings.append(msg)
+
+    is_friendly = _friendly_power_predicate(canon_p, diplo)
+    src_enemies = sum(u["count"] for u in src_sp["landUnits"] if not is_friendly(u["owner"]))
+    if src_enemies > 0:
+        msg = f"Rule 16.3: Cannot initiate naval transport from {src} while under siege / enemy land units are present."
+        blockers.append(msg)
+        warnings.append(msg)
+
+    # Shortest sea chain containing friendly/allied naval units
+    friendly_seas = _friendly_sea_zones(sea_pieces, is_friendly)
+    sea_meta = map_json.get("seaZones") or {}
+    dst_ports_set = set(dst_sp["ports"])
+    sea_path: Optional[List[str]] = None
+    q: deque = deque()
+    seen_seas: Set[str] = set()
+    for sz in src_sp["ports"]:
+        if sz in friendly_seas and sz not in seen_seas:
+            seen_seas.add(sz)
+            q.append((sz, [sz]))
+    while q:
+        cur_sz, spath = q.popleft()
+        if cur_sz in dst_ports_set:
+            sea_path = spath
+            break
+        for nxt_sz in (sea_meta.get(cur_sz) or {}).get("adjacent") or []:
+            if nxt_sz in friendly_seas and nxt_sz not in seen_seas:
+                seen_seas.add(nxt_sz)
+                q.append((nxt_sz, spath + [nxt_sz]))
+
+    if sea_path is None:
+        msg = (
+            f"Rule 16.3: No friendly naval chain found from {src} ({'/'.join(src_sp['ports'])}) "
+            f"to {dst} ({'/'.join(dst_sp['ports'])}) — need friendly ships in every traversed sea zone."
+        )
+        blockers.append(msg)
+        warnings.append(msg)
+        cp_cost = 2
+    else:
+        cp_cost = len(sea_path) + 1
+
+    dst_enemy_ships = [u for u in dst_sp["navalUnits"] if not is_friendly(u["owner"])]
+    if dst_enemy_ships:
+        e_owners = ", ".join(sorted({u["owner"] for u in dst_enemy_ships}))
+        msg = f"Rule 16.3: Cannot end naval transport in port {dst} containing enemy naval units ({e_owners})."
+        blockers.append(msg)
+        warnings.append(msg)
+
+    sl_active = schmalkaldic_active if schmalkaldic_active is not None else is_schmalkaldic_active(diplo=diplo)
+    if not sl_active:
+        if canon_p == "Protestant":
+            msg = "Rule 21.6: Protestant cannot move military units prior to Schmalkaldic League!"
+            blockers.append(msg)
+            warnings.append(msg)
+        elif dst_sp["electorate"]:
+            msg = f"Rule 21.6: Units may not move into Electorate {dst} prior to Schmalkaldic League!"
+            blockers.append(msg)
+            warnings.append(msg)
+
+    dst_enemies = [u for u in dst_sp["landUnits"] if not is_friendly(u["owner"])]
+    dst_enemy_total = sum(u["count"] for u in dst_enemies)
+    dst_own_existing = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] == canon_p)
+    dst_is_enemy_ctrl = not is_friendly(dst_sp["controller"])
+    enemies = diplo.enemies_of(canon_p)
+
+    if dst_is_enemy_ctrl:
+        ctrl = dst_sp["controller"]
+        if ctrl not in ("Independent", "None", ""):
+            ctrl_major = diplo.major_controller(ctrl)
+            if ctrl not in enemies and (not ctrl_major or ctrl_major not in enemies):
+                msg = f"Rule 16.3 / 13.1: Entering {dst} controlled by {ctrl} while {canon_p} is NOT at war with {ctrl}!"
+                blockers.append(msg)
+                warnings.append(msg)
+    for eu in dst_enemies:
+        e_ow = eu["owner"]
+        if e_ow not in ("Independent", "None", ""):
+            e_maj = diplo.major_controller(e_ow)
+            if e_ow not in enemies and (not e_maj or e_maj not in enemies):
+                msg = f"Rule 16.3 / 13.1: Entering {dst} containing {e_ow} units while {canon_p} is NOT at war with {e_ow}!"
+                if msg not in blockers:
+                    blockers.append(msg)
+                    warnings.append(msg)
+
+    if moving_total == 0 and leader_name_list and dst_enemy_total > 0:
+        msg = f"Solo leader(s) ({', '.join(leader_name_list)}) entering enemy-occupied {dst} would be AUTO-CAPTURED!"
+        blockers.append(msg)
+        warnings.append(msg)
+
+    outcome = "friendly_move"
+    starts_siege = False
+    if dst_enemy_total > 0:
+        if dst_sp["fortified"] and dst_is_enemy_ctrl:
+            combined_att = moving_total + dst_own_existing
+            if dst_enemy_total <= 4 and combined_att <= dst_enemy_total:
+                warnings.append(
+                    f"Rule 13.4 Fort Bounce risk: {dst} is an enemy fort with {dst_enemy_total} defender(s); "
+                    f"entering with {combined_att} does NOT outnumber them!"
+                )
+            outcome = "contested_fort"
+            if combined_att > dst_enemy_total:
+                starts_siege = True
+        else:
+            outcome = "field_battle"
+            warnings.append("Rule 16.3 Step 4: If transported attacker loses a field battle in the destination port, all transported units are eliminated & leaders captured!")
+    elif dst_is_enemy_ctrl:
+        if dst_sp["fortified"]:
+            outcome = "siege_empty_fort"
+            starts_siege = True
+        else:
+            outcome = "unfortified_capture"
+
+    actions = _build_move_actions(
+        form["moveIds"], {"map": "Map", "region": dst_sp["vassalRegion"]}, eff_actor, form["preActions"]
+    )
+    auto_flipped: List[str] = []
+    if auto_flip and outcome == "unfortified_capture" and moving_total > 0:
+        flip_act = _try_auto_flip_action(decoded, sea_pieces, map_json, diplo, canon_p, dst, eff_actor, sl_active)
+        if flip_act:
+            actions.append(flip_act)
+            auto_flipped.append(dst)
+            cp_cost += 1  # Rule 12.2 Control Unfortified Space (+1 CP)
+
+    return {
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "seaPath": sea_path or [],
+        "cpCost": cp_cost,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "commandCap": cap,
+        "outcome": outcome,
+        "startsSiege": starts_siege,
+        "dstEnemyUnits": dst_enemy_total,
+        "dstController": dst_sp["controller"],
+        "dstFortified": dst_sp["fortified"],
+        "autoFlipped": auto_flipped,
+        "warnings": warnings,
+        "blockers": blockers,
+        "notes": notes,
+        "actions": actions,
     }
 
 
@@ -1202,6 +1668,7 @@ def plan_sail(
     origin: str,
     dest: str,
     *,
+    unit_spec: Optional[str] = None,
     count: Optional[int] = None,
     unit_type: Optional[str] = None,
     leader_names: Optional[List[str]] = None,
@@ -1225,7 +1692,7 @@ def plan_sail(
     assert src_canon is not None
     form = _select_naval_formation(
         decoded, sea_pieces, canon_p, src_canon, bool(src_sea), {canon_p},
-        count=count, unit_type=unit_type, leader_names=leader_names, move_all=move_all,
+        unit_spec=unit_spec, count=count, unit_type=unit_type, leader_names=leader_names, move_all=move_all,
         default_all_leaders=False, ships_when_leaders_only=False, loc_label=origin,
     )
     chosen_ships, chosen_leaders = form["chosenShips"], form["chosenLeaders"]

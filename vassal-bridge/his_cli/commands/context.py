@@ -36,8 +36,12 @@ from his_cli.infra import (
     norm_key,
     normalize_power,
     normalize_role,
+    post_act_silent,
+    record_override_audit,
     repo_root,
     resolve_session_path,
+    sanitize_single_line,
+    update_impulse_runtime,
 )
 
 
@@ -283,7 +287,14 @@ def extract_hand_card_info(piece: dict, by_num: Dict[int, dict], by_title: Dict[
     }
 
 
-def print_hand_cards(side: str, pieces: List[dict], *, brief: bool = False) -> None:
+def print_hand_cards(
+    side: str,
+    pieces: List[dict],
+    *,
+    brief: bool = False,
+    show_ids: bool = True,
+    seen_ids: Optional[Iterable[str]] = None,
+) -> None:
     """Pretty-print a power's PlayerHand cards sorted by Home -> Mandatory -> CP."""
     by_num, by_title = card_meta_index()
     infos = [extract_hand_card_info(p, by_num, by_title) for p in pieces]
@@ -294,18 +305,28 @@ def print_hand_cards(side: str, pieces: List[dict], *, brief: bool = False) -> N
             x["title"],
         )
     )
+    seen_set = {str(x) for x in seen_ids} if seen_ids is not None else None
     print(f"=== {side} Hand ({len(infos)} card(s)) ===")
     if not infos:
         print("  (empty hand)")
         return
+    omitted_seen = 0
     for c in infos:
         num_s = f"#{c['number']:>3}" if c["number"] is not None else "  #?"
         cp_s = f"{c['cp']} CP" if c["cp"] is not None else "no CP"
         rem_s = " [REM]" if c["removeAfterPlay"] else ""
-        cmd_s = ", ".join(c["commands"]) if c["commands"] else "(none)"
-        print(f"  {num_s} {c['title']:<26} ({cp_s}, {c['category']}{rem_s}) id={c['id']} | {cmd_s}")
+        if show_ids:
+            cmd_s = ", ".join(c["commands"]) if c["commands"] else "(none)"
+            print(f"  {num_s} {c['title']:<26} ({cp_s}, {c['category']}{rem_s}) id={c['id']} | {cmd_s}")
+        else:
+            print(f"  {num_s} {c['title']:<26} ({cp_s}, {c['category']}{rem_s})")
         if not brief and c["text"]:
-            print(f"       {c['text']}")
+            if seen_set is not None and str(c["id"]) in seen_set:
+                omitted_seen += 1
+            else:
+                print(f"       {c['text']}")
+    if omitted_seen > 0:
+        print(f"  ({omitted_seen} previously seen card text(s) omitted; pass `--full-hand` to expand)")
 
 
 def match_hand_card(query: str, pieces: List[dict]) -> dict:
@@ -503,6 +524,71 @@ def print_validation_lines(val: dict) -> None:
 def is_gm_caller(ctx: CliContext) -> bool:
     """Return True when the CLI caller is GM (or running unbound outside a Power AI pane)."""
     return ctx.caller_role is None or ctx.caller_role == "GM"
+
+
+def post_batch(ctx: CliContext, actions: List[dict], *, actor: Optional[str] = None) -> dict:
+    """POST `/api/batch` with `viewer` always propagated for bridge-layer fog-of-war enforcement."""
+    payload: Dict[str, Any] = {"actions": actions, "viewer": ctx.viewer}
+    if actor:
+        payload["actor"] = actor
+    return http_post_json(ctx.base_url, "/api/batch", payload)
+
+
+def resolve_override_values(
+    ctx: CliContext,
+    *,
+    override: Optional[str] = None,
+    force: bool = False,
+    free: bool = False,
+) -> Tuple[bool, bool, Optional[str]]:
+    """Resolve `(force, free, audit_reason)` from explicit keyword override/force/free values."""
+    clean_ov = sanitize_single_line(str(override)).strip() if override is not None else ""
+    if override is not None and not clean_ov:
+        raise ValueError("--override requires a non-empty reason (e.g. --override 'Roxelana: immediate assault').")
+    raw_force = bool(force)
+    raw_free = bool(free)
+    eff_force = raw_force or bool(clean_ov)
+    eff_free = raw_free or bool(clean_ov)
+    audit_reason: Optional[str] = clean_ov or None
+    if not audit_reason and not is_gm_caller(ctx) and (raw_force or raw_free):
+        flags = [f for f, on in (("--force", raw_force), ("--free", raw_free)) if on]
+        audit_reason = " ".join(flags)
+    return eff_force, eff_free, audit_reason
+
+
+def resolve_override(args: argparse.Namespace, ctx: CliContext) -> Tuple[bool, bool, Optional[str]]:
+    """
+    Resolve `(force, free, audit_reason)` from `--override "<reason>"`, `--force`, and `--free`.
+    - `--override "<card/rule reason>"` enables both `force` and `free` and records an audited reason.
+    - Legacy `--force` / `--free` remain accepted; for Power AIs, they still produce an audit tag.
+    """
+    return resolve_override_values(
+        ctx,
+        override=getattr(args, "override", None),
+        force=bool(getattr(args, "force", False)),
+        free=bool(getattr(args, "free", False)),
+    )
+
+
+def emit_override_audit(
+    ctx: CliContext,
+    command: str,
+    reason: Optional[str],
+    *,
+    power: Optional[str] = None,
+    dry_run: bool = False,
+) -> None:
+    """Log an audited Power AI rule override to silent VASSAL chat `[ACT]` and `.his-runtime.json`."""
+    if not reason or dry_run or is_gm_caller(ctx):
+        return
+    p = power or ctx.caller_role or ctx.actor or "Power"
+    clean_r = sanitize_single_line(reason)
+    post_act_silent(ctx.base_url, p, f"[OVERRIDE {p} {command}] {clean_r}")
+    update_impulse_runtime(
+        ctx.session_path,
+        ctx.session,
+        lambda rt: record_override_audit(rt, p, command, clean_r),
+    )
 
 
 def require_gm_flag(ctx: CliContext, flag_name: str, is_set: bool, *, hint: str = "") -> None:
