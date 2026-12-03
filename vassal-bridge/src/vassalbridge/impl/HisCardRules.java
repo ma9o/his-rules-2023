@@ -234,25 +234,28 @@ public final class HisCardRules {
   }
 
   private static boolean isLutherAlive() {
-    VASSAL.build.module.Map relMap = null;
+    boolean foundTargetMap = false;
     for (VASSAL.build.module.Map m : DestinationResolver.getAllMaps()) {
-      if ("Religion".equalsIgnoreCase(m.getMapName())) {
-        relMap = m;
-        break;
-      }
-    }
-    if (relMap == null) return true; // safe fallback if map name differs
-    for (GamePiece p : relMap.getAllPieces()) {
-      GamePiece inner = Decorator.getInnermost(p);
-      String bn = inner != null ? inner.getName() : PieceSerializer.strProp(p, "BasicName");
-      if (bn != null && "Luther".equalsIgnoreCase(bn.trim())) {
+      String mapName = m.getMapName();
+      boolean isReligionMap = "Religion".equalsIgnoreCase(mapName);
+      boolean isMainMap = "Map".equalsIgnoreCase(mapName);
+      if (!isReligionMap && !isMainMap) continue;
+      foundTargetMap = true;
+      for (GamePiece p : PieceSerializer.collectFlatPieces(m, false)) {
+        GamePiece inner = Decorator.getInnermost(p);
+        String bn = inner != null ? inner.getName() : PieceSerializer.strProp(p, "BasicName");
+        if (bn == null || !"Luther".equalsIgnoreCase(bn.trim())) continue;
+        // On "Map", require DebateVal so the Wittenberg reformer marker does not mask a burned Luther
+        if (isMainMap && PieceSerializer.isBlank(PieceSerializer.strProp(p, "DebateVal"))) {
+          continue;
+        }
         String loc = PieceSerializer.strProp(p, "LocationName");
         if (loc == null || !"offboard".equalsIgnoreCase(loc.trim())) {
           return true;
         }
       }
     }
-    return false;
+    return !foundTargetMap; // safe fallback if map names differ
   }
 
   public static boolean pieceMatchesReactionTrigger(
