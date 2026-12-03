@@ -1097,9 +1097,15 @@ UNIT_KIND_ALIASES: Dict[str, str] = {
     "cavalry": "cavalry",
     "ship": "squadron",
     "ships": "squadron",
+    "sq": "squadron",
+    "sqs": "squadron",
+    "sqdn": "squadron",
+    "sqdns": "squadron",
     "squadron": "squadron",
     "squadrons": "squadron",
     "fleet": "squadron",
+    "cor": "corsair",
+    "cors": "corsair",
     "corsair": "corsair",
     "corsairs": "corsair",
 }
@@ -1415,7 +1421,7 @@ def format_all_forces_lines(
         army_strs: List[str] = []
         for a in rec["armies"]:
             u_s = _fmt_unit_counts(a["units"])
-            l_s = f"({','.join(a['leaders'])})" if a["leaders"] else ""
+            l_s = f"({','.join(format_leader_badge(x) for x in a['leaders'])})" if a["leaders"] else ""
             st = "[siege]" if a["besieging"] else ("[sieged]" if a["besieged"] else "")
             army_strs.append(f"{a['space']}:{u_s}{l_s}{st}")
         nav_strs: List[str] = []
@@ -2079,6 +2085,16 @@ def get_leader_rating(name: str) -> dict:
     return {"name": name, "battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": None}
 
 
+def format_leader_badge(name: str) -> str:
+    """Format compact inline leader badge: e.g. 'Suleiman[B2/C12]' or 'Barbarossa[B2/P1]'."""
+    r = get_leader_rating(name)
+    if r["type"] == "naval":
+        if int(r["piracy"]) > 0:
+            return f"{name}[B{r['battle']}/P{r['piracy']}]"
+        return f"{name}[B{r['battle']}/N]"
+    return f"{name}[B{r['battle']}/C{r['command']}]"
+
+
 def formation_command_cap(leader_names: List[str]) -> int:
     """Rule 13.1: 4 without an army leader; top 1 or sum of top 2 army leaders' command ratings."""
     cmds = sorted(
@@ -2518,7 +2534,7 @@ def compute_spring_targets(
 
 # ==================== March & Sail Planners ====================
 
-UNIT_SPEC_TOKEN_RE = re.compile(r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:uadron)?s?|cor(?:sair)?s?)$", re.IGNORECASE)
+UNIT_SPEC_TOKEN_RE = re.compile(r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:dns?|uadron)?s?|cor(?:sair)?s?|ships?)$", re.IGNORECASE)
 
 
 def parse_unit_spec(raw: str) -> Dict[str, int]:
@@ -2687,7 +2703,7 @@ def plan_march(
     elif unit_spec:
         spec = parse_unit_spec(unit_spec)
         for kind, cnt in spec.items():
-            if kind not in ("regular", "merc", "cavalry"):
+            if kind not in ("regular", "mercenary", "cavalry"):
                 raise ValueError(f"Cannot march naval unit kind '{kind}'; use `./his sail`.")
             ids, pre, split_notes = _select_counters_or_split(
                 own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor
@@ -2730,6 +2746,26 @@ def plan_march(
     dst_enemy_total = sum(u["count"] for u in dst_enemies)
     dst_own_existing = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] == canon_p)
     dst_is_enemy_ctrl = dst_sp["controller"] != canon_p and not diplo.are_allied(canon_p, dst_sp["controller"])
+
+    # Rule 13.1: Entering territory controlled by a non-allied power requires a state of war
+    if dst_is_enemy_ctrl:
+        ctrl = dst_sp["controller"]
+        if ctrl not in ("Independent", "None", ""):
+            enemies = diplo.enemies_of(canon_p)
+            ctrl_major = diplo.major_controller(ctrl)
+            if ctrl not in enemies and (not ctrl_major or ctrl_major not in enemies):
+                warnings.append(
+                    f"Rule 13.1: Entering {dst} controlled by {ctrl} while {canon_p} is NOT at war with {ctrl} (and not allied)!"
+                )
+    for eu in dst_enemies:
+        e_ow = eu["owner"]
+        if e_ow not in ("Independent", "None", ""):
+            enemies = diplo.enemies_of(canon_p)
+            e_maj = diplo.major_controller(e_ow)
+            if e_ow not in enemies and (not e_maj or e_maj not in enemies):
+                msg = f"Rule 13.1: Entering {dst} containing {e_ow} units while {canon_p} is NOT at war with {e_ow}!"
+                if msg not in warnings:
+                    warnings.append(msg)
 
     if moving_total == 0 and chosen_leaders and dst_enemy_total > 0:
         warnings.append(
@@ -2898,9 +2934,14 @@ def plan_sail(
         raise ValueError(f"No matching {canon_p} naval units/leaders found in {origin}.")
 
     warnings: List[str] = []
+    diplo = DiplomacyState.from_map(live_map)
     if dst_sea == "Atlantic Ocean":
         if any(norm_key(l["name"]) in ("andrea doria", "doria") for l in chosen_leaders):
             warnings.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!")
+    if dst_sp:
+        ctrl = decoded[dst_sp]["controller"]
+        if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
+            warnings.append(f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!")
 
     move_ids = [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders]
     if dst_sp:
@@ -3974,3 +4015,1015 @@ def compute_sitrep_alerts(
         alerts.append(f"Impulse ledger: card={imp.get('card') or '?'} | CP spent={spent}/{bud if bud is not None else '?'}{rem_s}")
 
     return alerts
+
+
+# ==================== Unified Post-Hoc Validation ====================
+
+UNIT_BUILD_COSTS: Dict[str, int] = {
+    "regular": 2,
+    "mercenary": 1,
+    "cavalry": 1,
+    "squadron": 2,
+    "corsair": 1,
+}
+
+
+def make_validation(
+    violations: Optional[List[str]] = None,
+    warnings: Optional[List[str]] = None,
+    notes: Optional[List[str]] = None,
+) -> dict:
+    """Standard post-hoc validation payload attached to every board-mutating command."""
+    v = [str(x) for x in (violations or []) if x]
+    w = [str(x) for x in (warnings or []) if x]
+    n = [str(x) for x in (notes or []) if x]
+    return {
+        "ok": len(v) == 0,
+        "violations": v,
+        "warnings": w,
+        "notes": n,
+    }
+
+
+def format_validation_lines(val: dict) -> List[str]:
+    """Render concise post-hoc validation lines for CLI stdout."""
+    lines: List[str] = []
+    violations = val.get("violations") or []
+    warnings = val.get("warnings") or []
+    notes = val.get("notes") or []
+    if violations:
+        for v in violations:
+            lines.append(f"  [VALIDATION VIOLATION] {v}")
+        for w in warnings:
+            lines.append(f"  [VALIDATION WARNING]   {w}")
+        lines.append("  -> If not covered by a special Event card exception, correct or run `./his undo`.")
+    elif warnings:
+        for w in warnings:
+            lines.append(f"  [VALIDATION WARNING]   {w}")
+    else:
+        note_s = f" — {'; '.join(notes)}" if notes else ""
+        lines.append(f"  Validation: OK{note_s}")
+    return lines
+
+
+def validate_cp_posthoc(runtime: Optional[dict], power: str) -> List[str]:
+    """Return a violation if `power` exceeded its active impulse card's CP budget."""
+    imp = (runtime or {}).get("impulse") or {}
+    if imp.get("power") != power:
+        return []
+    budget = imp.get("cpBudget")
+    spent = int(imp.get("cpSpent") or 0)
+    if budget is not None and spent > int(budget):
+        return [
+            f"Rule 11 CP Budget Exceeded: {power} spent {spent} CP vs {budget} CP from '{imp.get('card') or 'card'}'."
+        ]
+    return []
+
+
+def validate_build_posthoc(
+    sp: Optional[dict],
+    power: str,
+    unit_kind: str,
+    count: int,
+    *,
+    diplo: Optional[DiplomacyState] = None,
+    runtime: Optional[dict] = None,
+    sl_active: bool = True,
+) -> dict:
+    """Post-hoc Rule 12 / Rule 21.6 validation for recruiting/adding units to a space."""
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    p = normalize_power(power) or power
+    k = normalize_unit_kind(unit_kind) or unit_kind
+
+    if count <= 0:
+        return make_validation(notes=["removal / casualty adjustment"])
+
+    if not sl_active and p == "Protestant" and k in ("regular", "mercenary", "cavalry", "squadron", "corsair"):
+        violations.append("Rule 21.6: Protestant cannot build military units prior to Schmalkaldic League.")
+    if p == "Ottoman" and k == "mercenary":
+        violations.append("Rule 12: Ottoman cannot build mercenaries (use cavalry or regulars).")
+    if p != "Ottoman" and k in ("cavalry", "corsair"):
+        violations.append(f"Rule 12: Only Ottoman can build {k} units.")
+
+    if sp is None:
+        violations.extend(validate_cp_posthoc(runtime, p))
+        return make_validation(violations, warnings, notes)
+
+    sp_name = sp["name"]
+    ctrl = sp["controller"]
+    is_ally_minor = bool(diplo and ctrl in MINOR_POWERS and diplo.major_controller(ctrl) == p)
+    if ctrl != p and not is_ally_minor:
+        violations.append(f"Rule 12: Cannot build in {sp_name} — controlled by {ctrl}, not {p}.")
+    if sp["unrest"]:
+        violations.append(f"Rule 12: Cannot build in {sp_name} while space is in UNREST.")
+
+    # Besieged check (enemy land units present)
+    enemy_land = [
+        u for u in sp["landUnits"]
+        if u["owner"] != p and not (diplo and diplo.are_allied(p, u["owner"]))
+    ]
+    if enemy_land:
+        e_owners = ", ".join(sorted({u["owner"] for u in enemy_land}))
+        violations.append(f"Rule 12: Cannot build in {sp_name} while enemy units ({e_owners}) are present / besieging.")
+
+    if k in ("regular", "cavalry", "squadron", "corsair"):
+        home = sp["home"]
+        home_ok = (home == p) or (home in MINOR_POWERS and diplo and diplo.major_controller(home) == p)
+        if not home_ok:
+            violations.append(f"Rule 12: {k.title()}s must be built in a friendly controlled HOME space ({sp_name} is {home} home).")
+    if k in ("squadron", "corsair") and not sp["ports"]:
+        violations.append(f"Rule 12: {k.title()}s can only be built in a port ({sp_name} is not a port).")
+
+    violations.extend(validate_cp_posthoc(runtime, p))
+    if not violations:
+        notes.append(f"Rule 12 legal build at {sp_name}")
+    return make_validation(violations, warnings, notes)
+
+
+def validate_flip_posthoc(
+    sp: dict,
+    *,
+    want_rel: Optional[str] = None,
+    want_ctrl: Optional[str] = None,
+    want_unrest: Optional[bool] = None,
+    sl_active: bool = True,
+) -> dict:
+    """Post-hoc validation after flipping space religion, control, or unrest."""
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    if want_rel and not sp["christian"]:
+        violations.append(f"Rule 18: {sp['name']} is not a Christian space and cannot hold Catholic/Protestant influence.")
+    if want_ctrl == "Protestant" and not sl_active:
+        violations.append(f"Rule 21.6: Protestant cannot gain political control of {sp['name']} prior to Schmalkaldic League.")
+    if want_rel == "Catholic" and sp["reformers"]:
+        warnings.append(f"Verify Reformer rule: {sp['name']} contains Reformer ({', '.join(r['name'] for r in sp['reformers'])}).")
+    if want_unrest is not None:
+        notes.append(f"unrest={'ON' if want_unrest else 'OFF'}")
+    if not violations and not notes:
+        notes.append(f"{sp['name']} state valid")
+    return make_validation(violations, warnings, notes)
+
+
+def validate_move_posthoc(
+    pre_map: dict,
+    map_json: dict,
+    power: str,
+    piece_ids: List[str],
+    *,
+    dest_space: Optional[str] = None,
+    dest_sea: Optional[str] = None,
+    diplo: Optional[DiplomacyState] = None,
+    sl_active: bool = True,
+    runtime: Optional[dict] = None,
+) -> dict:
+    """
+    Post-hoc validation for raw `./his move <pieceIds> --to <dest>` calls:
+    inspects the moved pieces from `pre_map` and checks war state, command cap,
+    solo-leader auto-capture, pre-SL Electorates, Atlantic naval bans, and adjacency.
+    """
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    p = normalize_power(power) or power
+    if p not in POWERS:
+        return make_validation(notes=["non-power / GM piece move"])
+
+    decoded, _ = decode_spaces(pre_map, map_json)
+    eff_diplo = diplo if diplo is not None else DiplomacyState.from_map(pre_map)
+    pieces_by_id = {pc["id"]: pc for pc in (pre_map.get("pieces") or []) if pc.get("id")}
+    sp_idx, _ = build_space_lookup(map_json)
+
+    land_total = 0
+    army_leaders: List[str] = []
+    naval_total = 0
+    naval_leaders: List[str] = []
+    origins: Set[str] = set()
+
+    for pid in piece_ids:
+        pc = pieces_by_id.get(pid)
+        if not pc:
+            continue
+        loc_raw = str(pc.get("location") or "")
+        orig_sp, _ = resolve_space_name(loc_raw, sp_idx) if loc_raw else (None, None)
+        if orig_sp:
+            origins.add(orig_sp)
+        disp = piece_display_name(pc)
+        if is_leader_piece(pc):
+            lname, _low = _resolve_leader_owner(pc, disp)
+            if get_leader_rating(lname)["type"] == "naval":
+                naval_leaders.append(lname)
+            else:
+                army_leaders.append(lname)
+        elif is_naval_piece(pc):
+            naval_total += 1
+        else:
+            m = LAND_UNIT_RE.match(disp)
+            if m:
+                land_total += int(m.group("count"))
+
+    # Land move checks
+    if dest_space and dest_space in decoded and (land_total > 0 or army_leaders):
+        dst_sp = decoded[dest_space]
+        ctrl = dst_sp["controller"]
+        allies = eff_diplo.allies_of(p)
+        enemies = eff_diplo.enemies_of(p)
+
+        if ctrl != p and ctrl not in allies and ctrl not in ("Independent", "None", ""):
+            ctrl_maj = eff_diplo.major_controller(ctrl)
+            if ctrl not in enemies and (not ctrl_maj or ctrl_maj not in enemies):
+                violations.append(
+                    f"Rule 13.1: {p} moved land forces into {ctrl}-controlled {dest_space} while NOT at war (and not allied)."
+                )
+
+        if not sl_active:
+            if p == "Protestant":
+                violations.append("Rule 21.6: Protestant cannot move military units prior to Schmalkaldic League.")
+            elif dst_sp["electorate"]:
+                violations.append(f"Rule 21.6: Units may not move into Electorate {dest_space} prior to Schmalkaldic League.")
+
+        cap = formation_command_cap(army_leaders)
+        if land_total > cap:
+            violations.append(
+                f"Rule 13.1: Moved {land_total} land units > command cap {cap} "
+                f"({'leaders: ' + ', '.join(army_leaders) if army_leaders else 'no army leader (max 4)'})."
+            )
+
+        dst_enemies = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] != p and u["owner"] not in allies)
+        if land_total == 0 and army_leaders and dst_enemies > 0:
+            violations.append(
+                f"Rule 13.1: Solo leader(s) ({', '.join(army_leaders)}) moved into enemy-occupied {dest_space} (auto-capture!)."
+            )
+
+        if len(origins) == 1:
+            orig = next(iter(origins))
+            if orig != dest_space and dest_space not in decoded[orig]["roads"] and dest_space not in decoded[orig]["passes"]:
+                warnings.append(
+                    f"Non-adjacent land move {orig} -> {dest_space} (legal only for Spring Deployment, Winter Return, Naval Transport, or Event — consider `./his deploy`)."
+                )
+
+    # Naval move checks
+    if (naval_total > 0 or naval_leaders):
+        if dest_sea == "Atlantic Ocean":
+            if any(norm_key(l) in ("andrea doria", "doria") for l in naval_leaders):
+                violations.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean.")
+        if dest_space and dest_space in decoded:
+            dst_sp = decoded[dest_space]
+            if not dst_sp["ports"]:
+                violations.append(f"Rule 16.1: Naval units moved to non-port space {dest_space}.")
+            ctrl = dst_sp["controller"]
+            if ctrl != p and ctrl not in eff_diplo.allies_of(p):
+                violations.append(f"Rule 16.1: Naval units moved into non-allied port {dest_space} (controlled by {ctrl}).")
+
+    violations.extend(validate_cp_posthoc(runtime, p))
+    return make_validation(violations, warnings, notes)
+
+
+# ==================== Deploy (Spring / Winter), Build, Intercept / Avoid ====================
+
+def plan_deploy(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    winter: bool = False,
+    spring_prep: bool = False,
+    actor: Optional[str] = None,
+    sl_active: bool = True,
+) -> dict:
+    """
+    Piece-ID-free multi-hop friendly move for Rule 10 Spring Deployment (default)
+    or Rule 19.3 Winter Return to Home (`winter=True`), with auto counter-splitting
+    and full post-hoc rule validation.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p or canon_p not in POWERS:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    src, _ = resolve_space_name(origin, sp_idx)
+    dst, _ = resolve_space_name(dest, sp_idx)
+    if not src:
+        raise ValueError(f"Unknown origin space '{origin}'.")
+    if not dst:
+        raise ValueError(f"Unknown destination space '{dest}'.")
+    if src == dst:
+        raise ValueError("Origin and destination spaces are identical.")
+
+    src_sp = decoded[src]
+    dst_sp = decoded[dst]
+    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
+    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p]
+
+    chosen_leaders: List[dict] = []
+    if move_all and not leader_names:
+        chosen_leaders = [l for l in own_leaders if get_leader_rating(l["name"])["type"] == "army"]
+    elif leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            match = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not match:
+                raise ValueError(f"Leader '{req}' owned by {canon_p} not found in {src}.")
+            if match["id"] not in {x["id"] for x in chosen_leaders}:
+                chosen_leaders.append(match)
+
+    pre_actions: List[dict] = []
+    move_ids: List[str] = []
+    split_notes: List[str] = []
+    moving_counts: Dict[str, int] = {}
+
+    if move_all and not unit_spec:
+        for u in own_units:
+            move_ids.append(u["id"])
+            k = normalize_unit_kind(u["kind"]) or "regular"
+            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
+    elif unit_spec:
+        spec = parse_unit_spec(unit_spec)
+        for kind, cnt in spec.items():
+            if kind not in ("regular", "mercenary", "cavalry"):
+                raise ValueError(f"Cannot land-deploy naval unit kind '{kind}'; use `./his sail`.")
+            ids, pre, snotes = _select_counters_or_split(
+                own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor
+            )
+            move_ids.extend(ids)
+            pre_actions.extend(pre)
+            split_notes.extend(snotes)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    elif not chosen_leaders:
+        raise ValueError("Specify `--all`, `--units <e.g. 2reg,3cav>`, and/or `--leaders <Name>`.")
+
+    for l in chosen_leaders:
+        move_ids.append(l["id"])
+
+    moving_total = sum(moving_counts.values())
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    cap = formation_command_cap(leader_name_list)
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    path_spaces: List[str] = [src, dst]
+    used_sea: Optional[str] = None
+    allies = diplo.allies_of(canon_p)
+
+    if not sl_active:
+        if canon_p == "Protestant":
+            violations.append("Rule 21.6: Protestant cannot move military units prior to Schmalkaldic League.")
+        elif dst_sp["electorate"]:
+            violations.append(f"Rule 21.6: Cannot deploy into Electorate {dst} prior to Schmalkaldic League.")
+
+    if not winter:
+        # Rule 10 Spring Deployment checks
+        caps = POWERS[canon_p].get("capitals") or []
+        if canon_p == "Protestant" or not caps:
+            violations.append(f"Rule 10: {canon_p} has no capital and cannot Spring Deploy.")
+        elif src not in caps:
+            violations.append(f"Rule 10: Spring Deployment must start in a friendly capital ({', '.join(caps)}), not {src}.")
+        elif src_sp["controller"] != canon_p:
+            violations.append(f"Rule 10: Capital {src} is controlled by {src_sp['controller']}, not {canon_p}.")
+
+        if moving_total > cap:
+            violations.append(
+                f"Rule 10: Formation size {moving_total} exceeds command cap {cap} "
+                f"({'leaders: ' + ', '.join(leader_name_list) if leader_name_list else 'no leader (max 4)'})."
+            )
+
+        if not spring_prep:
+            st = compute_spring_targets(decoded, sea_pieces, map_json, canon_p, diplo)
+            cap_info = next((c for c in (st.get("capitals") or []) if c["capital"] == src), None)
+            if cap_info and cap_info.get("eligible"):
+                if dst in cap_info["landTargets"]:
+                    # Reconstruct shortest friendly land path
+                    q: deque = deque([(src, [src])])
+                    seen = {src}
+                    while q:
+                        cur, pth = q.popleft()
+                        if cur == dst:
+                            path_spaces = pth
+                            break
+                        for nxt in decoded[cur]["roads"]:
+                            if nxt in decoded and nxt not in seen:
+                                nsp = decoded[nxt]
+                                n_en = any(u["owner"] not in allies for u in nsp["landUnits"])
+                                if nsp["controller"] in allies and not nsp["unrest"] and not n_en:
+                                    seen.add(nxt)
+                                    q.append((nxt, pth + [nxt]))
+                    notes.append(f"Rule 10 land path ({len(path_spaces) - 1} hops, {moving_total}/{cap} cap)")
+                else:
+                    sea_hit = next((x for x in cap_info["seaTargets"] if x["space"] == dst), None)
+                    if sea_hit:
+                        used_sea = sea_hit["sea"]
+                        path_spaces = sea_hit["path"]
+                        if moving_total > 5:
+                            violations.append(
+                                f"Rule 10: Max 5 land units may cross sea zone {used_sea} during Spring Deployment (moving {moving_total}; requires Spring Preparations)."
+                            )
+                        else:
+                            notes.append(f"Rule 10 sea-crossing via [{used_sea}] ({moving_total}/5 sea cap, {moving_total}/{cap} cmd cap)")
+                    else:
+                        reason_extra = ""
+                        if cap_info.get("blockedSeas"):
+                            bs = "; ".join(f"{sz} ({','.join(bl)})" for sz, bl in sorted(cap_info["blockedSeas"].items()))
+                            reason_extra = f" [blocked seas: {bs}]"
+                        violations.append(
+                            f"Rule 10: {dst} is NOT a legal Spring Deployment destination from {src}{reason_extra}."
+                        )
+        else:
+            notes.append("Spring Preparations active (ignores passes, blocked seas, and 5-unit sea cap)")
+            if dst_sp["controller"] not in allies or dst_sp["unrest"]:
+                violations.append(f"Rule 10: Destination {dst} must be friendly-controlled and unrest-free.")
+    else:
+        # Rule 19.3 Winter Return checks
+        if not space_is_fortified(dst_sp):
+            violations.append(f"Rule 19.3: Winter return destination {dst} is NOT fortified.")
+        if dst_sp["controller"] not in allies and not ((not sl_active) and canon_p == "Protestant" and dst_sp["electorate"] and dst_sp["religion"] == "Protestant"):
+            violations.append(f"Rule 19.3: Winter return destination {dst} is controlled by non-allied {dst_sp['controller']}.")
+        dst_existing = sum(u["count"] for u in dst_sp["landUnits"])
+        if not dst_sp["capital"] and (dst_existing + moving_total) > 4:
+            violations.append(
+                f"Rule 19.3 Overstack: {dst} (non-capital fort) will hold {dst_existing + moving_total} > 4 land units."
+            )
+        if not violations:
+            notes.append(f"Rule 19.3 Winter return -> fortified {dst} ({dst_existing + moving_total} total)")
+
+    move_actions = [
+        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
+        for pid in move_ids
+    ]
+    return {
+        "mode": "winter" if winter else "spring",
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "path": path_spaces,
+        "seaZone": used_sea,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "commandCap": cap,
+        "splitNotes": split_notes,
+        "validation": make_validation(violations, warnings, notes),
+        "actions": pre_actions + move_actions,
+    }
+
+
+def plan_build(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    space_name: str,
+    unit_spec: str,
+    *,
+    actor: Optional[str] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+    sl_active: bool = True,
+) -> dict:
+    """
+    CP-aware recruitment planner supporting multi-type unit specs (e.g. `2reg,1merc` or `1sqdn`).
+    Tracks pool IDs across types so no counter is double-allocated, computes Rule 12 CP cost,
+    and attaches full post-hoc build validation.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p or canon_p not in POWERS:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    canon_sp, _ = resolve_space_name(space_name, sp_idx)
+    if not canon_sp:
+        raise ValueError(f"Unknown space '{space_name}'.")
+    sp = decoded[canon_sp]
+    spec = parse_unit_spec(unit_spec)
+    if not spec:
+        raise ValueError("Provide --units e.g. '2reg,1merc' or '1sqdn'.")
+
+    dest_payload = {"map": "Map", "region": sp["vassalRegion"]}
+    rem_pool = list(pool_pieces)
+    all_actions: List[dict] = []
+    built_items: List[dict] = []
+    total_cp = 0
+    all_violations: List[str] = []
+    all_warnings: List[str] = []
+    all_notes: List[str] = []
+
+    for kind, cnt in spec.items():
+        val = validate_build_posthoc(sp, canon_p, kind, cnt, diplo=diplo, sl_active=sl_active)
+        for v in val["violations"]:
+            if v not in all_violations:
+                all_violations.append(v)
+        for w in val["warnings"]:
+            if w not in all_warnings:
+                all_warnings.append(w)
+
+        plan = plan_unit_adjustment(
+            sp,
+            None,
+            rem_pool,
+            canon_p,
+            kind,
+            cnt,
+            dest_payload=dest_payload,
+            actor=eff_actor,
+            commands_by_id=commands_by_id,
+        )
+        # Remove allocated pool piece IDs so subsequent unit types in same `--units` don't collide
+        used_ids = {a["pieceId"] for a in plan["actions"] if a.get("op") == "move" and a.get("map") == "Map"}
+        rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_ids]
+        cp_cost = UNIT_BUILD_COSTS.get(kind, 2) * cnt
+        total_cp += cp_cost
+        all_actions.extend(plan["actions"])
+        built_items.append({"kind": kind, "count": cnt, "cpCost": cp_cost, "added": plan["added"], "removed": plan["removed"]})
+
+    if not all_violations:
+        all_notes.append(f"Rule 12 legal build at {canon_sp} ({total_cp} CP)")
+
+    return {
+        "power": canon_p,
+        "space": canon_sp,
+        "items": built_items,
+        "cpCost": total_cp,
+        "validation": make_validation(all_violations, all_warnings, all_notes),
+        "actions": all_actions,
+    }
+
+
+def plan_intercept_or_avoid(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    mode: str,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    attacker_origin: Optional[str] = None,
+    mod: int = 0,
+    actor: Optional[str] = None,
+) -> dict:
+    """
+    Plan & validate Rule 13.2 Interception (`mode='intercept'`) or Rule 13.3 Avoid Battle (`mode='avoid'`).
+    Computes exact highest army leader Battle Rating modifier, 2d6 target (`9 - battleRating - mod`),
+    and atomic move actions if the roll succeeds.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p or canon_p not in POWERS:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    src, _ = resolve_space_name(origin, sp_idx)
+    dst, _ = resolve_space_name(dest, sp_idx)
+    if not src:
+        raise ValueError(f"Unknown origin space '{origin}'.")
+    if not dst:
+        raise ValueError(f"Unknown destination space '{dest}'.")
+    if src == dst:
+        raise ValueError("Origin and destination spaces are identical.")
+
+    src_sp = decoded[src]
+    dst_sp = decoded[dst]
+    is_road = dst in src_sp["roads"]
+    is_pass = dst in src_sp["passes"]
+
+    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
+    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p and get_leader_rating(l["name"])["type"] == "army"]
+
+    chosen_leaders: List[dict] = []
+    if leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            m = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not m:
+                raise ValueError(f"Army leader '{req}' owned by {canon_p} not found in {src}.")
+            if m["id"] not in {x["id"] for x in chosen_leaders}:
+                chosen_leaders.append(m)
+    elif move_all or not unit_spec:
+        chosen_leaders = list(own_leaders)
+
+    pre_actions: List[dict] = []
+    move_ids: List[str] = []
+    moving_counts: Dict[str, int] = {}
+    if unit_spec:
+        spec = parse_unit_spec(unit_spec)
+        for kind, cnt in spec.items():
+            if kind not in ("regular", "mercenary", "cavalry"):
+                raise ValueError(f"Cannot {mode} with naval unit kind '{kind}'.")
+            ids, pre, _ = _select_counters_or_split(own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor)
+            move_ids.extend(ids)
+            pre_actions.extend(pre)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    else:
+        for u in own_units:
+            move_ids.append(u["id"])
+            k = normalize_unit_kind(u["kind"]) or "regular"
+            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
+
+    for l in chosen_leaders:
+        move_ids.append(l["id"])
+
+    moving_total = sum(moving_counts.values())
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    best_battle = max((int(get_leader_rating(n)["battle"]) for n in leader_name_list), default=0)
+    cap = formation_command_cap(leader_name_list)
+    needed_2d6 = 9 - best_battle - int(mod)
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    allies = diplo.allies_of(canon_p)
+
+    if mode == "intercept":
+        if is_pass and not is_road:
+            violations.append(f"Rule 13.2: Cannot intercept from {src} to {dst} across a mountain Pass (roads only).")
+        elif not is_road:
+            violations.append(f"Rule 13.2: {src} and {dst} are not connected by a road.")
+        if moving_total == 0:
+            violations.append(f"Rule 13.2: No {canon_p} land units selected in {src} to intercept with.")
+        if moving_total > cap:
+            violations.append(f"Rule 13.2: Intercepting stack ({moving_total}) exceeds command cap {cap}.")
+        if not violations:
+            notes.append(f"Rule 13.2 road interception: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
+    else:
+        if not is_road and not is_pass:
+            violations.append(f"Rule 13.3: {src} and {dst} are not adjacent.")
+        if attacker_origin:
+            att_orig, _ = resolve_space_name(attacker_origin, sp_idx)
+            if att_orig and att_orig == dst:
+                violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst} (the space the attacker moved from!).")
+        if dst_sp["controller"] not in allies:
+            violations.append(f"Rule 13.3: Avoid Battle destination {dst} must be friendly-controlled (currently {dst_sp['controller']}).")
+        dst_en = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] not in allies)
+        if dst_en > 0:
+            violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst} while {dst_en} enemy unit(s) occupy it.")
+        if moving_total > cap:
+            violations.append(f"Rule 13.3: Avoiding stack ({moving_total}) exceeds command cap {cap}.")
+        if not violations:
+            notes.append(f"Rule 13.3 avoid battle: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
+
+    move_actions = [
+        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
+        for pid in move_ids
+    ]
+    return {
+        "mode": mode,
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "battleRating": best_battle,
+        "mod": int(mod),
+        "needed2d6": needed_2d6,
+        "commandCap": cap,
+        "validation": make_validation(violations, warnings, notes),
+        "actions": pre_actions + move_actions,
+    }
+
+
+# ==================== Chateau Table, New World Riches & Pregnancy Chart ====================
+
+def compute_chateau_plan(state: dict, map_json: dict, *, tournament: bool = False) -> dict:
+    """Compute all 6 Patron of the Arts Chateau Table modifiers & legality from live board state."""
+    maps = state.get("maps") or {}
+    live_map = maps.get("Map") or {}
+    pc_map = maps.get("Power Cards") or {}
+    gp = state.get("globalProperties") or {}
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    rulers = extract_rulers(pc_map)
+    fr_ruler = rulers.get("France", "")
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+
+    if fr_ruler and "francis" not in fr_ruler.lower():
+        violations.append(f"Patron of the Arts requires Francis I as ruler of France (current ruler: {fr_ruler}).")
+
+    # Locate Francis I on Map to check if besieged / captured
+    francis_space: Optional[str] = None
+    for sp_name, sp in decoded.items():
+        if any(norm_key(l["name"]) == "francis i" for l in sp["leaders"]):
+            francis_space = sp_name
+            fr_allies = diplo.allies_of("France")
+            en_here = sum(u["count"] for u in sp["landUnits"] if u["owner"] not in fr_allies)
+            if en_here > 0 and sp["fortified"]:
+                violations.append(f"Patron of the Arts unusable while Francis I is under siege in {sp_name}!")
+            break
+    if francis_space is None:
+        warnings.append("Francis I was not found on Map — verify he is not captured before rolling Chateau Table.")
+
+    mods: List[Tuple[str, int]] = []
+    if decoded.get("Milan", {}).get("controller") == "France":
+        mods.append(("Milan controlled by France", +2))
+    if decoded.get("Florence", {}).get("controller") == "France":
+        mods.append(("Florence controlled by France", +1))
+
+    ital_keys = [sp["name"] for sp in decoded.values() if sp["key"] and sp["language"] == "Italian" and sp["controller"] == "France"]
+    if len(ital_keys) >= 3:
+        mods.append((f"France controls {len(ital_keys)} Italian keys ({', '.join(sorted(ital_keys))})", +2))
+    if tournament:
+        mods.append(("Tournament Scenario", +1))
+
+    lost_home = [sp["name"] for sp in decoded.values() if sp["home"] == "France" and sp["controller"] != "France"]
+    if lost_home:
+        mods.append((f"French home space(s) controlled by another power ({', '.join(sorted(lost_home))})", -1))
+
+    fr_allies = diplo.allies_of("France")
+    occ_home = [
+        sp["name"]
+        for sp in decoded.values()
+        if sp["home"] == "France" and any(u["owner"] not in fr_allies for u in sp["landUnits"])
+    ]
+    if occ_home:
+        mods.append((f"Enemy units occupy French home space(s) ({', '.join(sorted(occ_home))})", -2))
+
+    total_mod = sum(v for _, v in mods)
+    chateau_vp = int(gp.get("ChateauxVP") or 0)
+    if not violations:
+        notes.append(f"Francis I @ {francis_space or '?'} | current ChateauxVP={chateau_vp}")
+
+    return {
+        "ruler": fr_ruler or "Francis I",
+        "francisSpace": francis_space,
+        "currentChateauxVP": chateau_vp,
+        "modifiers": [{"reason": r, "value": v} for r, v in mods],
+        "totalMod": total_mod,
+        "validation": make_validation(violations, warnings, notes),
+    }
+
+
+def evaluate_chateau_roll(total: int, tables: Optional[dict] = None) -> dict:
+    tbl = tables if tables is not None else load_tables_json()
+    rows = (tbl.get("chateauTable") or {}).get("rows") or []
+    for row in rows:
+        spec = str(row.get("roll") or "").strip().lower()
+        matched = False
+        if spec.endswith("+"):
+            matched = total >= int(spec[:-1])
+        elif "or less" in spec:
+            matched = total <= int(spec.split()[0])
+        elif "-" in spec:
+            lo, hi = [int(x.strip()) for x in spec.split("-", 1)]
+            matched = lo <= total <= hi
+        if matched:
+            return {"roll": row["roll"], "vp": int(row.get("vp", 0)), "cards": str(row.get("cards") or "")}
+    return {"roll": str(total), "vp": 0, "cards": "(no match)"}
+
+
+def compute_new_world_riches_plan(
+    state: dict,
+    tables: Optional[dict] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+) -> dict:
+    """Scan live Map for Phase 2 Card Draw New World Riches targets (Rule 20.4)."""
+    tbl = tables if tables is not None else load_tables_json()
+    nw_tbl = tbl.get("newWorld") or {}
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    gp = state.get("globalProperties") or {}
+    cmds_lookup = commands_by_id or {}
+
+    colony_owner_map = {
+        "puerto rico": "Hapsburgs", "hispaniola": "Hapsburgs", "cuba": "Hapsburgs", "potosi": "Hapsburgs",
+        "roanoke": "England", "jamestown": "England",
+        "montreal": "France", "charlesbourg": "France",
+    }
+    conq_prop_map = {
+        "inca": ("Inca", "IncaConquered"),
+        "aztecs": ("Aztec", "AztecsConquered"),
+        "aztec": ("Aztec", "AztecsConquered"),
+        "maya": ("Maya", "MayaConquered"),
+    }
+
+    entries: List[dict] = []
+    plantations: Set[str] = set()
+    galleons: Set[str] = set()
+    governors: Set[str] = set()
+    uprisings: Set[str] = set()
+    raiders: List[dict] = []
+
+    for p in live_map.get("pieces") or []:
+        if p.get("deck"):
+            continue
+        zn = str(p.get("zone") or "")
+        loc = str(p.get("location") or "")
+        bn = str(p.get("basicName") or p.get("name") or "")
+        nm = str(p.get("name") or bn)
+        low = f"{bn} {nm}".lower()
+        nk = norm_key(bn)
+        cmds = list(cmds_lookup.get(p["id"]) or [str(c.get("name") or "") for c in (p.get("commands") or []) if isinstance(c, dict) and c.get("name")])
+
+        def _detect_pwr() -> str:
+            nat = str((p.get("properties") or {}).get("Nationality") or "")
+            np = normalize_power(nat) if nat else None
+            if np in ("Hapsburgs", "England", "France", "Protestant"):
+                return np
+            for mp in ("Hapsburgs", "England", "France", "Protestant"):
+                if any(v in low for v in POWERS[mp]["variants"]):
+                    return mp
+            return colony_owner_map.get(nk, "Hapsburgs")
+
+        if "plantation" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            plantations.add(_detect_pwr())
+        elif "galleon" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            galleons.add(_detect_pwr())
+        elif "colonial governor" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            governors.add(_detect_pwr())
+        elif "native uprising" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            uprisings.add(_detect_pwr())
+        elif "raider" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld", "Crossing Atlantic"):
+            raiders.append({"power": _detect_pwr(), "name": nm, "id": p["id"], "commands": cmds})
+        elif zn == "New World Conquests" and nk in conq_prop_map:
+            col_key, gp_key = conq_prop_map[nk]
+            owner = normalize_power(str(gp.get(gp_key) or "")) or _detect_pwr()
+            entries.append({"power": owner, "name": nm, "column": col_key, "isColony": False, "id": p["id"], "commands": cmds})
+        elif zn in ("Colonies", "New World Conquests") and nk in colony_owner_map:
+            col_key = "Potosi" if "potosi" in nk else "Colony"
+            entries.append({"power": colony_owner_map[nk], "name": nm, "column": col_key, "isColony": True, "id": p["id"], "commands": cmds})
+
+    # Rule 20.4 Raider order: French -> English -> Protestant
+    raider_order = {"France": 0, "England": 1, "Protestant": 2}
+    raiders.sort(key=lambda r: (raider_order.get(r["power"], 9), r["id"]))
+
+    return {
+        "entries": entries,
+        "plantations": sorted(plantations),
+        "galleons": sorted(galleons),
+        "colonialGovernors": sorted(governors),
+        "nativeUprisings": sorted(uprisings),
+        "raiders": raiders,
+        "tables": nw_tbl,
+    }
+
+
+def evaluate_riches_roll(column: str, total: int, *, has_galleons: bool = False, tables: Optional[dict] = None) -> dict:
+    tbl = tables if tables is not None else load_tables_json()
+    rows = ((tbl.get("newWorld") or {}).get("richesTable") or {}).get("rows") or {}
+    clamped = max(2, min(12, int(total)))
+    raw = str((rows.get(str(clamped)) or {}).get(column) or "NE")
+    low = raw.lower()
+    if "deplete" in low:
+        return {"raw": raw, "card": True, "depleted": True, "eliminated": False, "note": "Draw 1 card; conquest depleted -> Bonus VP"}
+    if low == "card":
+        return {"raw": raw, "card": True, "depleted": False, "eliminated": False, "note": "Draw 1 card; remains active"}
+    if low == "galleon":
+        return {
+            "raw": raw,
+            "card": bool(has_galleons),
+            "depleted": False,
+            "eliminated": False,
+            "note": "Draw 1 card (Galleons active!)" if has_galleons else "No card (no Galleons in play); remains active",
+        }
+    if low == "elim":
+        return {"raw": raw, "card": False, "depleted": False, "eliminated": True, "note": "Eliminated (conquest -> Bonus VP; colony -> pool)"}
+    return {"raw": raw, "card": False, "depleted": False, "eliminated": False, "note": "No effect; remains active"}
+
+
+def evaluate_raider_roll(die: int, *, has_galleons: bool = False) -> dict:
+    """Rule 20.4 Raider 1d6 resolution against a Hapsburg New World card."""
+    d = int(die)
+    if d <= 1:
+        return {"stolen": False, "eliminated": True, "note": "Raider eliminated (card stays with Hapsburgs)"}
+    if d == 2:
+        if has_galleons:
+            return {"stolen": False, "eliminated": True, "note": "Raider eliminated by Hapsburg Galleons (card stays with Hapsburgs)"}
+        return {"stolen": False, "eliminated": False, "note": "No effect (no Galleons; card stays with Hapsburgs)"}
+    if d in (3, 4):
+        return {"stolen": False, "eliminated": False, "note": "No effect (card stays with Hapsburgs)"}
+    if d == 5:
+        return {"stolen": True, "eliminated": True, "note": "Card STOLEN! Raider retired/eliminated"}
+    return {"stolen": True, "eliminated": False, "note": "Card STOLEN! Raider remains in play"}
+
+
+def compute_pregnancy_plan(
+    state: dict,
+    tables: Optional[dict] = None,
+    *,
+    wife_override: Optional[str] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+) -> dict:
+    """Inspect England's Henry's Marital Status & Pregnancy Chart occupancy (Rule 21.3)."""
+    tbl = tables if tables is not None else load_tables_json()
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+    gp = state.get("globalProperties") or {}
+    cmds_lookup = commands_by_id or {}
+
+    status_loc = ""
+    wives: Dict[str, dict] = {}
+    for p in pc_map.get("pieces") or []:
+        zn = str(p.get("zone") or "")
+        if zn != "Henry's Marital Status":
+            continue
+        bn = str(p.get("basicName") or p.get("name") or "")
+        loc = str(p.get("location") or "")
+        props = p.get("properties") or {}
+        if "marital status" in bn.lower():
+            status_loc = loc
+        elif str(props.get("Wife") or "") == "1":
+            cmds = list(cmds_lookup.get(p["id"]) or [str(c.get("name") or "") for c in (p.get("commands") or []) if isinstance(c, dict) and c.get("name")])
+            wives[norm_key(bn)] = {"name": bn, "id": p["id"], "location": loc, "commands": cmds}
+
+    current_wife: Optional[dict] = None
+    if wife_override:
+        wk = norm_key(wife_override)
+        current_wife = next((v for k, v in wives.items() if wk == k or wk in k), {"name": wife_override, "id": None, "location": "", "commands": []})
+    else:
+        for k, v in wives.items():
+            if k and k in norm_key(status_loc):
+                current_wife = v
+                break
+
+    occupied: List[int] = []
+    for slot in range(1, 7):
+        val = str(gp.get(f"Pregnancy{slot}") or "").strip().lower()
+        if val not in ("", "0", "false", "no", "none"):
+            occupied.append(slot)
+
+    edward_born = str(gp.get("EdwardBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+    elizabeth_born = str(gp.get("ElizabethBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+
+    wife_name = current_wife["name"] if current_wife else (status_loc or "Unknown")
+    jane_bonus = 1 if "jane seymour" in norm_key(wife_name) else 0
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    if "catherine of aragon" in norm_key(wife_name):
+        violations.append("Rule 21.3: Henry VIII cannot roll on the Pregnancy Chart while married to Catherine of Aragon.")
+    if edward_born:
+        violations.append("Rule 21.3: Edward VI has already been born (no further Pregnancy Chart rolls if Healthy Edward).")
+    if not violations:
+        notes.append(f"Current wife: {wife_name}" + (" (+1 Jane Seymour)" if jane_bonus else ""))
+
+    return {
+        "maritalStatus": status_loc,
+        "wife": current_wife,
+        "wifeName": wife_name,
+        "janeBonus": jane_bonus,
+        "occupiedSlots": occupied,
+        "edwardBorn": edward_born,
+        "elizabethBorn": elizabeth_born,
+        "chart": (tbl.get("pregnancyChart") or {}).get("rows") or [],
+        "validation": make_validation(violations, warnings, notes),
+    }
+
+
+def evaluate_pregnancy_roll(raw_die: int, plan: dict, *, mod: int = 0) -> dict:
+    """Resolve Rule 21.3 Pregnancy Chart roll with automatic UP-shift past occupied lines."""
+    total = int(raw_die) + int(plan.get("janeBonus") or 0) + int(mod)
+    slot = max(1, min(6, total))
+    occupied = set(plan.get("occupiedSlots") or [])
+    bumped_from: Optional[int] = None
+    while slot in occupied and slot < 6:
+        if bumped_from is None:
+            bumped_from = slot
+        slot += 1
+
+    slot_cmds = {
+        1: "1: No Success",
+        2: "2: Unable to Conceive",
+        3: "3: Beheaded",
+        4: "4: Elizabeth Born",
+        5: "5: Sickly Edward",
+        6: "6: Healthy Edward",
+    }
+    row_text = ""
+    for r in plan.get("chart") or []:
+        sp = str(r.get("roll") or "")
+        if sp == str(slot) or (slot == 6 and sp == "6+"):
+            row_text = str(r.get("result") or "")
+            break
+
+    wife_cmds = (plan.get("wife") or {}).get("commands") or []
+    desired = slot_cmds[slot]
+    matched_cmd = next((c for c in wife_cmds if c.startswith(f"{slot}:")), desired)
+    return {
+        "rawDie": int(raw_die),
+        "modifiedRoll": total,
+        "resolvedSlot": slot,
+        "bumpedFrom": bumped_from,
+        "result": row_text or desired,
+        "command": matched_cmd,
+        "pieceId": (plan.get("wife") or {}).get("id"),
+    }

@@ -58,6 +58,7 @@ from bridge_common import (
 )
 from board import (
     LEADER_OWNERS,
+    LEADER_RATINGS,
     POWERS,
     DiplomacyState,
     analyze_refo_space,
@@ -65,10 +66,12 @@ from board import (
     can_deploy_electorate_regulars,
     compute_all_forces,
     compute_move_reactors,
+    compute_new_world_plan,
     compute_piracy_info,
     compute_power_forces,
     compute_sitrep_alerts,
     compute_turn_draw_counts,
+    compute_vp_audit,
     debater_bonus_map,
     decode_spaces,
     exact_refo_win_prob,
@@ -77,6 +80,8 @@ from board import (
     filter_spaces,
     find_electorate_display_pieces,
     format_all_forces_lines,
+    format_leader_badge,
+    format_validation_lines,
     is_naval_piece,
     load_cards_json,
     load_map_json,
@@ -87,6 +92,9 @@ from board import (
     resolve_space_name,
     space_has_jesuit,
     space_is_fortified,
+    validate_build_posthoc,
+    validate_flip_posthoc,
+    validate_move_posthoc,
 )
 from gameplay import register_gameplay_subcommands
 from orchestrator import register_orchestrator_subcommands, run_react_check
@@ -555,7 +563,7 @@ def cmd_sitrep(args: argparse.Namespace, base_url: str, viewer: str, session: di
             if forces["armies"]:
                 for a in forces["armies"]:
                     u_str = ", ".join(f"{v} {k}" for k, v in a["units"].items())
-                    ldr_s = f" + {', '.join(a['leaders'])}" if a["leaders"] else ""
+                    ldr_s = f" + {', '.join(format_leader_badge(x) for x in a['leaders'])}" if a["leaders"] else ""
                     fort_s = " [fort]" if a["fortified"] else ""
                     ctrl_s = f" (ctrl={a['controller']})" if a["controller"] != target_power else ""
                     print(f"  {a['space']:<16} {u_str or 'leader only'}{ldr_s}{fort_s}{ctrl_s}")
@@ -583,6 +591,49 @@ def cmd_sitrep(args: argparse.Namespace, base_url: str, viewer: str, session: di
             print(f"\n{hdr}")
             for ln in other_lines:
                 print(ln)
+
+    if getattr(args, "turn_start", False):
+        map_json = load_map_json()
+        # 1. VP Audit summary
+        audit = compute_vp_audit(state, map_json)
+        ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
+        vp_bits = [f"{p}:{audit['breakdown'][p]['computed']}" + (f"(drift{audit['breakdown'][p]['diff']:+d})" if audit["breakdown"][p]["diff"] else "") for p in ranked]
+        print(f"\n=== Turn-Start Bundle (Turn {audit['turn']}) ===")
+        print("  VP Audit:    " + " | ".join(vp_bits))
+        # 2. Active Debaters summary
+        rel_map = (state.get("maps") or {}).get("Religion") or {}
+        by_rel: Dict[str, List[str]] = defaultdict(list)
+        for p in rel_map.get("pieces") or []:
+            props = p.get("properties") or {}
+            if "DebateVal" not in props or str(p.get("location") or "") == "offboard":
+                continue
+            rel = str(props.get("Religion") or "Other")
+            tag = "*" if str(props.get("Commitment") or p.get("name") or "").lower().startswith("comm") else ""
+            by_rel[rel].append(f"{p.get('basicName')}({props.get('DebateVal')}){tag}")
+        if by_rel:
+            deb_s = " | ".join(f"{rel}: {', '.join(items)}" for rel, items in by_rel.items())
+            print(f"  Debaters:    {deb_s}")
+        # 3. Public Discards & Removed cards
+        by_num, by_title = _card_meta_index()
+        disc_names: List[str] = []
+        rem_names: List[str] = []
+        for deck_n, out_l in (("Discard Pile", disc_names), ("Removed From Game", rem_names)):
+            try:
+                dk = http_get_json(base_url, "/api/map", {"name": "Map", "viewer": viewer, "deck": deck_n})
+                for pc in dk.get("pieces") or []:
+                    ci = _extract_hand_card_info(pc, by_num, by_title)
+                    out_l.append(f"#{ci['number'] or '?'} {ci['title']}")
+            except Exception:
+                pass
+        print(f"  Discards({len(disc_names)}): {', '.join(disc_names) or '(none)'}")
+        print(f"  Removed({len(rem_names)}):  {', '.join(rem_names) or '(none)'}")
+        # 4. New World summary
+        nw = compute_new_world_plan(state)
+        exp_s = ", ".join(f"{e['power']}:{e['name']}" for e in nw["explorations"]) or "none"
+        conq_s = ", ".join(f"{c['power']}:{c['name']}" for c in nw["conquests"]) or "none"
+        clm_d = ", ".join(f"{k}={v}" for k, v in nw["claimedDiscoveries"].items()) or "none"
+        clm_c = ", ".join(f"{k}={v}" for k, v in nw["claimedConquests"].items()) or "none"
+        print(f"  New World:   underway exp=[{exp_s}] conq=[{conq_s}] | claimed disc=[{clm_d}] conq=[{clm_c}]")
 
     return 0
 
@@ -666,7 +717,7 @@ def format_space_block(sp: dict, commands_by_id: Optional[Dict[str, List[str]]] 
         lines.append("  Markers:  " + " ; ".join(marker_parts))
 
     if sp["leaders"]:
-        lines.append("  Leaders:  " + ", ".join(f"{x['name']} ({x['id']})" for x in sp["leaders"]))
+        lines.append("  Leaders:  " + ", ".join(f"{format_leader_badge(x['name'])} ({x['id']})" for x in sp["leaders"]))
     if sp["reformers"]:
         lines.append("  Reformer: " + ", ".join(f"{x['name']} ({x['id']})" for x in sp["reformers"]))
     if sp["landUnits"]:
@@ -1653,7 +1704,7 @@ def cmd_table(args: argparse.Namespace, _base_url: str, _viewer: str, _session: 
         return 1
     topic = norm_key(args.topic or "")
     if not topic:
-        print("Available tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers")
+        print("Available tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers, leaders")
         return 0
     if args.json:
         print(json.dumps(tables, indent=2))
@@ -1717,8 +1768,30 @@ def cmd_table(args: argparse.Namespace, _base_url: str, _viewer: str, _session: 
             for r in pdata.get("rulers") or []:
                 note = f" ({r['note']})" if r.get("note") else ""
                 print(f"  Ruler:  {r['name']} — Admin {r['admin']}, CardBonus +{r['cardBonus']}{note}")
+    elif topic.startswith("lead"):
+        print("=== Army & Naval Leaders (Battle / Command / Piracy) ===")
+        by_owner: Dict[str, List[Tuple[str, dict]]] = defaultdict(list)
+        seen_l: Set[str] = set()
+        for lname, meta in LEADER_RATINGS.items():
+            if lname == "Doria":  # alias for Andrea Doria
+                continue
+            if lname in seen_l:
+                continue
+            seen_l.add(lname)
+            by_owner[str(meta.get("owner") or "Neutral")].append((lname, meta))
+        for p in list(MAJOR_POWERS) + ["Neutral"]:
+            items = by_owner.get(p) or []
+            if not items:
+                continue
+            print(f"  {p}:")
+            for lname, m in items:
+                if m["type"] == "naval":
+                    pir_s = f" | piracy={m['piracy']}" if m["piracy"] else ""
+                    print(f"    {lname:<20} NAVAL  battle={m['battle']}{pir_s}")
+                else:
+                    print(f"    {lname:<20} ARMY   battle={m['battle']} | command={m['command']}")
     else:
-        print(f"ERROR: Unknown table '{args.topic}'. Choose: debaters, dow, chateau, newworld, pregnancy, protestant, powers.", file=sys.stderr)
+        print(f"ERROR: Unknown table '{args.topic}'. Choose: debaters, dow, chateau, newworld, pregnancy, protestant, powers, leaders.", file=sys.stderr)
         return 2
     return 0
 
@@ -1739,6 +1812,11 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
     actor = normalize_power(args.actor) or args.actor
     actions_done: List[str] = []
 
+    sl_active = str(gp.get("SLeague") or "no").strip().lower() not in ("", "no", "false", "0", "none")
+    want_rel_val: Optional[str] = None
+    want_ctrl_val: Optional[str] = None
+    want_unrest_val: Optional[bool] = None
+
     if args.religion:
         want_rel = "Catholic" if norm_key(args.religion).startswith("cat") else (
             "Protestant" if norm_key(args.religion).startswith("prot") else None
@@ -1746,6 +1824,7 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
         if not want_rel:
             print(f"ERROR: --religion must be Catholic or Protestant (got '{args.religion}').", file=sys.stderr)
             return 2
+        want_rel_val = want_rel
         if sp["religion"] == want_rel:
             actions_done.append(f"religion already {want_rel}")
         else:
@@ -1757,7 +1836,6 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
             http_post_json(base_url, "/api/pieces/command", {"pieceId": marker_id, "command": cmd_name, "actor": actor})
             actions_done.append(f"religion -> {want_rel} (piece {marker_id})")
             if want_rel == "Protestant" and sp.get("electorate") and not getattr(args, "no_electorate_troops", False):
-                sl_active = str(gp.get("SLeague") or "no").strip().lower() not in ("", "no", "false", "0", "none")
                 can_dep, reason = can_deploy_electorate_regulars(sp, sl_active)
                 waiting = find_electorate_display_pieces(live_map, sp_name)
                 if waiting:
@@ -1783,6 +1861,7 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
         if not want_ctrl or not ctrl_cmd:
             print(f"ERROR: Unknown controller '{args.controller}'.", file=sys.stderr)
             return 2
+        want_ctrl_val = want_ctrl
         if sp["controller"] == want_ctrl:
             actions_done.append(f"controller already {want_ctrl}")
         elif sp["key"]:
@@ -1801,6 +1880,7 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
 
     if args.unrest:
         want_unrest = args.unrest.lower() in ("on", "true", "yes", "1", "add")
+        want_unrest_val = want_unrest
         if sp["unrest"] == want_unrest:
             actions_done.append(f"unrest already {'ON' if want_unrest else 'OFF'}")
         else:
@@ -1817,7 +1897,19 @@ def cmd_flip(args: argparse.Namespace, base_url: str, viewer: str, _session: dic
     if not actions_done:
         print("ERROR: Specify at least one of --religion, --controller, or --unrest.", file=sys.stderr)
         return 2
+    val = validate_flip_posthoc(
+        sp,
+        want_rel=want_rel_val,
+        want_ctrl=want_ctrl_val,
+        want_unrest=want_unrest_val,
+        sl_active=sl_active,
+    )
+    if args.json:
+        print(json.dumps({"space": sp_name, "actions": actions_done, "validation": val}, indent=2))
+        return 0
     print(f"Updated {sp_name}: " + "; ".join(actions_done))
+    for ln in format_validation_lines(val):
+        print(ln)
     return 0
 
 
@@ -1867,7 +1959,7 @@ def build_destination_payload(
     return {"map": "Map", "region": dest}
 
 
-def cmd_move(args: argparse.Namespace, base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_move(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
     piece_ids = split_csv_args(args.piece_ids)
     if not piece_ids:
         print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
@@ -1880,11 +1972,53 @@ def cmd_move(args: argparse.Namespace, base_url: str, _viewer: str, _session: di
     )
     payload: Dict[str, Any] = {"pieceIds": piece_ids, "actor": actor, **dest_payload}
 
+    # Snapshot board before moving so we can emit post-hoc rule validation on Map moves
+    pre_state: Optional[dict] = None
+    dest_space: Optional[str] = None
+    dest_sea: Optional[str] = None
+    map_json: Optional[dict] = None
+    if not args.deck and dest_payload.get("map") == "Map" and actor in POWERS:
+        try:
+            map_json = load_map_json()
+            sp_idx, sea_idx = build_space_lookup(map_json)
+            dest_space, dest_sea = resolve_space_name(dest_payload.get("region") or dest_payload.get("zone") or dest_raw, sp_idx, sea_idx)
+            if dest_space or dest_sea:
+                pre_state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map"})
+        except Exception:
+            pre_state = None
+
     resp = http_post_json(base_url, "/api/pieces/move", payload)
+
+    val: Optional[dict] = None
+    if pre_state and map_json and (dest_space or dest_sea):
+        try:
+            pre_map = (pre_state.get("maps") or {}).get("Map") or {}
+            gp = pre_state.get("globalProperties") or {}
+            sl_active = str(gp.get("SLeague") or "no").strip().lower() not in ("", "no", "false", "0", "none")
+            rt = load_runtime(sp, session) if (sp and session) else None
+            val = validate_move_posthoc(
+                pre_map,
+                map_json,
+                actor,
+                piece_ids,
+                dest_space=dest_space,
+                dest_sea=dest_sea,
+                sl_active=sl_active,
+                runtime=rt,
+            )
+        except Exception:
+            val = None
+
     if args.json:
-        print(json.dumps(resp, indent=2))
+        out_json = dict(resp)
+        if val is not None:
+            out_json["validation"] = val
+        print(json.dumps(out_json, indent=2))
     else:
         print(f"Moved {len(piece_ids)} piece(s) -> {dest_raw} (logSeq=#{resp.get('logSeq', '?')})")
+        if val is not None:
+            for ln in format_validation_lines(val):
+                print(ln)
     return 0
 
 
@@ -2561,7 +2695,7 @@ def cmd_play(args: argparse.Namespace, base_url: str, viewer: str, session: dict
     return 0
 
 
-def cmd_adjust(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
+def cmd_adjust(args: argparse.Namespace, base_url: str, viewer: str, session: dict, sp: Optional[str]) -> int:
     actor = normalize_power(args.actor) or args.actor
     power = normalize_power(args.power) if args.power else (actor if actor in MAJOR_POWERS else (viewer if viewer in MAJOR_POWERS else None))
     if not power:
@@ -2582,6 +2716,8 @@ def cmd_adjust(args: argparse.Namespace, base_url: str, viewer: str, _session: d
 
     state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Map,Land/Naval Units"})
     live_map = (state.get("maps") or {}).get("Map") or {}
+    gp = state.get("globalProperties") or {}
+    sl_active = str(gp.get("SLeague") or "no").strip().lower() not in ("", "no", "false", "0", "none")
     pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
     decoded, sea_pieces = decode_spaces(live_map, map_json)
 
@@ -2615,20 +2751,33 @@ def cmd_adjust(args: argparse.Namespace, base_url: str, viewer: str, _session: d
         commands_by_id=commands_by_id,
     )
 
+    rt = load_runtime(sp, session) if (sp and session) else None
+    val = validate_build_posthoc(
+        decoded[sp_name] if sp_name else None,
+        power,
+        plan["kind"],
+        delta,
+        diplo=DiplomacyState.from_map(live_map),
+        runtime=rt,
+        sl_active=sl_active,
+    )
+
     if args.dry_run:
         if args.json:
-            print(json.dumps(plan, indent=2))
+            print(json.dumps({**plan, "validation": val}, indent=2))
             return 0
         loc_lbl = sp_name or sea_name
         print(f"[DRY-RUN] Adjust {power} {plan['kind']} at {loc_lbl} (delta={delta:+d}):")
         print(f"  Remove: {plan['removed'] or '(none)'}")
         print(f"  Add:    {plan['added'] or '(none)'}")
         print(f"  Batch:  {len(plan['actions'])} step(s)")
+        for ln in format_validation_lines(val):
+            print(ln)
         return 0
 
     resp = http_post_json(base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
     if args.json:
-        print(json.dumps({"plan": plan, "response": resp}, indent=2))
+        print(json.dumps({"plan": plan, "response": resp, "validation": val}, indent=2))
         return 0
     loc_lbl = sp_name or sea_name
     tot_s = f" ({plan['currentTotal']} -> {plan['targetTotal']})" if "currentTotal" in plan else ""
@@ -2636,6 +2785,8 @@ def cmd_adjust(args: argparse.Namespace, base_url: str, viewer: str, _session: d
         f"Adjusted {power} {plan['kind']} at {loc_lbl} ({delta:+d}){tot_s}: "
         f"removed={len(plan['removed'])}, added={len(plan['added'])} (logSeq=#{resp.get('logSeq', '?')})"
     )
+    for ln in format_validation_lines(val):
+        print(ln)
     return 0
 
 
@@ -2977,6 +3128,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sit.add_argument("--log-limit", type=int, default=200, help="Max recent log lines to print (default: 200)")
     p_sit.add_argument("--brief-hand", action="store_true", help="Omit verbatim card text in hand section")
     p_sit.add_argument("--compact", action="store_true", help="Compact mode for fast reaction wakeups (brief hand, <=12 log lines without advancing cursor, omits forces)")
+    p_sit.add_argument("--turn-start", action="store_true", help="Also append VP audit, active debaters, discards/removed cards, and New World summary in 1 call")
     p_sit.add_argument("--no-advance", action="store_true", help="Do not advance per-viewer log cursor")
     p_sit.set_defaults(func=cmd_sitrep)
 
