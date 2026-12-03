@@ -14,6 +14,7 @@ from .http import (
     http_request_status,
     parse_dice_results,
     post_act_silent,
+    roll_vassal_dice,
 )
 from .runtime import (
     CANONICAL_POWERS,
@@ -125,6 +126,7 @@ __all__ = [
     "http_post_json",
     "auto_checkpoint_save",
     "parse_dice_results",
+    "roll_vassal_dice",
     "post_act_silent",
     "fetch_hand_counts",
     # runtime

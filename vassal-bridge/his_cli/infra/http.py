@@ -148,6 +148,51 @@ def parse_dice_results(new_log_lines: List[str]) -> List[int]:
     return dice
 
 
+def roll_vassal_dice(
+    base_url: str,
+    count: Optional[int] = None,
+    *,
+    actor: Optional[str] = None,
+    label: Optional[str] = None,
+    button: Optional[str] = None,
+    timeout: float = 25.0,
+) -> Dict[str, Any]:
+    """
+    Roll native VASSAL dice via `POST /api/dice/roll` and parse rolled dice from `newLogLines`.
+
+    Pass either `count` (`1..50` d6, defaults to `1` when neither `count` nor `button` is given)
+    or a non-prompt `button` name, plus optional `actor` and `label` (omitted when empty/None).
+    Returns the bridge response dict augmented with `"dice": List[int]` and `"newLogLines": List[str]`.
+    """
+    if button is not None and count is not None:
+        raise ValueError("Pass either 'count' or 'button', not both.")
+    payload: Dict[str, Any] = {}
+    if actor:
+        payload["actor"] = actor
+    if button is not None:
+        clean_btn = str(button).strip()
+        if not clean_btn:
+            raise ValueError("Dice button name cannot be empty.")
+        payload["button"] = clean_btn
+    else:
+        n = 1 if count is None else count
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1 or n > 50:
+            raise ValueError(f"Dice count must be an integer between 1 and 50 (got {n!r}).")
+        payload["count"] = n
+    if label:
+        payload["label"] = label
+
+    resp = http_post_json(base_url, "/api/dice/roll", payload, timeout=timeout)
+    if resp.get("ok") is False:
+        raise BridgeHttpError(200, resp, str(resp.get("error") or "Dice roll failed"))
+    lines = list(resp.get("newLogLines") or [])
+    return {
+        **resp,
+        "dice": parse_dice_results(lines),
+        "newLogLines": lines,
+    }
+
+
 def post_act_silent(base_url: str, actor: str, msg: str) -> None:
     """Post an `[ACT]`-prefixed silent narration line to VASSAL chat best-effort."""
     try:

@@ -46,6 +46,7 @@ from .data import (
     card_meta_index,
     debater_bonus_map,
     decode_spaces,
+    get_space_lookup,
     infer_piece_owner,
     is_leader_piece,
     is_naval_piece,
@@ -82,6 +83,8 @@ from .diplomacy import (
 )
 from .movement import (
     _select_counters_or_split,
+    _select_land_formation,
+    _select_naval_formation,
     compute_battle_react_facts,
     compute_move_reactors,
     compute_reach,
@@ -191,6 +194,7 @@ __all__ = [
     "card_meta_index",
     "debater_bonus_map",
     "build_space_lookup",
+    "get_space_lookup",
     "resolve_space_name",
     "sea_zone_move_payload",
     "piece_display_name",
@@ -233,6 +237,8 @@ __all__ = [
     "compute_move_reactors",
     "compute_battle_react_facts",
     "_select_counters_or_split",
+    "_select_land_formation",
+    "_select_naval_formation",
     "plan_march",
     "plan_sail",
     "plan_deploy",

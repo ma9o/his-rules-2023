@@ -8,13 +8,17 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest import mock
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import board
+import bridge_common
 import his_cli.domain as domain
+import his_cli.infra as infra
+from his_cli.infra import BridgeHttpError, roll_vassal_dice
 from his_cli.domain.combat import (
     _collect_side_forces,
     _gather_naval_location,
@@ -35,8 +39,10 @@ from his_cli.domain.data import (
     _is_naval_or_naval_leader,
     _naval_piece_owner,
     _nearest_sea_zone,
+    build_space_lookup,
     card_meta_index,
     decode_spaces,
+    get_space_lookup,
     infer_piece_owner,
     is_schmalkaldic_active,
     load_cards_json,
@@ -48,6 +54,9 @@ from his_cli.domain.data import (
 )
 from his_cli.domain.diplomacy import DiplomacyState, format_leader_badge
 from his_cli.domain.movement import (
+    _select_land_formation,
+    _select_naval_formation,
+    compute_battle_react_facts,
     filter_spaces,
     find_shortest_land_path,
     parse_unit_spec,
@@ -876,6 +885,188 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertTrue(validate_track_posthoc("stpeters-cp", 4, 5, "Papacy")["ok"])
         self.assertFalse(validate_capture_key_posthoc(decoded, "Dijon", "France")["ok"])  # Dijon is not a key
         self.assertTrue(validate_unrest_posthoc(decoded, "Marseille", "France", clear=True)["ok"])
+
+    def test_no_bridge_common_imports_and_canonical_merc_in_domain(self) -> None:
+        domain_dir = os.path.join(_SCRIPT_DIR, "his_cli", "domain")
+        py_files = sorted(f for f in os.listdir(domain_dir) if f.endswith(".py"))
+        self.assertGreaterEqual(len(py_files), 8)
+        for fname in py_files:
+            path = os.path.join(domain_dir, fname)
+            with open(path, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertNotIn("bridge_common", src, f"{fname} still references bridge_common")
+            self.assertNotIn('"merc" in', src, f"{fname} still uses fuzzy '\"merc\" in'")
+            self.assertNotIn("'merc' in", src, f"{fname} still uses fuzzy \"'merc' in\"")
+
+        # Canonical "mercenary" kind works across battle facts and force summaries
+        milan = self.map_json["spaces"]["Milan"]
+        live_merc = {
+            "pieces": [
+                _piece("fr_2m", name="2 French mercenaries", basic="France 2", loc="Milan", x=milan["x"], y=milan["y"]),
+                _piece("hap_3r", name="4 Hapsburg regulars", basic="Hapsburg 4", loc="Milan", x=milan["x"], y=milan["y"]),
+            ]
+        }
+        facts = compute_battle_react_facts(live_merc, self.map_json, "France", dest="Milan")
+        self.assertTrue(facts["hasMercs"])
+        self.assertTrue(facts["hasHapsburgRegulars3"])
+
+        dec, seas = decode_spaces(live_merc, self.map_json)
+        diplo = DiplomacyState([], [])
+        pf = compute_power_forces(dec, seas, "France", diplo)
+        self.assertEqual(pf["armies"][0]["units"], {"merc": 2})
+        af = compute_all_forces(dec, seas, diplo)
+        self.assertEqual(af["France"]["armies"][0]["units"], {"m": 2})
+
+    def test_facade_export_parity_and_no_duplicates(self) -> None:
+        self.assertEqual(len(bridge_common.__all__), len(set(bridge_common.__all__)))
+        self.assertEqual(set(bridge_common.__all__), set(infra.__all__) | {"ALL_POWERS"})
+        self.assertEqual(bridge_common.ALL_POWERS, infra.MAJOR_POWERS)
+        for sym in infra.__all__:
+            self.assertIs(getattr(bridge_common, sym), getattr(infra, sym))
+        self.assertTrue(bridge_common._is_barrier_expired({"expiresAt": 10.0}, 20.0))
+        self.assertIs(bridge_common.roll_vassal_dice, roll_vassal_dice)
+
+        self.assertEqual(len(board.__all__), len(set(board.__all__)))
+        self.assertEqual(set(board.__all__), set(domain.__all__))
+        for sym in domain.__all__:
+            self.assertIs(getattr(board, sym), getattr(domain, sym))
+        self.assertIs(board.get_space_lookup, get_space_lookup)
+
+    def test_roll_vassal_dice_payload_and_parsing(self) -> None:
+        with mock.patch("his_cli.infra.http.http_post_json") as m_post:
+            m_post.return_value = {
+                "ok": True,
+                "buttonsTriggered": ["3d6"],
+                "newLogLines": ["** France rolls 3 d6: 6, 5, 1"],
+                "logSeq": 42,
+            }
+            res = roll_vassal_dice("http://127.0.0.1:18421", 3, actor="France", label="Field Battle")
+            m_post.assert_called_once_with(
+                "http://127.0.0.1:18421",
+                "/api/dice/roll",
+                {"actor": "France", "count": 3, "label": "Field Battle"},
+                timeout=25.0,
+            )
+            self.assertEqual(res["dice"], [6, 5, 1])
+            self.assertEqual(res["newLogLines"], ["** France rolls 3 d6: 6, 5, 1"])
+            self.assertEqual(res["logSeq"], 42)
+
+            m_post.reset_mock()
+            m_post.return_value = {"ok": True, "newLogLines": ["** GM rolls 1 d6: 4"]}
+            res_default = roll_vassal_dice("http://127.0.0.1:18421", label="")
+            m_post.assert_called_once_with("http://127.0.0.1:18421", "/api/dice/roll", {"count": 1}, timeout=25.0)
+            self.assertEqual(res_default["dice"], [4])
+
+            m_post.reset_mock()
+            m_post.return_value = {"ok": True, "newLogLines": ["** GM rolls 3 d6: 2, 3, 6"]}
+            res_btn = roll_vassal_dice("http://127.0.0.1:18421", button="3d6", actor="GM")
+            m_post.assert_called_once_with(
+                "http://127.0.0.1:18421", "/api/dice/roll", {"actor": "GM", "button": "3d6"}, timeout=25.0
+            )
+            self.assertEqual(res_btn["dice"], [2, 3, 6])
+
+            m_post.return_value = {"ok": False, "error": "No DiceButtons"}
+            with self.assertRaises(BridgeHttpError):
+                roll_vassal_dice("http://127.0.0.1:18421", 2)
+
+        for bad_kwargs in (
+            {"count": 0},
+            {"count": 51},
+            {"count": True},
+            {"count": 2, "button": "2d6"},
+            {"button": "   "},
+        ):
+            with self.assertRaises(ValueError):
+                roll_vassal_dice("http://127.0.0.1:18421", **bad_kwargs)
+
+    def test_get_space_lookup_caching_and_custom_dict_compat(self) -> None:
+        get_space_lookup.cache_clear()
+        sp1, sea1 = get_space_lookup()
+        sp2, sea2 = get_space_lookup()
+        self.assertIs(sp1, sp2)
+        self.assertIs(sea1, sea2)
+        self.assertGreaterEqual(get_space_lookup.cache_info().hits, 1)
+
+        # Backwards-compatible build_space_lookup hits cache for None / load_map_json()
+        sp_none, sea_none = build_space_lookup()
+        sp_canon, sea_canon = build_space_lookup(load_map_json())
+        self.assertIs(sp_none, sp1)
+        self.assertIs(sea_none, sea1)
+        self.assertIs(sp_canon, sp1)
+        self.assertIs(sea_canon, sea1)
+
+        # Custom/mock dicts compute fresh without polluting or reading the lru_cache
+        custom_map = {
+            "spaces": {"Avalon": {"vassalRegion": "Avalon Keep"}},
+            "seaZones": {"Silver Sea": {"vassalZone": "Silver Sea Zone"}},
+        }
+        sp_cust, sea_cust = build_space_lookup(custom_map)
+        self.assertIsNot(sp_cust, sp1)
+        self.assertEqual(sp_cust, {"avalon": "Avalon", "avalon keep": "Avalon"})
+        self.assertEqual(sea_cust, {"silver sea": "Silver Sea", "silver sea zone": "Silver Sea"})
+
+    def test_shared_movement_formation_helpers(self) -> None:
+        paris = self.map_json["spaces"]["Paris"]
+        mars = self.map_json["spaces"]["Marseille"]
+        gulf = self.map_json["seaZones"]["Gulf of Lyon"]
+        live_map = {
+            "pieces": [
+                _piece("hex_par", name="N", loc="Paris", x=paris["x"], y=paris["y"], props={"Status": "4"}),
+                _piece("fr_4reg", name="4 French regulars", basic="France 4", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_2merc", name="2 French mercenaries", basic="France 2", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_1cav", name="1 French cavalry", basic="France 1", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_ldr", name="Francis I", basic="Francis I", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_sq1", name="1 French Squadron", basic="French Squadron", loc="Marseille", x=mars["x"], y=mars["y"], props={"ShipType": "French Squadron"}),
+                _piece("ott_cor1", name="1 Ottoman Corsair", basic="Ottoman Corsair", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"], props={"ShipType": "Ottoman Corsair"}),
+                _piece("ott_sq1", name="1 Ottoman Squadron", basic="Ottoman Squadron", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"], props={"ShipType": "Ottoman Squadron"}),
+                _piece("ott_barb", name="Barbarossa", basic="Barbarossa", zone="Gulf of Lyon", loc="Gulf of Lyon", x=gulf["x"], y=gulf["y"]),
+            ]
+        }
+        pool = [
+            _piece("pool_2r_a", name="2 French regulars", basic="France 2"),
+            _piece("pool_2r_b", name="2 French regulars", basic="France 2"),
+        ]
+        decoded, sea_pieces = decode_spaces(live_map, self.map_json)
+
+        # Land formation: regular split + merc + cavalry + deduplicated leader -> command cap 8
+        land_form = _select_land_formation(
+            decoded["Paris"], pool, "France",
+            unit_spec="2reg,2merc,1cav", leader_names=["Francis I", "Francis"], actor="France",
+        )
+        self.assertEqual(land_form["movingCounts"], {"regular": 2, "mercenary": 2, "cavalry": 1})
+        self.assertEqual(land_form["movingTotal"], 5)
+        self.assertEqual(land_form["leaders"], ["Francis I"])
+        self.assertEqual(land_form["commandCap"], 8)
+        self.assertTrue(any(a.get("op") == "move" and a.get("map") == "Land/Naval Units" for a in land_form["preActions"]))
+
+        # No leader -> command cap 4, default_all selects all units + army leaders
+        land_no_ldr = _select_land_formation(decoded["Paris"], pool, "France", unit_spec="2reg")
+        self.assertEqual(land_no_ldr["commandCap"], 4)
+        land_default_all = _select_land_formation(decoded["Paris"], pool, "France", default_all=True, army_leaders_only=True)
+        self.assertEqual(land_default_all["movingTotal"], 7)
+        self.assertEqual(land_default_all["leaders"], ["Francis I"])
+
+        with self.assertRaises(ValueError):
+            _select_land_formation(decoded["Paris"], pool, "France")
+        with self.assertRaises(ValueError):
+            _select_land_formation(decoded["Paris"], pool, "France", unit_spec="1sq")
+
+        # Naval formation: squadrons, corsairs, and naval leader battle rating
+        nav_sea = _select_naval_formation(
+            decoded, sea_pieces, "Ottoman", "Gulf of Lyon", True, {"Ottoman"},
+            unit_spec="1sq,1cor", leader_names=["Barbarossa"],
+        )
+        self.assertEqual(nav_sea["movingCounts"], {"squadron": 1, "corsair": 1})
+        self.assertEqual(nav_sea["movingTotal"], 2)
+        self.assertEqual(nav_sea["leaders"], ["Barbarossa"])
+        self.assertEqual(nav_sea["battleRating"], 2)
+
+        nav_port = _select_naval_formation(
+            decoded, sea_pieces, "France", "Marseille", False, {"France"},
+            count=1, unit_type="squadron", default_all_leaders=False, ships_when_leaders_only=False,
+        )
+        self.assertEqual(nav_port["movingCounts"], {"squadron": 1})
+        self.assertEqual(nav_port["leaders"], [])
 
 
 if __name__ == "__main__":

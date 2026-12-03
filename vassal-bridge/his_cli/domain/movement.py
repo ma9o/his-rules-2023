@@ -8,13 +8,14 @@ from __future__ import annotations
 
 from collections import Counter, deque
 import re
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from bridge_common import MAJOR_POWERS, norm_key, normalize_power
+from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
 
 from .data import (
     LAND_UNIT_KINDS,
     MINOR_POWERS,
+    NAVAL_UNIT_KINDS,
     POWERS,
     UNIT_SPEC_TOKEN_RE,
     _LEADER_OWNERS_NORM,
@@ -704,7 +705,7 @@ def compute_battle_react_facts(
     for sp_name in spaces_to_check:
         sp = decoded[sp_name]
         for u in sp["landUnits"]:
-            if "merc" in u["kind"]:
+            if u["kind"] == "mercenary":
                 has_mercs = True
             if u["owner"] == "Hapsburgs" and "regular" in u["kind"]:
                 haps_regs += int(u["count"])
@@ -782,6 +783,261 @@ def _select_counters_or_split(
     return [x["id"] for x in move_pick], pre_actions, notes
 
 
+def _resolve_move_endpoints(
+    live_map: dict,
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    allow_sea: bool = False,
+    require_known_power: bool = False,
+    check_identical: bool = True,
+    actor: Optional[str] = None,
+    origin_err: str = "Unknown origin space '{0}'.",
+    dest_err: str = "Unknown destination space '{0}'.",
+    identical_err: str = "Origin and destination spaces are identical.",
+) -> Tuple[str, str, Dict[str, dict], Dict[str, List[dict]], DiplomacyState, Dict[str, str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    canon_p = normalize_power(power)
+    if not canon_p or (require_known_power and canon_p not in POWERS):
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, sea_idx = build_space_lookup(map_json)
+    idx_sea = sea_idx if allow_sea else None
+    src_sp, src_sea = resolve_space_name(origin, sp_idx, idx_sea)
+    dst_sp, dst_sea = resolve_space_name(dest, sp_idx, idx_sea)
+    if not src_sp and not src_sea:
+        raise ValueError(origin_err.format(origin))
+    if not dst_sp and not dst_sea:
+        raise ValueError(dest_err.format(dest))
+    if check_identical and (src_sp or src_sea) == (dst_sp or dst_sea):
+        raise ValueError(identical_err)
+    return canon_p, eff_actor, decoded, sea_pieces, diplo, sp_idx, src_sp, src_sea, dst_sp, dst_sea
+
+
+def _naval_target_spec(decoded: Dict[str, dict], map_json: dict, dst_sp: Optional[str], dst_sea: Optional[str]) -> dict:
+    if dst_sp:
+        return {"map": "Map", "region": decoded[dst_sp]["vassalRegion"]}
+    return sea_zone_move_payload(dst_sea or "", map_json)
+
+
+def _build_move_actions(
+    move_ids: List[str],
+    target_spec: dict,
+    actor: str,
+    pre_actions: Optional[List[dict]] = None,
+) -> List[dict]:
+    moves = [{"op": "move", "pieceId": pid, **target_spec, "actor": actor} for pid in move_ids]
+    return list(pre_actions or []) + moves
+
+
+def _naval_route_issue(
+    decoded: Dict[str, dict],
+    sea_zones_meta: dict,
+    src_sp: Optional[str],
+    src_sea: Optional[str],
+    dst_sp: Optional[str],
+    dst_sea: Optional[str],
+) -> Optional[Tuple[str, str]]:
+    """Return `(code, message)` if `(src, dst)` is not a valid 1-step naval move, else None."""
+    if src_sp and dst_sea:
+        if dst_sea not in decoded[src_sp]["ports"]:
+            return ("port_sea", f"Port {src_sp} does not border sea zone {dst_sea} (borders: {decoded[src_sp]['ports']}).")
+        return None
+    if src_sea and dst_sp:
+        if src_sea not in decoded[dst_sp]["ports"]:
+            return ("sea_port", f"Sea zone {src_sea} does not border port {dst_sp} (borders: {decoded[dst_sp]['ports']}).")
+        return None
+    if src_sea and dst_sea:
+        adj_seas = list((sea_zones_meta.get(src_sea) or {}).get("adjacent") or [])
+        if dst_sea not in adj_seas:
+            return (
+                "sea_sea",
+                f"Sea zones {src_sea} and {dst_sea} are NOT directly adjacent! ({src_sea} borders: {', '.join(adj_seas)}).",
+            )
+        return None
+    return ("port_port", "Naval units cannot sail directly port-to-port without moving through a sea zone.")
+
+
+def _has_med_only_naval(chosen_ships: List[dict], leader_names: List[str]) -> bool:
+    return any(s.get("owner") in ("Genoa", "Venice") for s in chosen_ships) or any(
+        norm_key(n) in ("andrea doria", "doria") for n in leader_names
+    )
+
+
+def _select_leaders(
+    avail_leaders: List[dict],
+    power: str,
+    loc_label: str,
+    *,
+    leader_names: Optional[List[str]] = None,
+    select_all_when_empty: bool = False,
+    leader_label: str = "Leader",
+    auto_predicate: Optional[Callable[[dict], bool]] = None,
+) -> List[dict]:
+    """Resolve explicit leader names (deduplicated) or auto-select available leaders."""
+    chosen: List[dict] = []
+    seen_ids: Set[str] = set()
+    if leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            match = next((l for l in avail_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not match:
+                raise ValueError(f"{leader_label} '{req}' owned by {power} not found in {loc_label}.")
+            if match["id"] not in seen_ids:
+                seen_ids.add(match["id"])
+                chosen.append(match)
+    elif select_all_when_empty:
+        chosen = [l for l in avail_leaders if auto_predicate is None or auto_predicate(l)]
+    return chosen
+
+
+def _select_land_formation(
+    src_sp: dict,
+    pool_pieces: List[dict],
+    power: str,
+    *,
+    src_name: Optional[str] = None,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    actor: Optional[str] = None,
+    default_all: bool = False,
+    army_leaders_only: bool = False,
+    naval_kind_error: Optional[Callable[[str], str]] = None,
+    missing_spec_error: Optional[str] = None,
+    leader_label: str = "Leader",
+) -> Dict[str, Any]:
+    """Select land unit counters (with automatic pool splitting) and leaders from `src_sp`."""
+    eff_actor = actor or power
+    loc_label = src_name or src_sp["name"]
+    own_units = [u for u in src_sp["landUnits"] if u["owner"] == power]
+    own_leaders = [
+        l for l in src_sp["leaders"]
+        if l.get("owner") == power and (not army_leaders_only or get_leader_rating(l["name"])["type"] == "army")
+    ]
+    chosen_leaders = _select_leaders(
+        own_leaders, power, loc_label,
+        leader_names=leader_names,
+        select_all_when_empty=(move_all or (default_all and not unit_spec)),
+        leader_label=leader_label,
+        auto_predicate=None if army_leaders_only else (lambda l: get_leader_rating(l["name"])["type"] == "army"),
+    )
+
+    move_ids: List[str] = []
+    pre_actions: List[dict] = []
+    split_notes: List[str] = []
+    moving_counts: Dict[str, int] = {}
+
+    if unit_spec:
+        for kind, cnt in parse_unit_spec(unit_spec).items():
+            if kind not in LAND_UNIT_KINDS:
+                raise ValueError(naval_kind_error(kind) if naval_kind_error else f"Cannot move naval unit kind '{kind}' on land.")
+            ids, pre, snotes = _select_counters_or_split(own_units, pool_pieces, power, kind, cnt, src_sp["vassalRegion"], eff_actor)
+            move_ids.extend(ids)
+            pre_actions.extend(pre)
+            split_notes.extend(snotes)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    elif move_all or default_all:
+        for u in own_units:
+            move_ids.append(u["id"])
+            k = normalize_unit_kind(u["kind"]) or "regular"
+            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
+    elif not chosen_leaders:
+        raise ValueError(missing_spec_error or "Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.")
+
+    move_ids.extend(l["id"] for l in chosen_leaders)
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    return {
+        "ownUnits": own_units,
+        "chosenLeaders": chosen_leaders,
+        "leaders": leader_name_list,
+        "moveIds": move_ids,
+        "preActions": pre_actions,
+        "splitNotes": split_notes,
+        "movingCounts": moving_counts,
+        "movingTotal": sum(moving_counts.values()),
+        "commandCap": formation_command_cap(leader_name_list),
+    }
+
+
+def _select_naval_formation(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    power: str,
+    loc_name: str,
+    is_sea: bool,
+    owner_set: Set[str],
+    *,
+    unit_spec: Optional[str] = None,
+    count: Optional[int] = None,
+    unit_type: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    default_all_leaders: bool = True,
+    ships_when_leaders_only: bool = True,
+    land_kind_error: Optional[Callable[[str], str]] = None,
+    loc_label: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Gather and select naval ships (`unit_spec`, `count`/`unit_type`, or all) and naval leaders."""
+    err_loc = loc_label or loc_name
+    avail_ships, avail_leaders = _gather_naval_location(decoded, sea_pieces, loc_name, is_sea, owner_set)
+    chosen_leaders = _select_leaders(
+        avail_leaders, power, err_loc,
+        leader_names=leader_names,
+        select_all_when_empty=(move_all or (default_all_leaders and not unit_spec)),
+        leader_label="Naval leader",
+    )
+
+    chosen_ships: List[dict] = []
+    moving_counts: Dict[str, int] = {}
+    if unit_spec:
+        rem = list(avail_ships)
+        for kind, cnt in parse_unit_spec(unit_spec).items():
+            if kind not in NAVAL_UNIT_KINDS:
+                raise ValueError(land_kind_error(kind) if land_kind_error else f"Cannot move land unit kind '{kind}' by sea.")
+            matching = [s for s in rem if s["kind"] == kind]
+            if cnt > len(matching):
+                raise ValueError(f"Requested {cnt} {power} {kind}(s) in {err_loc}, only {len(matching)} available.")
+            picked = matching[:cnt]
+            picked_ids = {s["id"] for s in picked}
+            rem = [s for s in rem if s["id"] not in picked_ids]
+            chosen_ships.extend(picked)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    elif count is not None or unit_type is not None:
+        want_kind = normalize_unit_kind(unit_type) if unit_type else None
+        filtered = [s for s in avail_ships if (not want_kind or normalize_unit_kind(s["kind"]) == want_kind)]
+        if move_all and count is None:
+            chosen_ships = list(filtered)
+        elif count is not None:
+            if count > len(filtered):
+                raise ValueError(f"Requested {count} {power} {want_kind or 'naval unit'}(s) in {err_loc}, only {len(filtered)} available.")
+            chosen_ships = filtered[:count]
+        elif not leader_names:
+            chosen_ships = list(filtered)
+        for s in chosen_ships:
+            moving_counts[s["kind"]] = moving_counts.get(s["kind"], 0) + 1
+    elif move_all or ships_when_leaders_only or not leader_names:
+        chosen_ships = list(avail_ships)
+        for s in chosen_ships:
+            moving_counts[s["kind"]] = moving_counts.get(s["kind"], 0) + 1
+
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    return {
+        "availShips": avail_ships,
+        "chosenShips": chosen_ships,
+        "chosenLeaders": chosen_leaders,
+        "leaders": leader_name_list,
+        "moveIds": [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders],
+        "movingCounts": moving_counts,
+        "movingTotal": len(chosen_ships),
+        "battleRating": max((int(l["battle"]) for l in chosen_leaders), default=0),
+    }
+
+
 def plan_march(
     live_map: dict,
     pool_pieces: List[dict],
@@ -801,81 +1057,30 @@ def plan_march(
     Checks adjacency (road=1 CP, pass=2 CP), formation command cap, Rule 13.4 fort bounce,
     Rule 15.3 breaking an active siege, Rule 21.6 pre-SL restrictions, and solo-leader auto-capture.
     """
-    canon_p = normalize_power(power)
-    if not canon_p:
-        raise ValueError(f"Unknown power '{power}'.")
-    eff_actor = actor or canon_p
-
-    decoded, _ = decode_spaces(live_map, map_json)
-    diplo = DiplomacyState.from_map(live_map)
-    sp_idx, _ = build_space_lookup(map_json)
-    src, _ = resolve_space_name(origin, sp_idx)
-    dst, _ = resolve_space_name(dest, sp_idx)
-    if not src:
-        raise ValueError(f"Unknown origin space '{origin}'.")
-    if not dst:
-        raise ValueError(f"Unknown destination space '{dest}'.")
-    if src == dst:
-        raise ValueError("Origin and destination spaces are identical.")
-
+    canon_p, eff_actor, decoded, _, diplo, _, src, _, dst, _ = _resolve_move_endpoints(
+        live_map, map_json, power, origin, dest, actor=actor
+    )
+    assert src is not None and dst is not None
     src_sp = decoded[src]
     dst_sp = decoded[dst]
     if dst in src_sp["roads"]:
-        edge_type = "road"
-        cp_cost = 1
+        edge_type, cp_cost = "road", 1
     elif dst in src_sp["passes"]:
-        edge_type = "pass"
-        cp_cost = 2
+        edge_type, cp_cost = "pass", 2
     else:
         raise ValueError(f"{src} and {dst} are not adjacent by road or pass (check `./his path {src} {dst}`).")
 
-    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
-    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p]
-
-    chosen_leaders: List[dict] = []
-    if move_all and not leader_names:
-        chosen_leaders = [l for l in own_leaders if get_leader_rating(l["name"])["type"] == "army"]
-    elif leader_names:
-        for req in leader_names:
-            rk = norm_key(req)
-            match = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-            if not match:
-                raise ValueError(f"Leader '{req}' owned by {canon_p} not found in {src}.")
-            if match["id"] not in {x["id"] for x in chosen_leaders}:
-                chosen_leaders.append(match)
-
-    move_ids: List[str] = []
-    pre_actions: List[dict] = []
-    notes: List[str] = []
-    moving_counts: Dict[str, int] = {}
-
-    if move_all and not unit_spec:
-        for u in own_units:
-            move_ids.append(u["id"])
-            k = normalize_unit_kind(u["kind"]) or "regular"
-            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
-    elif unit_spec:
-        spec = parse_unit_spec(unit_spec)
-        for kind, cnt in spec.items():
-            if kind not in LAND_UNIT_KINDS:
-                raise ValueError(f"Cannot march naval unit kind '{kind}'; use `./his sail`.")
-            ids, pre, split_notes = _select_counters_or_split(
-                own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor
-            )
-            move_ids.extend(ids)
-            pre_actions.extend(pre)
-            notes.extend(split_notes)
-            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
-    elif not chosen_leaders:
-        raise ValueError("Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.")
-
-    for l in chosen_leaders:
-        move_ids.append(l["id"])
-
-    moving_total = sum(moving_counts.values())
-    leader_name_list = [l["name"] for l in chosen_leaders]
-    cap = formation_command_cap(leader_name_list)
-
+    form = _select_land_formation(
+        src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
+        move_all=move_all, actor=eff_actor,
+        naval_kind_error=lambda k: f"Cannot march naval unit kind '{k}'; use `./his sail`.",
+        missing_spec_error="Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.",
+    )
+    own_units, chosen_leaders = form["ownUnits"], form["chosenLeaders"]
+    moving_counts, moving_total, leader_name_list, cap = (
+        form["movingCounts"], form["movingTotal"], form["leaders"], form["commandCap"]
+    )
+    notes: List[str] = list(form["splitNotes"])
     warnings: List[str] = []
     blockers: List[str] = []
 
@@ -888,8 +1093,7 @@ def plan_march(
         warnings.append(msg)
 
     src_enemies = sum(u["count"] for u in src_sp["landUnits"] if u["owner"] != canon_p and not diplo.are_allied(canon_p, u["owner"]))
-    src_own_total = sum(u["count"] for u in own_units)
-    leaving_own = src_own_total - moving_total
+    leaving_own = sum(u["count"] for u in own_units) - moving_total
     if src_sp["fortified"] and src_sp["controller"] != canon_p and not diplo.are_allied(canon_p, src_sp["controller"]):
         if (src_enemies > 0 and leaving_own <= src_enemies) or (src_enemies == 0 and leaving_own == 0):
             warnings.append(
@@ -959,11 +1163,6 @@ def plan_march(
         else:
             outcome = "unfortified_capture"
 
-    move_actions = [
-        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
-        for pid in move_ids
-    ]
-
     return {
         "power": canon_p,
         "origin": src,
@@ -982,7 +1181,9 @@ def plan_march(
         "warnings": warnings,
         "blockers": blockers,
         "notes": notes,
-        "actions": pre_actions + move_actions,
+        "actions": _build_move_actions(
+            form["moveIds"], {"map": "Map", "region": dst_sp["vassalRegion"]}, eff_actor, form["preActions"]
+        ),
     }
 
 
@@ -1003,117 +1204,44 @@ def plan_sail(
     Validate and plan a 1-step naval move (Port <-> Sea Zone or Sea Zone <-> Adjacent Sea Zone).
     Catches HIS non-adjacent sea pairs (Ionian<->Tyrrhenian, Barbary Coast<->Atlantic, Black Sea<->Aegean).
     """
-    canon_p = normalize_power(power)
-    if not canon_p:
-        raise ValueError(f"Unknown power '{power}'.")
-    eff_actor = actor or canon_p
+    canon_p, eff_actor, decoded, sea_pieces, diplo, _, src_sp, src_sea, dst_sp, dst_sea = _resolve_move_endpoints(
+        live_map, map_json, power, origin, dest,
+        allow_sea=True, check_identical=False, actor=actor,
+        origin_err="Unknown naval origin '{0}'.", dest_err="Unknown naval destination '{0}'.",
+    )
+    route_err = _naval_route_issue(decoded, map_json.get("seaZones") or {}, src_sp, src_sea, dst_sp, dst_sea)
+    if route_err:
+        raise ValueError(route_err[1])
 
-    decoded, sea_pieces = decode_spaces(live_map, map_json)
-    sp_idx, sea_idx = build_space_lookup(map_json)
-    src_sp, src_sea = resolve_space_name(origin, sp_idx, sea_idx)
-    dst_sp, dst_sea = resolve_space_name(dest, sp_idx, sea_idx)
-    if not src_sp and not src_sea:
-        raise ValueError(f"Unknown naval origin '{origin}'.")
-    if not dst_sp and not dst_sea:
-        raise ValueError(f"Unknown naval destination '{dest}'.")
-
-    sea_zones_meta = map_json.get("seaZones") or {}
-    if src_sp and dst_sea:
-        if dst_sea not in decoded[src_sp]["ports"]:
-            raise ValueError(f"Port {src_sp} does not border sea zone {dst_sea} (borders: {decoded[src_sp]['ports']}).")
-    elif src_sea and dst_sp:
-        if src_sea not in decoded[dst_sp]["ports"]:
-            raise ValueError(f"Sea zone {src_sea} does not border port {dst_sp} (borders: {decoded[dst_sp]['ports']}).")
-    elif src_sea and dst_sea:
-        adj_seas = list((sea_zones_meta.get(src_sea) or {}).get("adjacent") or [])
-        if dst_sea not in adj_seas:
-            raise ValueError(
-                f"Sea zones {src_sea} and {dst_sea} are NOT directly adjacent! "
-                f"({src_sea} borders: {', '.join(adj_seas)})."
-            )
-    else:
-        raise ValueError("Naval units cannot sail directly port-to-port without moving through a sea zone.")
-
-    avail_ships: List[dict] = []
-    avail_leaders: List[dict] = []
-    if src_sp:
-        for n in decoded[src_sp]["navalUnits"]:
-            if n["owner"] == canon_p:
-                lbl = str(n.get("label") or n.get("name") or "")
-                n_kind = "corsair" if "corsair" in lbl.lower() else "squadron"
-                avail_ships.append({"id": n["id"], "owner": n["owner"], "kind": n_kind, "name": lbl})
-        for l in decoded[src_sp]["leaders"]:
-            if l.get("owner") == canon_p and get_leader_rating(l["name"])["type"] == "naval":
-                avail_leaders.append(l)
-    else:
-        assert src_sea is not None
-        for p in sea_pieces.get(src_sea) or []:
-            disp = piece_display_name(p)
-            low = disp.lower()
-            if is_leader_piece(p):
-                lname, lowner = _resolve_leader_owner(p, disp)
-                if lowner == canon_p and get_leader_rating(lname)["type"] == "naval":
-                    avail_leaders.append({"id": p["id"], "name": lname, "owner": lowner})
-            elif is_naval_piece(p):
-                pname = infer_piece_owner(p)
-                if pname == canon_p:
-                    kind = "corsair" if "corsair" in low else "squadron"
-                    avail_ships.append({"id": p["id"], "owner": pname, "kind": kind, "name": disp})
-
-    want_kind = normalize_unit_kind(unit_type) if unit_type else None
-    filtered_ships = [s for s in avail_ships if (not want_kind or normalize_unit_kind(s["kind"]) == want_kind)]
-
-    chosen_ships: List[dict] = []
-    if move_all and count is None:
-        chosen_ships = list(filtered_ships)
-    elif count is not None:
-        if count > len(filtered_ships):
-            raise ValueError(f"Requested {count} {canon_p} {want_kind or 'naval unit'}(s) in {origin}, only {len(filtered_ships)} available.")
-        chosen_ships = filtered_ships[:count]
-    elif not leader_names:
-        chosen_ships = list(filtered_ships)
-
-    chosen_leaders: List[dict] = []
-    if move_all and not leader_names:
-        chosen_leaders = list(avail_leaders)
-    elif leader_names:
-        for req in leader_names:
-            rk = norm_key(req)
-            m = next((l for l in avail_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-            if not m:
-                raise ValueError(f"Naval leader '{req}' owned by {canon_p} not found in {origin}.")
-            chosen_leaders.append(m)
-
+    src_canon = src_sp or src_sea
+    assert src_canon is not None
+    form = _select_naval_formation(
+        decoded, sea_pieces, canon_p, src_canon, bool(src_sea), {canon_p},
+        count=count, unit_type=unit_type, leader_names=leader_names, move_all=move_all,
+        default_all_leaders=False, ships_when_leaders_only=False, loc_label=origin,
+    )
+    chosen_ships, chosen_leaders = form["chosenShips"], form["chosenLeaders"]
     if not chosen_ships and not chosen_leaders:
         raise ValueError(f"No matching {canon_p} naval units/leaders found in {origin}.")
 
     warnings: List[str] = []
-    diplo = DiplomacyState.from_map(live_map)
-    if dst_sea == "Atlantic Ocean":
-        if any(norm_key(l["name"]) in ("andrea doria", "doria") for l in chosen_leaders):
-            warnings.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!")
+    if dst_sea == "Atlantic Ocean" and _has_med_only_naval(chosen_ships, form["leaders"]):
+        warnings.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!")
     if dst_sp:
         ctrl = decoded[dst_sp]["controller"]
         if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
             warnings.append(f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!")
 
-    move_ids = [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders]
-    if dst_sp:
-        target_spec = {"map": "Map", "region": decoded[dst_sp]["vassalRegion"]}
-    else:
-        assert dst_sea is not None
-        target_spec = sea_zone_move_payload(dst_sea, map_json)
-
-    actions = [{"op": "move", "pieceId": pid, "actor": eff_actor, **target_spec} for pid in move_ids]
+    target_spec = _naval_target_spec(decoded, map_json, dst_sp, dst_sea)
     return {
         "power": canon_p,
-        "origin": src_sp or src_sea,
+        "origin": src_canon,
         "dest": dst_sp or dst_sea,
         "shipsMoved": len(chosen_ships),
         "shipKinds": dict(Counter(s["kind"] for s in chosen_ships)),
-        "leadersMoved": [l["name"] for l in chosen_leaders],
+        "leadersMoved": form["leaders"],
         "warnings": warnings,
-        "actions": actions,
+        "actions": _build_move_actions(form["moveIds"], target_spec, eff_actor),
     }
 
 
@@ -1138,72 +1266,21 @@ def plan_deploy(
     or Rule 19.3 Winter Return to Home (`winter=True`), with auto counter-splitting
     and full post-hoc rule validation.
     """
-    canon_p = normalize_power(power)
-    if not canon_p or canon_p not in POWERS:
-        raise ValueError(f"Unknown power '{power}'.")
-    eff_actor = actor or canon_p
-
-    decoded, sea_pieces = decode_spaces(live_map, map_json)
-    diplo = DiplomacyState.from_map(live_map)
+    canon_p, eff_actor, decoded, sea_pieces, diplo, _, src, _, dst, _ = _resolve_move_endpoints(
+        live_map, map_json, power, origin, dest, require_known_power=True, actor=actor
+    )
+    assert src is not None and dst is not None
     eff_sl = is_schmalkaldic_active(diplo=diplo) if sl_active is None else bool(sl_active)
-    sp_idx, _ = build_space_lookup(map_json)
-    src, _ = resolve_space_name(origin, sp_idx)
-    dst, _ = resolve_space_name(dest, sp_idx)
-    if not src:
-        raise ValueError(f"Unknown origin space '{origin}'.")
-    if not dst:
-        raise ValueError(f"Unknown destination space '{dest}'.")
-    if src == dst:
-        raise ValueError("Origin and destination spaces are identical.")
-
-    src_sp = decoded[src]
-    dst_sp = decoded[dst]
-    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
-    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p]
-
-    chosen_leaders: List[dict] = []
-    if move_all and not leader_names:
-        chosen_leaders = [l for l in own_leaders if get_leader_rating(l["name"])["type"] == "army"]
-    elif leader_names:
-        for req in leader_names:
-            rk = norm_key(req)
-            match = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-            if not match:
-                raise ValueError(f"Leader '{req}' owned by {canon_p} not found in {src}.")
-            if match["id"] not in {x["id"] for x in chosen_leaders}:
-                chosen_leaders.append(match)
-
-    pre_actions: List[dict] = []
-    move_ids: List[str] = []
-    split_notes: List[str] = []
-    moving_counts: Dict[str, int] = {}
-
-    if move_all and not unit_spec:
-        for u in own_units:
-            move_ids.append(u["id"])
-            k = normalize_unit_kind(u["kind"]) or "regular"
-            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
-    elif unit_spec:
-        spec = parse_unit_spec(unit_spec)
-        for kind, cnt in spec.items():
-            if kind not in LAND_UNIT_KINDS:
-                raise ValueError(f"Cannot land-deploy naval unit kind '{kind}'; use `./his sail`.")
-            ids, pre, snotes = _select_counters_or_split(
-                own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor
-            )
-            move_ids.extend(ids)
-            pre_actions.extend(pre)
-            split_notes.extend(snotes)
-            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
-    elif not chosen_leaders:
-        raise ValueError("Specify `--all`, `--units <e.g. 2reg,3cav>`, and/or `--leaders <Name>`.")
-
-    for l in chosen_leaders:
-        move_ids.append(l["id"])
-
-    moving_total = sum(moving_counts.values())
-    leader_name_list = [l["name"] for l in chosen_leaders]
-    cap = formation_command_cap(leader_name_list)
+    src_sp, dst_sp = decoded[src], decoded[dst]
+    form = _select_land_formation(
+        src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
+        move_all=move_all, actor=eff_actor,
+        naval_kind_error=lambda k: f"Cannot land-deploy naval unit kind '{k}'; use `./his sail`.",
+        missing_spec_error="Specify `--all`, `--units <e.g. 2reg,3cav>`, and/or `--leaders <Name>`.",
+    )
+    moving_counts, moving_total, leader_name_list, cap, split_notes = (
+        form["movingCounts"], form["movingTotal"], form["leaders"], form["commandCap"], form["splitNotes"]
+    )
 
     violations: List[str] = []
     warnings: List[str] = []
@@ -1289,10 +1366,6 @@ def plan_deploy(
         if not violations:
             notes.append(f"Rule 19.3 Winter return -> fortified {dst} ({dst_existing + moving_total} total)")
 
-    move_actions = [
-        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
-        for pid in move_ids
-    ]
     return {
         "mode": "winter" if winter else "spring",
         "power": canon_p,
@@ -1306,7 +1379,9 @@ def plan_deploy(
         "commandCap": cap,
         "splitNotes": split_notes,
         "validation": make_validation(violations, warnings, notes),
-        "actions": pre_actions + move_actions,
+        "actions": _build_move_actions(
+            form["moveIds"], {"map": "Map", "region": dst_sp["vassalRegion"]}, eff_actor, form["preActions"]
+        ),
     }
 
 
@@ -1430,31 +1505,20 @@ def plan_intercept_or_avoid(
     2d6 target (`9 - battleRating - mod`), and atomic move actions (using open-water
     coordinates for sea zone destinations).
     """
-    canon_p = normalize_power(power)
-    if not canon_p or canon_p not in POWERS:
-        raise ValueError(f"Unknown power '{power}'.")
-    eff_actor = actor or canon_p
-
-    decoded, sea_pieces = decode_spaces(live_map, map_json)
-    diplo = DiplomacyState.from_map(live_map)
-    sp_idx, sea_idx = build_space_lookup(map_json)
-    src_sp, src_sea = resolve_space_name(origin, sp_idx, sea_idx)
-    dst_sp, dst_sea = resolve_space_name(dest, sp_idx, sea_idx)
-    if not src_sp and not src_sea:
-        raise ValueError(f"Unknown origin space or sea zone '{origin}'.")
-    if not dst_sp and not dst_sea:
-        raise ValueError(f"Unknown destination space or sea zone '{dest}'.")
+    canon_p, eff_actor, decoded, sea_pieces, diplo, sp_idx, src_sp, src_sea, dst_sp, dst_sea = _resolve_move_endpoints(
+        live_map, map_json, power, origin, dest,
+        allow_sea=True, require_known_power=True, actor=actor,
+        origin_err="Unknown origin space or sea zone '{0}'.",
+        dest_err="Unknown destination space or sea zone '{0}'.",
+    )
     src_canon = src_sp or src_sea
     dst_canon = dst_sp or dst_sea
     assert src_canon is not None and dst_canon is not None
-    if src_canon == dst_canon:
-        raise ValueError("Origin and destination are identical.")
 
     # Naval branch when either endpoint is a sea zone (or explicit naval unit_spec)
     is_naval = bool(src_sea or dst_sea)
     if not is_naval and unit_spec:
-        spec_peek = parse_unit_spec(unit_spec)
-        if any(k in ("squadron", "corsair") for k in spec_peek):
+        if any(k in NAVAL_UNIT_KINDS for k in parse_unit_spec(unit_spec)):
             raise ValueError("Naval units cannot intercept/avoid directly port-to-port; one endpoint must be a sea zone.")
 
     violations: List[str] = []
@@ -1462,67 +1526,25 @@ def plan_intercept_or_avoid(
     notes: List[str] = []
 
     if is_naval:
-        sea_zones_meta = map_json.get("seaZones") or {}
-        if src_sp and dst_sea:
-            adjacent_ok = dst_sea in decoded[src_sp]["ports"]
-        elif src_sea and dst_sp:
-            adjacent_ok = src_sea in decoded[dst_sp]["ports"]
-        elif src_sea and dst_sea:
-            adjacent_ok = dst_sea in ((sea_zones_meta.get(src_sea) or {}).get("adjacent") or [])
-        else:
-            adjacent_ok = False
-
+        adjacent_ok = _naval_route_issue(decoded, map_json.get("seaZones") or {}, src_sp, src_sea, dst_sp, dst_sea) is None
         own_set = {canon_p} | {mp for mp in MINOR_POWERS if diplo.major_controller(mp) == canon_p}
-        avail_ships, avail_leaders = _gather_naval_location(decoded, sea_pieces, src_canon, bool(src_sea), own_set)
-
-        chosen_leaders: List[dict] = []
-        if leader_names:
-            for req in leader_names:
-                rk = norm_key(req)
-                m = next((l for l in avail_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-                if not m:
-                    raise ValueError(f"Naval leader '{req}' owned by {canon_p} not found in {src_canon}.")
-                if m["id"] not in {x["id"] for x in chosen_leaders}:
-                    chosen_leaders.append(m)
-        elif move_all or not unit_spec:
-            chosen_leaders = list(avail_leaders)
-
-        chosen_ships: List[dict] = []
-        moving_counts: Dict[str, int] = {}
-        if unit_spec:
-            spec = parse_unit_spec(unit_spec)
-            rem = list(avail_ships)
-            for kind, cnt in spec.items():
-                if kind not in ("squadron", "corsair"):
-                    raise ValueError(f"Cannot naval-{mode} with land unit kind '{kind}'.")
-                matching = [s for s in rem if s["kind"] == kind]
-                if cnt > len(matching):
-                    raise ValueError(f"Requested {cnt} {canon_p} {kind}(s) in {src_canon}, only {len(matching)} available.")
-                picked = matching[:cnt]
-                picked_ids = {s["id"] for s in picked}
-                rem = [s for s in rem if s["id"] not in picked_ids]
-                chosen_ships.extend(picked)
-                moving_counts[kind] = moving_counts.get(kind, 0) + cnt
-        else:
-            chosen_ships = list(avail_ships)
-            for s in chosen_ships:
-                moving_counts[s["kind"]] = moving_counts.get(s["kind"], 0) + 1
-
-        move_ids = [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders]
-        moving_total = len(chosen_ships)
-        leader_name_list = [l["name"] for l in chosen_leaders]
-        best_battle = max((int(l["battle"]) for l in chosen_leaders), default=0)
+        form = _select_naval_formation(
+            decoded, sea_pieces, canon_p, src_canon, bool(src_sea), own_set,
+            unit_spec=unit_spec, leader_names=leader_names, move_all=move_all,
+            default_all_leaders=True, ships_when_leaders_only=True,
+            land_kind_error=lambda k: f"Cannot naval-{mode} with land unit kind '{k}'.",
+        )
+        chosen_ships, moving_counts, moving_total, leader_name_list, best_battle = (
+            form["chosenShips"], form["movingCounts"], form["movingTotal"], form["leaders"], form["battleRating"]
+        )
         needed_2d6 = 9 - best_battle - int(mod)
 
         if not adjacent_ok:
             violations.append(f"Rule 16.1: {src_canon} and {dst_canon} are not adjacent naval locations.")
         if moving_total == 0:
             violations.append(f"Rule 16.1: No {canon_p} naval units selected in {src_canon} to {mode}.")
-        if dst_sea == "Atlantic Ocean":
-            if any(s["owner"] in ("Genoa", "Venice") for s in chosen_ships) or any(
-                norm_key(n) in ("andrea doria", "doria") for n in leader_name_list
-            ):
-                violations.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean.")
+        if dst_sea == "Atlantic Ocean" and _has_med_only_naval(chosen_ships, leader_name_list):
+            violations.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean.")
 
         enemies = diplo.enemies_of(canon_p)
         enemy_owners = set(enemies) | {mp for mp in MINOR_POWERS if diplo.major_controller(mp) in enemies}
@@ -1543,9 +1565,9 @@ def plan_intercept_or_avoid(
         else:
             if src_sp:
                 violations.append(f"Rule 16.1 Step 5: Naval units in port {src_sp} may not attempt Avoid Battle (sea zones only).")
-            if moving_total < len(avail_ships):
+            if moving_total < len(form["availShips"]):
                 violations.append(
-                    f"Rule 16.1 Step 5: All {len(avail_ships)} {canon_p} naval units in {src_canon} must Avoid Battle together (selected {moving_total})."
+                    f"Rule 16.1 Step 5: All {len(form['availShips'])} {canon_p} naval units in {src_canon} must Avoid Battle together (selected {moving_total})."
                 )
             if dst_sp:
                 ctrl = decoded[dst_sp]["controller"]
@@ -1564,74 +1586,30 @@ def plan_intercept_or_avoid(
                     f"Rule 16.1 naval avoid battle: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} naval battle rating; Professional Rowers +/-2)"
                 )
 
-        target_spec = {"map": "Map", "region": decoded[dst_sp]["vassalRegion"]} if dst_sp else sea_zone_move_payload(dst_sea or "", map_json)
-        move_actions = [{"op": "move", "pieceId": pid, "actor": eff_actor, **target_spec} for pid in move_ids]
+        target_spec = _naval_target_spec(decoded, map_json, dst_sp, dst_sea)
         return {
-            "mode": mode,
-            "modeKind": "naval",
-            "power": canon_p,
-            "origin": src_canon,
-            "dest": dst_canon,
-            "movingCounts": moving_counts,
-            "movingTotal": moving_total,
-            "leaders": leader_name_list,
-            "battleRating": best_battle,
-            "mod": int(mod),
-            "needed2d6": needed_2d6,
-            "commandCap": None,
+            "mode": mode, "modeKind": "naval", "power": canon_p, "origin": src_canon, "dest": dst_canon,
+            "movingCounts": moving_counts, "movingTotal": moving_total, "leaders": leader_name_list,
+            "battleRating": best_battle, "mod": int(mod), "needed2d6": needed_2d6, "commandCap": None,
             "validation": make_validation(violations, warnings, notes),
-            "actions": move_actions,
+            "actions": _build_move_actions(form["moveIds"], target_spec, eff_actor),
         }
 
     # Land branch (Rule 13.2 / 13.3)
     assert src_sp is not None and dst_sp is not None
-    src_obj = decoded[src_sp]
-    dst_obj = decoded[dst_sp]
-    is_road = dst_sp in src_obj["roads"]
-    is_pass = dst_sp in src_obj["passes"]
+    src_obj, dst_obj = decoded[src_sp], decoded[dst_sp]
+    is_road, is_pass = dst_sp in src_obj["roads"], dst_sp in src_obj["passes"]
 
-    own_units = [u for u in src_obj["landUnits"] if u["owner"] == canon_p]
-    own_leaders = [l for l in src_obj["leaders"] if l.get("owner") == canon_p and get_leader_rating(l["name"])["type"] == "army"]
-
-    chosen_leaders = []
-    if leader_names:
-        for req in leader_names:
-            rk = norm_key(req)
-            m = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-            if not m:
-                raise ValueError(f"Army leader '{req}' owned by {canon_p} not found in {src_sp}.")
-            if m["id"] not in {x["id"] for x in chosen_leaders}:
-                chosen_leaders.append(m)
-    elif move_all or not unit_spec:
-        chosen_leaders = list(own_leaders)
-
-    pre_actions: List[dict] = []
-    move_ids = []
-    moving_counts = {}
-    if unit_spec:
-        spec = parse_unit_spec(unit_spec)
-        for kind, cnt in spec.items():
-            if kind not in LAND_UNIT_KINDS:
-                raise ValueError(f"Cannot {mode} with naval unit kind '{kind}'.")
-            ids, pre, _ = _select_counters_or_split(own_units, pool_pieces, canon_p, kind, cnt, src_obj["vassalRegion"], eff_actor)
-            move_ids.extend(ids)
-            pre_actions.extend(pre)
-            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
-    else:
-        for u in own_units:
-            move_ids.append(u["id"])
-            k = normalize_unit_kind(u["kind"]) or "regular"
-            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
-
-    for l in chosen_leaders:
-        move_ids.append(l["id"])
-
-    moving_total = sum(moving_counts.values())
-    leader_name_list = [l["name"] for l in chosen_leaders]
+    form = _select_land_formation(
+        src_obj, pool_pieces, canon_p, src_name=src_sp, unit_spec=unit_spec, leader_names=leader_names,
+        move_all=move_all, actor=eff_actor, default_all=True, army_leaders_only=True,
+        naval_kind_error=lambda k: f"Cannot {mode} with naval unit kind '{k}'.", leader_label="Army leader",
+    )
+    moving_counts, moving_total, leader_name_list, cap = (
+        form["movingCounts"], form["movingTotal"], form["leaders"], form["commandCap"]
+    )
     best_battle = max((int(get_leader_rating(n)["battle"]) for n in leader_name_list), default=0)
-    cap = formation_command_cap(leader_name_list)
     needed_2d6 = 9 - best_battle - int(mod)
-
     allies = diplo.allies_of(canon_p)
 
     if mode == "intercept":
@@ -1662,25 +1640,14 @@ def plan_intercept_or_avoid(
         if not violations:
             notes.append(f"Rule 13.3 avoid battle: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
 
-    move_actions = [
-        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_obj["vassalRegion"], "actor": eff_actor}
-        for pid in move_ids
-    ]
     return {
-        "mode": mode,
-        "modeKind": "land",
-        "power": canon_p,
-        "origin": src_sp,
-        "dest": dst_sp,
-        "movingCounts": moving_counts,
-        "movingTotal": moving_total,
-        "leaders": leader_name_list,
-        "battleRating": best_battle,
-        "mod": int(mod),
-        "needed2d6": needed_2d6,
-        "commandCap": cap,
+        "mode": mode, "modeKind": "land", "power": canon_p, "origin": src_sp, "dest": dst_sp,
+        "movingCounts": moving_counts, "movingTotal": moving_total, "leaders": leader_name_list,
+        "battleRating": best_battle, "mod": int(mod), "needed2d6": needed_2d6, "commandCap": cap,
         "validation": make_validation(violations, warnings, notes),
-        "actions": pre_actions + move_actions,
+        "actions": _build_move_actions(
+            form["moveIds"], {"map": "Map", "region": dst_obj["vassalRegion"]}, eff_actor, form["preActions"]
+        ),
     }
 
 
@@ -1704,108 +1671,63 @@ def plan_retreat(
     Supports counter splitting for land units, open-water sea-zone payloads for naval retreats,
     and full legality checks (unrest, enemy occupation, attacker_origin, pre-SL Electorate, leader capture).
     """
-    canon_p = normalize_power(power)
-    if not canon_p or canon_p not in POWERS:
-        raise ValueError(f"Unknown power '{power}'.")
-    eff_actor = actor or canon_p
-
-    decoded, sea_pieces = decode_spaces(live_map, map_json)
-    diplo = DiplomacyState.from_map(live_map)
+    canon_p, eff_actor, decoded, sea_pieces, diplo, sp_idx, src_sp, src_sea, dst_sp, dst_sea = _resolve_move_endpoints(
+        live_map, map_json, power, origin, dest,
+        allow_sea=True, require_known_power=True, actor=actor,
+        origin_err="Unknown retreat origin '{0}'.",
+        dest_err="Unknown retreat destination '{0}'.",
+        identical_err="Retreat origin and destination are identical.",
+    )
     eff_sl = is_schmalkaldic_active(diplo=diplo) if sl_active is None else bool(sl_active)
-    sp_idx, sea_idx = build_space_lookup(map_json)
-    src_sp, src_sea = resolve_space_name(origin, sp_idx, sea_idx)
-    dst_sp, dst_sea = resolve_space_name(dest, sp_idx, sea_idx)
-    if not src_sp and not src_sea:
-        raise ValueError(f"Unknown retreat origin '{origin}'.")
-    if not dst_sp and not dst_sea:
-        raise ValueError(f"Unknown retreat destination '{dest}'.")
     src_canon = src_sp or src_sea
     dst_canon = dst_sp or dst_sea
     assert src_canon is not None and dst_canon is not None
-    if src_canon == dst_canon:
-        raise ValueError("Retreat origin and destination are identical.")
 
     is_naval = bool(src_sea or dst_sea)
     if not is_naval and unit_spec:
-        spec_peek = parse_unit_spec(unit_spec)
-        if any(k in ("squadron", "corsair") for k in spec_peek):
+        if any(k in NAVAL_UNIT_KINDS for k in parse_unit_spec(unit_spec)):
             raise ValueError("Naval units in port retreat to an adjacent sea zone, not a land space.")
 
     violations: List[str] = []
     warnings: List[str] = []
     notes: List[str] = []
-    pre_actions: List[dict] = []
-    split_notes: List[str] = []
-    move_ids: List[str] = []
-    moving_counts: Dict[str, int] = {}
-    chosen_leaders: List[dict] = []
 
     if is_naval:
         own_set = {canon_p} | {mp for mp in MINOR_POWERS if diplo.major_controller(mp) == canon_p}
-        avail_ships, avail_leaders = _gather_naval_location(decoded, sea_pieces, src_canon, bool(src_sea), own_set)
-
-        if leader_names:
-            for req in leader_names:
-                rk = norm_key(req)
-                m = next((l for l in avail_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-                if not m:
-                    raise ValueError(f"Naval leader '{req}' owned by {canon_p} not found in {src_canon}.")
-                if m["id"] not in {x["id"] for x in chosen_leaders}:
-                    chosen_leaders.append(m)
-        elif move_all or not unit_spec:
-            chosen_leaders = list(avail_leaders)
-
-        chosen_ships: List[dict] = []
-        if unit_spec:
-            spec = parse_unit_spec(unit_spec)
-            rem = list(avail_ships)
-            for kind, cnt in spec.items():
-                if kind not in ("squadron", "corsair"):
-                    raise ValueError(f"Cannot naval-retreat land unit kind '{kind}'.")
-                matching = [s for s in rem if s["kind"] == kind]
-                if cnt > len(matching):
-                    raise ValueError(f"Requested {cnt} {canon_p} {kind}(s) in {src_canon}, only {len(matching)} available.")
-                picked = matching[:cnt]
-                picked_ids = {s["id"] for s in picked}
-                rem = [s for s in rem if s["id"] not in picked_ids]
-                chosen_ships.extend(picked)
-                moving_counts[kind] = moving_counts.get(kind, 0) + cnt
-        else:
-            chosen_ships = list(avail_ships)
-            for s in chosen_ships:
-                moving_counts[s["kind"]] = moving_counts.get(s["kind"], 0) + 1
-
-        move_ids = [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders]
-        moving_total = len(chosen_ships)
-        leader_name_list = [l["name"] for l in chosen_leaders]
-
+        form = _select_naval_formation(
+            decoded, sea_pieces, canon_p, src_canon, bool(src_sea), own_set,
+            unit_spec=unit_spec, leader_names=leader_names, move_all=move_all,
+            default_all_leaders=True, ships_when_leaders_only=True,
+            land_kind_error=lambda k: f"Cannot naval-retreat land unit kind '{k}'.",
+        )
+        chosen_ships, moving_counts, moving_total, leader_name_list = (
+            form["chosenShips"], form["movingCounts"], form["movingTotal"], form["leaders"]
+        )
         if moving_total == 0 and not leader_name_list:
             raise ValueError(f"No {canon_p} naval units or naval leaders found in {src_canon}.")
 
-        has_med_only = any(s["owner"] in ("Genoa", "Venice") for s in chosen_ships) or any(
-            norm_key(n) in ("andrea doria", "doria") for n in leader_name_list
-        )
+        has_med_only = _has_med_only_naval(chosen_ships, leader_name_list)
         legal_dests = _legal_naval_retreats(
             decoded, sea_pieces, map_json, diplo, canon_p, src_canon, bool(src_sp), has_med_only_unit=has_med_only
         )
-        sea_zones_meta = map_json.get("seaZones") or {}
         enemies = diplo.enemies_of(canon_p)
         enemy_owners = set(enemies) | {mp for mp in MINOR_POWERS if diplo.major_controller(mp) in enemies}
 
-        if src_sp and dst_sea:
-            if dst_sea not in decoded[src_sp]["ports"]:
+        route_err = _naval_route_issue(decoded, map_json.get("seaZones") or {}, src_sp, src_sea, dst_sp, dst_sea)
+        if route_err:
+            code, _ = route_err
+            if code == "port_sea":
                 violations.append(f"Rule 16.2: Port {src_sp} does not border sea zone {dst_sea}.")
-        elif src_sea and dst_sp:
-            if src_sea not in decoded[dst_sp]["ports"]:
+            elif code == "sea_port":
                 violations.append(f"Rule 16.2: Sea zone {src_sea} does not border port {dst_sp}.")
+            elif code == "sea_sea":
+                violations.append(f"Rule 16.2: Sea zone {dst_sea} is not adjacent to {src_sea}.")
+            else:
+                violations.append("Rule 16.2: Naval retreat must move port<->sea zone or sea zone<->adjacent sea zone.")
+        if src_sea and dst_sp:
             ctrl = decoded[dst_sp]["controller"]
             if ctrl != canon_p and diplo.major_controller(ctrl) != canon_p:
                 violations.append(f"Rule 16.2: Naval retreat port {dst_sp} must be controlled by {canon_p} (currently {ctrl}).")
-        elif src_sea and dst_sea:
-            if dst_sea not in ((sea_zones_meta.get(src_sea) or {}).get("adjacent") or []):
-                violations.append(f"Rule 16.2: Sea zone {dst_sea} is not adjacent to {src_sea}.")
-        else:
-            violations.append("Rule 16.2: Naval retreat must move port<->sea zone or sea zone<->adjacent sea zone.")
 
         dst_enemies, _ = _gather_naval_location(decoded, sea_pieces, dst_canon, bool(dst_sea), enemy_owners)
         if dst_enemies:
@@ -1820,62 +1742,26 @@ def plan_retreat(
         if not violations:
             notes.append(f"Rule 16.2 naval retreat: {src_canon} -> {dst_canon} ({moving_total} ship(s))")
 
-        target_spec = {"map": "Map", "region": decoded[dst_sp]["vassalRegion"]} if dst_sp else sea_zone_move_payload(dst_sea or "", map_json)
-        move_actions = [{"op": "move", "pieceId": pid, "actor": eff_actor, **target_spec} for pid in move_ids]
+        target_spec = _naval_target_spec(decoded, map_json, dst_sp, dst_sea)
         return {
-            "mode": "naval",
-            "power": canon_p,
-            "origin": src_canon,
-            "dest": dst_canon,
-            "movingTotal": moving_total,
-            "movingCounts": moving_counts,
-            "leaders": leader_name_list,
-            "splitNotes": split_notes,
-            "actions": move_actions,
+            "mode": "naval", "power": canon_p, "origin": src_canon, "dest": dst_canon,
+            "movingTotal": moving_total, "movingCounts": moving_counts, "leaders": leader_name_list,
+            "splitNotes": [],
+            "actions": _build_move_actions(form["moveIds"], target_spec, eff_actor),
             "validation": make_validation(violations, warnings, notes),
         }
 
     # Land Retreat (Rule 14.1)
     assert src_sp is not None and dst_sp is not None
-    src_obj = decoded[src_sp]
-    dst_obj = decoded[dst_sp]
+    src_obj, dst_obj = decoded[src_sp], decoded[dst_sp]
     allies = diplo.allies_of(canon_p)
 
-    own_units = [u for u in src_obj["landUnits"] if u["owner"] == canon_p]
-    own_leaders = [l for l in src_obj["leaders"] if l.get("owner") == canon_p and get_leader_rating(l["name"])["type"] == "army"]
-
-    if leader_names:
-        for req in leader_names:
-            rk = norm_key(req)
-            m = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
-            if not m:
-                raise ValueError(f"Army leader '{req}' owned by {canon_p} not found in {src_sp}.")
-            if m["id"] not in {x["id"] for x in chosen_leaders}:
-                chosen_leaders.append(m)
-    elif move_all or not unit_spec:
-        chosen_leaders = list(own_leaders)
-
-    if unit_spec:
-        spec = parse_unit_spec(unit_spec)
-        for kind, cnt in spec.items():
-            if kind not in LAND_UNIT_KINDS:
-                raise ValueError(f"Cannot land-retreat naval unit kind '{kind}'.")
-            ids, pre, snotes = _select_counters_or_split(own_units, pool_pieces, canon_p, kind, cnt, src_obj["vassalRegion"], eff_actor)
-            move_ids.extend(ids)
-            pre_actions.extend(pre)
-            split_notes.extend(snotes)
-            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
-    else:
-        for u in own_units:
-            move_ids.append(u["id"])
-            k = normalize_unit_kind(u["kind"]) or "regular"
-            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
-
-    for l in chosen_leaders:
-        move_ids.append(l["id"])
-
-    moving_total = sum(moving_counts.values())
-    leader_name_list = [l["name"] for l in chosen_leaders]
+    form = _select_land_formation(
+        src_obj, pool_pieces, canon_p, src_name=src_sp, unit_spec=unit_spec, leader_names=leader_names,
+        move_all=move_all, actor=eff_actor, default_all=True, army_leaders_only=True,
+        naval_kind_error=lambda k: f"Cannot land-retreat naval unit kind '{k}'.", leader_label="Army leader",
+    )
+    moving_counts, moving_total, leader_name_list = form["movingCounts"], form["movingTotal"], form["leaders"]
     if moving_total == 0 and not leader_name_list:
         raise ValueError(f"No {canon_p} land units or army leaders found in {src_sp}.")
 
@@ -1918,19 +1804,12 @@ def plan_retreat(
     if not violations:
         notes.append(f"Rule 14.1 land retreat: {src_sp} -> {dst_sp} ({moving_total} unit(s))")
 
-    move_actions = [
-        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_obj["vassalRegion"], "actor": eff_actor}
-        for pid in move_ids
-    ]
     return {
-        "mode": "land",
-        "power": canon_p,
-        "origin": src_sp,
-        "dest": dst_sp,
-        "movingTotal": moving_total,
-        "movingCounts": moving_counts,
-        "leaders": leader_name_list,
-        "splitNotes": split_notes,
-        "actions": pre_actions + move_actions,
+        "mode": "land", "power": canon_p, "origin": src_sp, "dest": dst_sp,
+        "movingTotal": moving_total, "movingCounts": moving_counts, "leaders": leader_name_list,
+        "splitNotes": form["splitNotes"],
+        "actions": _build_move_actions(
+            form["moveIds"], {"map": "Map", "region": dst_obj["vassalRegion"]}, eff_actor, form["preActions"]
+        ),
         "validation": make_validation(violations, warnings, notes),
     }

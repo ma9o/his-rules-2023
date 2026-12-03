@@ -10,7 +10,7 @@ from collections import Counter
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from bridge_common import MAJOR_POWERS, norm_key, normalize_power
+from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
 
 from .data import (
     POWERS,

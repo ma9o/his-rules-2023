@@ -18,7 +18,7 @@ _BRIDGE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 if _BRIDGE_DIR not in sys.path:
     sys.path.insert(0, _BRIDGE_DIR)
 
-from bridge_common import MAJOR_POWERS, norm_key, normalize_power, repo_root
+from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power, repo_root
 
 
 POWERS: Dict[str, dict] = {
@@ -297,8 +297,7 @@ def debater_bonus_map() -> Dict[str, dict]:
     return {norm_key(d["name"]): d for d in (tables.get("debaters") or []) if d.get("name")}
 
 
-def build_space_lookup(map_data: dict) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Return (norm_space_key -> canonical space name, norm_sea_key -> canonical sea name)."""
+def _compute_space_lookup(map_data: dict) -> Tuple[Dict[str, str], Dict[str, str]]:
     space_idx: Dict[str, str] = {}
     for sp_name, sp in (map_data.get("spaces") or {}).items():
         space_idx[norm_key(sp_name)] = sp_name
@@ -312,6 +311,19 @@ def build_space_lookup(map_data: dict) -> Tuple[Dict[str, str], Dict[str, str]]:
         if vz:
             sea_idx[norm_key(vz)] = sea_name
     return space_idx, sea_idx
+
+
+@functools.lru_cache(maxsize=1)
+def get_space_lookup() -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Return cached `(norm_space_key -> canonical space name, norm_sea_key -> canonical sea name)` over `load_map_json()`."""
+    return _compute_space_lookup(load_map_json())
+
+
+def build_space_lookup(map_data: Optional[dict] = None) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Return `(norm_space_key -> canonical space name, norm_sea_key -> canonical sea name)`."""
+    if map_data is None or map_data is load_map_json():
+        return get_space_lookup()
+    return _compute_space_lookup(map_data)
 
 
 def resolve_space_name(

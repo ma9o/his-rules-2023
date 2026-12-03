@@ -10,7 +10,7 @@ from collections import Counter
 import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from bridge_common import MAJOR_POWERS, norm_key, normalize_power
+from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
 
 from .data import (
     KEY_POWER_ZONES,
@@ -98,7 +98,7 @@ def compute_power_forces(
         if own_land or own_ldrs:
             by_kind: Dict[str, int] = {}
             for u in own_land:
-                k = "merc" if "merc" in u["kind"] else ("cav" if "cav" in u["kind"] else "reg")
+                k = "merc" if u["kind"] == "mercenary" else ("cav" if "cav" in u["kind"] else "reg")
                 label_k = f"{u['owner']} {k}" if u["owner"] != p else k
                 by_kind[label_k] = by_kind.get(label_k, 0) + int(u["count"])
             armies.append({
@@ -189,7 +189,7 @@ def compute_all_forces(
         for u in sp["landUnits"]:
             ow = u["owner"]
             _ensure_power(ow)
-            k = "m" if "merc" in u["kind"] else ("c" if "cav" in u["kind"] else "r")
+            k = "m" if u["kind"] == "mercenary" else ("c" if "cav" in u["kind"] else "r")
             land_by_owner.setdefault(ow, {})
             land_by_owner[ow][k] = land_by_owner[ow].get(k, 0) + int(u["count"])
 

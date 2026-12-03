@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Set, Tuple
 
-from bridge_common import norm_key, normalize_power
+from his_cli.infra import norm_key, normalize_power
 
 from .data import debater_bonus_map, piece_display_name, space_has_jesuit
 
