@@ -4931,11 +4931,14 @@ def validate_activate_minor_posthoc(
 
     diplo = DiplomacyState.from_map(live_map or {})
     if not deactivate:
-        if diplo.are_at_war(p, m):
-            violations.append(f"Rule 9.2 / 22.2: {p} cannot activate {m} while At War with {m}.")
         prev = diplo.major_controller(m)
+        direct_war = any({p, m} == set(wp) for wp in diplo._war_pairs)
         if prev != m and prev != p:
-            notes.append(f"Rule 22.2 transfer: cleared {m} alliance from {prev} -> {p}")
+            notes.append(f"Rule 22.2/22.4 transfer: cleared {m} alliance from {prev} -> {p} (ends inherited war)")
+            if direct_war:
+                notes.append(f"Rule 22.2 Step 5: cleared At War marker in '{reg}'")
+        elif direct_war:
+            violations.append(f"Rule 9.2 / 22.2: {p} cannot activate {m} while directly At War with {m}.")
         if m == "Hungary":
             notes.append("Rule 22.5: Verify Hungary/Bohemia activation trigger (Ottoman defeat of Hungary or Hapsburg natural ally).")
     else:
