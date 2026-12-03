@@ -1118,29 +1118,6 @@ def check_reactions(
 
     explicit_targets = [p for p in MAJOR_POWERS if p in explicit_targets]
 
-    if human_power and (human_power in explicit_targets or include_human):
-        if not dry_run:
-            try:
-                with runtime_lock(path):
-                    fresh_rt = load_runtime(path, session)
-                    if fresh_rt.get("activePower") == from_role:
-                        set_active_power(fresh_rt, None)
-                        save_runtime_atomic(path, fresh_rt)
-            except Exception:
-                pass
-        gm_target = panes.get("GM")
-        ctx_txt = " | ".join(board_context_bits)
-        summary_txt = clean_announce or prompt_note or clean_label
-        esc_msg = (
-            f"[REACT ESCALATION: {clean_label}] {from_role} triggers '{norm_trigger}': {summary_txt}"
-            + (f" ({ctx_txt})" if ctx_txt else "")
-            + f" — Human power {human_power} is directly involved (board targets: {', '.join(explicit_targets) or human_power})."
-        )
-        if gm_target:
-            deliver_tmux([("GM", gm_target, esc_msg)], enter_delay_sec=enter_delay, dry_run=dry_run, session_path=path)
-        print(f"[ESCALATED TO GM] Human power {human_power} is directly involved in '{clean_label}' — GM notified; hold for GM cue.")
-        return 0, ("dry_run" if dry_run else "escalated")
-
     eff_combat_sides: List[str] = []
     for tok in split_csv_args(combat_sides or []):
         r = normalize_role(tok)
@@ -1191,6 +1168,7 @@ def check_reactions(
                     and r in panes
                     and r != from_role
                     and r != "GM"
+                    and r != human_power
                     and r not in explicit_targets
                     and r not in secret_targets
                     and r not in impulse_passers
@@ -1202,38 +1180,103 @@ def check_reactions(
                 file=sys.stderr,
             )
 
-    all_targets = [p for p in MAJOR_POWERS if (p in explicit_targets or p in secret_targets) and p in panes]
-    explicit_ai = [p for p in explicit_targets if p in panes]
-    secret_ai = [p for p in secret_targets if p in panes]
+    all_targets = [p for p in MAJOR_POWERS if (p in explicit_targets or p in secret_targets) and p in panes and p != human_power]
+    explicit_ai = [p for p in explicit_targets if p in panes and p != human_power]
+    secret_ai = [p for p in secret_targets if p in panes and p != human_power]
+
+    ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
+    body_desc = clean_announce or prompt_note or clean_label
+    extra_q = f" {prompt_note}" if (clean_announce and prompt_note) else ""
+
+    def _build_deliveries(reply_owner_role: str) -> List[Tuple[str, str, str]]:
+        out: List[Tuple[str, str, str]] = []
+        reply_cmd = f"./his send --to {reply_owner_role}"
+        for role in all_targets:
+            if role in explicit_ai:
+                msg_txt = (
+                    f"[REACT from {from_role} | {clean_label}] {body_desc}{ctx_str}.{extra_q} "
+                    f"Reply via `{reply_cmd} \"[PASS]\"` or declare `[INTERCEPT]` / `[AVOID]` / `[WITHDRAW]` / `[RESPONSE]` / `[COMBAT CARD]`."
+                )
+            else:
+                pass_hint = (
+                    "`\"[PASS]\"` (or `\"[PASS IMPULSE]\"` to skip further routine checks this impulse)"
+                    if norm_trigger in IMPULSE_OPT_OUT_TRIGGERS
+                    else "`\"[PASS]\"`"
+                )
+                msg_txt = (
+                    f"[RESPONSE CHECK from {from_role} | {clean_label}] {body_desc}.{extra_q} "
+                    f"Do you play an applicable Response/Combat card? Reply via `{reply_cmd}` with {pass_hint} or `\"[RESPONSE] ...\"`."
+                )
+            out.append((role, panes[role], msg_txt))
+        return out
+
+    if human_power and (human_power in explicit_targets or include_human):
+        # Pause active-turn watchdog while GM & Human handle the escalation (preserve impulse ledger)
+        # AND run any parallel AI board/response gate owned by GM so active AI never wakes early.
+        if not dry_run:
+            try:
+                with runtime_lock(path):
+                    fresh_rt = load_runtime(path, session)
+                    if fresh_rt.get("activePower") == from_role:
+                        set_active_power(fresh_rt, None)
+                    if all_targets:
+                        open_barrier(
+                            fresh_rt,
+                            kind="react",
+                            owner="GM",
+                            label=clean_label,
+                            trigger=norm_trigger,
+                            explicit_targets=explicit_ai,
+                            secret_targets=secret_ai,
+                            mask_secret_passes=True,
+                            order=all_targets,
+                            timeout_sec=max(15.0, float(timeout)),
+                            interrupt_on_action=bool(interrupt_on_action),
+                        )
+                    save_runtime_atomic(path, fresh_rt)
+            except Exception:
+                pass
+
+        if all_targets:
+            ai_deliveries = _build_deliveries("GM")
+            deliver_tmux(
+                ai_deliveries,
+                enter_delay_sec=enter_delay,
+                dry_run=dry_run,
+                session_path=path,
+                quiet_roles=set(secret_ai),
+            )
+
+        gm_target = panes.get("GM")
+        ctx_txt = " | ".join(board_context_bits)
+        summary_txt = clean_announce or prompt_note or clean_label
+        if all_targets:
+            ai_status = (
+                f" Parallel AI gate opened (owned by GM; board AIs: {', '.join(explicit_ai) or 'none'} — "
+                f"GM will receive [REACT COMPLETE] automatically while {from_role} holds)."
+            )
+        elif board_only:
+            ai_status = ""
+        else:
+            ai_status = " AI responses: ALL CLEAR (0 eligible AI cards — only Human decision needed)."
+
+        esc_msg = (
+            f"[REACT ESCALATION: {clean_label}] {from_role} triggers '{norm_trigger}': {summary_txt}"
+            + (f" ({ctx_txt})" if ctx_txt else "")
+            + f" — Human power {human_power} is directly involved (board targets: {', '.join(explicit_targets) or human_power})."
+            + ai_status
+        )
+        if gm_target:
+            deliver_tmux([("GM", gm_target, esc_msg)], enter_delay_sec=enter_delay, dry_run=dry_run, session_path=path)
+        print(f"[ESCALATED TO GM] Human power {human_power} is directly involved in '{clean_label}' — GM notified; hold for GM cue.")
+        return 0, ("dry_run" if dry_run else "escalated")
 
     if not all_targets:
         print(f"[ALL CLEAR] '{clean_label}' ({norm_trigger}): 0 board targets and 0 eligible AI responses — proceed immediately!")
         return 0, ("dry_run" if dry_run else "all_clear")
 
     reply_owner = from_role if from_role in panes else "GM"
-    ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
-    body_desc = clean_announce or prompt_note or clean_label
-    extra_q = f" {prompt_note}" if (clean_announce and prompt_note) else ""
-
-    deliveries: List[Tuple[str, str, str]] = []
-    for role in all_targets:
-        reply_cmd = f"./his send --to {reply_owner}"
-        if role in explicit_ai:
-            msg_txt = (
-                f"[REACT from {from_role} | {clean_label}] {body_desc}{ctx_str}.{extra_q} "
-                f"Reply directly via `{reply_cmd} \"[PASS]\"` or declare `[INTERCEPT]` / `[AVOID]` / `[WITHDRAW]` / `[RESPONSE]` / `[COMBAT CARD]`."
-            )
-        else:
-            pass_hint = (
-                "`\"[PASS]\"` (or `\"[PASS IMPULSE]\"` to skip further routine checks this impulse)"
-                if norm_trigger in IMPULSE_OPT_OUT_TRIGGERS
-                else "`\"[PASS]\"`"
-            )
-            msg_txt = (
-                f"[RESPONSE CHECK from {from_role} | {clean_label}] {body_desc}.{extra_q} "
-                f"Do you play an applicable Response/Combat card? Reply via `{reply_cmd}` with {pass_hint} or `\"[RESPONSE] ...\"`."
-            )
-        deliveries.append((role, panes[role], msg_txt))
+    deliveries = _build_deliveries(reply_owner)
 
     if not dry_run:
         with runtime_lock(path):

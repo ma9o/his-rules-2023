@@ -11,6 +11,7 @@ from .context import (
     resolve_checkpoint_path,
     resolve_default_actor,
     resolve_viewer,
+    run_debater_turn_setup,
 )
 from .gm import execute_turn_deal, prepare_turn_deal_plan, register_gm_subcommands
 from .orchestration import (
@@ -43,5 +44,6 @@ __all__ = [
     "resolve_checkpoint_path",
     "resolve_default_actor",
     "resolve_viewer",
+    "run_debater_turn_setup",
     "wait_for_tuis",
 ]

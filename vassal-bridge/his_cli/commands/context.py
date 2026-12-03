@@ -9,12 +9,13 @@ import re
 import time
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from his_cli.domain import card_meta_index, plan_electorate_deploy
+from his_cli.domain import card_meta_index, load_tables_json, plan_electorate_deploy
 from his_cli.infra import (
     MAJOR_POWERS,
     diplomacy_remaining_seconds,
     find_live_barrier_by_kind,
     format_duration,
+    http_get_json,
     http_post_json,
     load_session,
     norm_key,
@@ -322,3 +323,57 @@ def match_hand_card(query: str, pieces: List[dict]) -> dict:
         names = ", ".join(info["title"] for info, _ in sub)
         raise ValueError(f"Ambiguous card query '{query}' — matches: {names}")
     raise ValueError(f"Card '{query}' not found in hand.")
+
+
+def run_debater_turn_setup(
+    base_url: str,
+    viewer: str,
+    target_turn: int,
+    *,
+    dry_run: bool = False,
+) -> dict:
+    """Uncommit all committed debaters on Religion and deploy Turn `target_turn` offboard debaters."""
+    rel_map = http_get_json(base_url, "/api/map", {"name": "Religion", "viewer": viewer, "includeCommands": "true"})
+    pc_state = http_get_json(base_url, "/api/state", {"viewer": viewer, "maps": "Power Cards"})
+    gp = pc_state.get("globalProperties") or {}
+    henry_divorced = str(gp.get("HenryDivorced") or "").strip().lower() not in ("", "0", "false", "no", "none")
+
+    uncommit_list: List[dict] = []
+    enter_list: List[dict] = []
+    skipped_conditional: List[str] = []
+    tables = load_tables_json()
+    note_by_name = {norm_key(d["name"]): str(d.get("entryNote") or "") for d in (tables.get("debaters") or [])}
+
+    for pc in rel_map.get("pieces") or []:
+        props = pc.get("properties") or {}
+        if "DebateVal" not in props:
+            continue
+        dname = str(pc.get("basicName") or pc.get("name") or "")
+        loc = str(pc.get("location") or "")
+        comm = str(props.get("Commitment") or pc.get("name") or "")
+        cmds = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
+        entry_t = str(props.get("EntryTurn") or "").strip()
+
+        if loc != "offboard" and comm.lower().startswith("comm"):
+            ucmd = next((c for c in cmds if norm_key(c) == "uncommit"), "Uncommit")
+            uncommit_list.append({"id": pc["id"], "name": dname, "command": ucmd})
+        elif loc == "offboard" and entry_t.isdigit() and int(entry_t) == int(target_turn):
+            enote = note_by_name.get(norm_key(dname), "")
+            if "anne boleyn" in enote.lower() and not henry_divorced:
+                skipped_conditional.append(f"{dname} ({enote})")
+                continue
+            rcmd = next((c for c in cmds if "return to pool" in c.lower()), "Return to Pool")
+            enter_list.append({"id": pc["id"], "name": dname, "command": rcmd})
+
+    if not dry_run:
+        for item in uncommit_list:
+            http_post_json(base_url, "/api/pieces/command", {"pieceId": item["id"], "command": item["command"], "actor": "GM"})
+        for item in enter_list:
+            http_post_json(base_url, "/api/pieces/command", {"pieceId": item["id"], "command": item["command"], "actor": "GM"})
+
+    return {
+        "turn": target_turn,
+        "uncommitted": [x["name"] for x in uncommit_list],
+        "entered": [x["name"] for x in enter_list],
+        "skippedConditional": skipped_conditional,
+    }

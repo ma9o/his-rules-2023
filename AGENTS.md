@@ -112,12 +112,12 @@ python3 vassal-bridge/chat_watcher.py
 
 #### Queries (Power AIs & GM — `--viewer` auto-detected)
 ```bash
-./his sitrep [--compact]                        # 1-call startup: status + Alerts + full log delta + own hand + own & rival forces/pool
-./his forces [--power France]                   # Compact all-powers map overview (land stacks, leaders, sieges, port & sea fleets)
+./his sitrep [--compact | --turn-start]         # 1-call startup (`--turn-start` appends VP audit, debaters, discards & New World)
+./his forces [--power France]                   # Compact all-powers map overview w/ inline leader ratings `[B2/C12]`
 ./his hand [--brief]                            # Formatted own hand (card #, CP, category, IDs, commands, text)
 ./his status                                    # Turn, VPs, Hands, Keys, Rulers, Tracks, Flags, Decks, Wars/Allies, Session
 ./his log [--last N | --all]                    # New VASSAL log lines since this role's last check
-./his space Basel Zurich "North Sea" [--commands]  # Accent-insensitive spaces/seas w/ decoded control/religion/unrest
+./his space Basel Zurich "North Sea" [--commands]  # Accent-insensitive spaces/seas w/ decoded control/religion/unrest & leader ratings
 ./his spaces --home Venice [--unrest|--forts|--keys]  # Filter spaces across the entire map
 ./his reach Paris --steps 2 [--no-passes]       # Multi-step reachability & minimum CP cost
 ./his spring-targets [--power France]           # Rule 10 legal Spring Deployment destinations & blocked seas
@@ -125,10 +125,10 @@ python3 vassal-bridge/chat_watcher.py
 ./his interceptors Liege --mover Hapsburgs      # Rule 13.2 legal interceptors, defenders, or sea-zone anti-piracy dice
 ./his path Vienna Belgrade --power Hapsburgs    # Shortest land path + legal LOC/friendly sea trace
 ./his vp-audit                                  # Exact board VP breakdown vs VASSAL GlobalProperties + victory triggers
-./his new-world [--roll --explorer Magellan]    # Phase 7 New World voyages, colonies, and table rolls
+./his new-world [--launch explore|colonize|conquer | --draw | --roll | --circumnavigate | --riches]  # Full New World lifecycle
 ./his card "Foul Weather" "Gout"                # Verbatim 1+ card lookup (--category Response, --text)
 ./his discards [--category Response] [--text]   # Public Discard Pile, Removed From Game, and Played Home Cards
-./his table chateau                             # Static tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers
+./his table leaders                             # Static tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers, leaders
 ./his debaters                                  # Active debaters w/ values, commitment, IDs & bonuses
 ./his pool --power England                      # Force pool counters & IDs
 ./his piece <id...>                             # Inspect piece properties & enabled commands
@@ -136,31 +136,38 @@ python3 vassal-bridge/chat_watcher.py
 ./his session                                   # Tmux pane map, active power, impulse ledger, diplomacy timer & barriers
 ```
 
-#### Board Actions (`--actor` auto-detected)
+#### Board Actions (`--actor` auto-detected; all mutations return post-hoc `Validation: OK` or `[VALIDATION VIOLATION]`)
 ```bash
 ./his play "John Zapolya" --as event --react --announce "..."  # Pre-checks Wartburg/Response gate before playing (seeds CP on --as cp|mandatory)
-./his march Paris Dijon --units 2reg --leaders "Francis I"  # Piece-ID-free march w/ auto splitting & rules guardrails
-./his sail "North Sea" "English Channel" --all  # Piece-ID-free naval move w/ adjacency & Atlantic checks
-./his battle Pavia --origin Milan --roll        # Rule 14 Field Battle dice, caps, leader ratings & legal retreats
-./his assault Edinburgh --roll --capture        # Rule 15.1 Assault (2-impulse, LOC, blockade, cav=0d) + optional capture
-./his piracy "Ionian Sea" --target Hapsburgs --roll  # Rule 16.4 Anti-piracy + piracy dice & VP cap
-./his debate --zone German --draw / --resolve --apply  # 2-stage Theological Debate (GM or AI-vs-AI Papacy/Protestant)
-./his diplo-mark England Scotland --war         # Place/clear At War / Allied on exact Diplomacy grid box + DOW cost
-./his activate-minor Venice --by Hapsburgs      # Atomically place Allied, capture minor Key(s) & flip minor home spaces
-./his track chateaux +1                         # Adjust Power Card tracks (chateaux, piracy, stpeters-cp/vp, *-nt, *-bible)
-./his draw 1                                    # Self-only 1-2 card draw from Cards for Event effects (GM: any `--to`)
-./his adjust Milan --type regular --delta -1    # Add/remove units w/ automatic 1/2/4/6 making-change & flips
-./his recruit Paris --type merc --count 2       # Alias for `adjust --delta +N`
-./his capture-key Milan --by Hapsburgs          # Atomic Key swap (Map <-> Power Cards), preserving religion & unrest
-./his flip York --religion Protestant           # Flip space religion, non-key control, or unrest
-./his move <ids...> --to Milan                  # Low-level piece move to space, sea zone, 'pool', 'discard', or deck
-./his command <id> "Commit"                     # Invoke a right-click command on piece ID(s)
-./his spawn "Jesuit University" --to London     # Spawn palette piece onto map
-./his delete <ids...>                           # Delete temporary marker(s)
-./his prop StPetersCP 3                         # Set a GlobalProperty
-./his roll England:5 GM:4 --label "Edinburgh"   # Native VASSAL dice roll w/ 5-6 hits & highest die
-./his chat "Public table talk"                  # Post to VASSAL Chatter
-./his sort-stacks [spaces...] [--no-snap]        # Tidy mixed map stacks cleanly bottom-to-top (alias: tidy)
+./his deploy Istanbul Buda --units 2reg,3cav --leaders Ibrahim # Piece-ID-free Spring Deployment (or `--winter` for Winter 19.3 returns)
+./his march Paris Dijon --units 2reg --leaders "Francis I"     # Piece-ID-free 1-step march w/ auto splitting & post-hoc validation
+./his sail "North Sea" "English Channel" --all                 # Piece-ID-free naval move w/ adjacency & Atlantic checks
+./his build London --units 2reg,1merc                          # CP-aware recruitment w/ Rule 12 + impulse CP post-hoc validation
+./his intercept Vienna Pressburg --roll --apply                # Rule 13.2 Interception calc, 2d6 roll (+battle rating) & auto-move on 9+
+./his avoid Genoa Turin --attacker-origin Milan --roll --apply # Rule 13.3 Avoid Battle calc, 2d6 roll & auto-move on 9+
+./his battle Pavia --origin Milan --roll                       # Rule 14 Field Battle dice, caps, leader ratings & legal retreats
+./his assault Edinburgh --roll --capture                       # Rule 15.1 Assault (2-impulse, LOC, blockade, cav=0d) + optional capture
+./his piracy "Ionian Sea" --target Hapsburgs --roll            # Rule 16.4 Anti-piracy + piracy dice & VP cap
+./his debate --zone German --draw / --resolve --apply          # 2-stage Theological Debate (GM or AI-vs-AI Papacy/Protestant)
+./his debater Bucer --commit                                   # Piece-ID-free debater --commit|--uncommit|--burn|--disgrace ([GM] --turn-setup N)
+./his chateau --roll --apply                                   # France Patron of the Arts: auto 6 modifiers, 1d6 roll & ChateauxVP update
+./his pregnancy --roll --apply                                 # England Henry's Wives Pregnancy Chart (Rule 21.3 auto bump-up & VASSAL apply)
+./his new-world --launch explore                               # 1-call Explore/Colonize/Conquer launch (auto Uncharted/Charted & CP charge)
+./his diplo-mark England Scotland --war                        # Place/clear At War / Allied on exact Diplomacy grid box + DOW cost
+./his activate-minor Venice --by Hapsburgs                     # Atomically place Allied, capture minor Key(s) & flip minor home spaces
+./his track chateaux +1                                        # Adjust Power Card tracks (chateaux, piracy, stpeters-cp/vp, *-nt, *-bible)
+./his draw 1                                                   # Self-only 1-2 card draw from Cards for Event effects (GM: any `--to`)
+./his adjust Milan --type regular --delta -1                   # Add/remove units w/ making-change, flips & post-hoc Rule 12 validation
+./his capture-key Milan --by Hapsburgs                         # Atomic Key swap (Map <-> Power Cards), preserving religion & unrest
+./his flip York --religion Protestant                          # Flip space religion, non-key control, or unrest (+ post-hoc validation)
+./his move <ids...> --to Milan                                 # Low-level piece move (+ post-hoc war/cap/adjacency/pre-SL validation)
+./his command <id> "Commit"                                    # Invoke a right-click command on piece ID(s)
+./his spawn "Jesuit University" --to London                    # Spawn palette piece onto map
+./his delete <ids...>                                          # Delete temporary marker(s)
+./his prop StPetersCP 3                                        # Set a GlobalProperty
+./his roll England:5 GM:4 --label "Edinburgh"                  # Native VASSAL dice roll w/ 5-6 hits & highest die
+./his chat "Public table talk"                                 # Post to VASSAL Chatter
+./his sort-stacks [spaces...] [--no-snap] [--no-consolidate]   # Tidy stacks & consolidate chits (alias: tidy)
 ```
 
 #### Multi-Agent Coordination (`--from` auto-detected)

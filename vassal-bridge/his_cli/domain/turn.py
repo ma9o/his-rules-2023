@@ -19,9 +19,11 @@ from .data import (
     infer_piece_owner,
     is_schmalkaldic_active,
     load_tables_json,
+    space_is_fortified,
 )
-from .diplomacy import extract_rulers
+from .diplomacy import DiplomacyState, extract_rulers
 from .religion import extract_active_debaters
+from .validation import make_validation
 
 
 def _match_ruler_entry(rulers_list: List[dict], raw_name: str) -> Optional[dict]:
@@ -436,21 +438,24 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
     }
 
 
+def _roll_matches_spec(spec_raw: Any, total: int) -> bool:
+    """Return True if integer `total` matches a table roll spec ('12+', '4 or less', '10-11', '6')."""
+    spec = str(spec_raw or "").strip().lower()
+    if spec.endswith("+"):
+        return total >= int(spec[:-1])
+    if "or less" in spec:
+        return total <= int(spec.split()[0])
+    if "-" in spec:
+        lo, hi = [int(x.strip()) for x in spec.split("-", 1)]
+        return lo <= total <= hi
+    if spec.isdigit():
+        return total == int(spec)
+    return False
+
+
 def _match_nw_table_row(rows: List[dict], total: int) -> str:
     for r in rows:
-        spec = str(r.get("roll") or "").strip().lower()
-        if spec.endswith("+"):
-            if total >= int(spec[:-1]):
-                return str(r.get("result") or "")
-        elif "or less" in spec:
-            num = int(spec.split()[0])
-            if total <= num:
-                return str(r.get("result") or "")
-        elif "-" in spec:
-            lo, hi = [int(x.strip()) for x in spec.split("-", 1)]
-            if lo <= total <= hi:
-                return str(r.get("result") or "")
-        elif spec.isdigit() and total == int(spec):
+        if _roll_matches_spec(r.get("roll"), total):
             return str(r.get("result") or "")
     return "(no table match)"
 
@@ -899,3 +904,318 @@ def compute_sitrep_alerts(
         alerts.append(f"Impulse ledger: card={imp.get('card') or '?'} | CP spent={spent}/{bud if bud is not None else '?'}{rem_s}")
 
     return alerts
+
+
+# ==================== Chateau Table, New World Riches & Pregnancy Chart ====================
+
+def compute_chateau_plan(state: dict, map_json: dict, *, tournament: bool = False) -> dict:
+    """Compute all 6 Patron of the Arts Chateau Table modifiers & legality from live board state."""
+    maps = state.get("maps") or {}
+    live_map = maps.get("Map") or {}
+    pc_map = maps.get("Power Cards") or {}
+    gp = state.get("globalProperties") or {}
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    rulers = extract_rulers(pc_map)
+    fr_ruler = rulers.get("France", "")
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+
+    if fr_ruler and "francis" not in fr_ruler.lower():
+        violations.append(f"Patron of the Arts requires Francis I as ruler of France (current ruler: {fr_ruler}).")
+
+    fr_allies = diplo.allies_of("France")
+
+    # Locate Francis I on Map to check if besieged / captured
+    francis_space: Optional[str] = None
+    for sp_name, sp in decoded.items():
+        if any(norm_key(l["name"]) == "francis i" for l in sp["leaders"]):
+            francis_space = sp_name
+            en_here = sum(u["count"] for u in sp["landUnits"] if u["owner"] not in fr_allies)
+            if en_here > 0 and space_is_fortified(sp):
+                violations.append(f"Patron of the Arts unusable while Francis I is under siege in {sp_name}!")
+            break
+    if francis_space is None:
+        warnings.append("Francis I was not found on Map — verify he is not captured before rolling Chateau Table.")
+
+    mods: List[Tuple[str, int]] = []
+    if decoded.get("Milan", {}).get("controller") == "France":
+        mods.append(("Milan controlled by France", +2))
+    if decoded.get("Florence", {}).get("controller") == "France":
+        mods.append(("Florence controlled by France", +1))
+
+    ital_keys = [sp["name"] for sp in decoded.values() if sp["key"] and sp["language"] == "Italian" and sp["controller"] == "France"]
+    if len(ital_keys) >= 3:
+        mods.append((f"France controls {len(ital_keys)} Italian keys ({', '.join(sorted(ital_keys))})", +2))
+    if tournament:
+        mods.append(("Tournament Scenario", +1))
+
+    lost_home = [sp["name"] for sp in decoded.values() if sp["home"] == "France" and sp["controller"] != "France"]
+    if lost_home:
+        mods.append((f"French home space(s) controlled by another power ({', '.join(sorted(lost_home))})", -1))
+
+    occ_home = [
+        sp["name"]
+        for sp in decoded.values()
+        if sp["home"] == "France" and any(u["owner"] not in fr_allies for u in sp["landUnits"])
+    ]
+    if occ_home:
+        mods.append((f"Enemy units occupy French home space(s) ({', '.join(sorted(occ_home))})", -2))
+
+    total_mod = sum(v for _, v in mods)
+    chateau_vp = int(gp.get("ChateauxVP") or 0)
+    if not violations:
+        notes.append(f"Francis I @ {francis_space or '?'} | current ChateauxVP={chateau_vp}")
+
+    return {
+        "ruler": fr_ruler or "Francis I",
+        "francisSpace": francis_space,
+        "currentChateauxVP": chateau_vp,
+        "modifiers": [{"reason": r, "value": v} for r, v in mods],
+        "totalMod": total_mod,
+        "validation": make_validation(violations, warnings, notes),
+    }
+
+
+def evaluate_chateau_roll(total: int, tables: Optional[dict] = None) -> dict:
+    tbl = tables if tables is not None else load_tables_json()
+    rows = (tbl.get("chateauTable") or {}).get("rows") or []
+    for row in rows:
+        if _roll_matches_spec(row.get("roll"), total):
+            return {"roll": row["roll"], "vp": int(row.get("vp", 0)), "cards": str(row.get("cards") or "")}
+    return {"roll": str(total), "vp": 0, "cards": "(no match)"}
+
+
+def compute_new_world_riches_plan(
+    state: dict,
+    tables: Optional[dict] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+) -> dict:
+    """Scan live Map for Phase 2 Card Draw New World Riches targets (Rule 20.4)."""
+    tbl = tables if tables is not None else load_tables_json()
+    nw_tbl = tbl.get("newWorld") or {}
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    gp = state.get("globalProperties") or {}
+    cmds_lookup = commands_by_id or {}
+
+    colony_owner_map = {
+        "puerto rico": "Hapsburgs", "hispaniola": "Hapsburgs", "cuba": "Hapsburgs", "potosi": "Hapsburgs",
+        "roanoke": "England", "jamestown": "England",
+        "montreal": "France", "charlesbourg": "France",
+    }
+    conq_prop_map = {
+        "inca": ("Inca", "IncaConquered"),
+        "aztecs": ("Aztec", "AztecsConquered"),
+        "aztec": ("Aztec", "AztecsConquered"),
+        "maya": ("Maya", "MayaConquered"),
+    }
+
+    entries: List[dict] = []
+    plantations: Set[str] = set()
+    galleons: Set[str] = set()
+    governors: Set[str] = set()
+    uprisings: Set[str] = set()
+    raiders: List[dict] = []
+
+    for p in live_map.get("pieces") or []:
+        if p.get("deck"):
+            continue
+        zn = str(p.get("zone") or "")
+        bn = str(p.get("basicName") or p.get("name") or "")
+        nm = str(p.get("name") or bn)
+        low = f"{bn} {nm}".lower()
+        nk = norm_key(bn)
+        cmds = list(cmds_lookup.get(p["id"]) or [str(c.get("name") or "") for c in (p.get("commands") or []) if isinstance(c, dict) and c.get("name")])
+
+        def _detect_pwr(piece: dict = p, norm_bn: str = nk) -> str:
+            ow = infer_piece_owner(piece)
+            if ow in ("Hapsburgs", "England", "France", "Protestant"):
+                return ow
+            return colony_owner_map.get(norm_bn, "Hapsburgs")
+
+        if "plantation" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            plantations.add(_detect_pwr())
+        elif "galleon" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            galleons.add(_detect_pwr())
+        elif "colonial governor" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            governors.add(_detect_pwr())
+        elif "native uprising" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            uprisings.add(_detect_pwr())
+        elif "raider" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld", "Crossing Atlantic"):
+            raiders.append({"power": _detect_pwr(), "name": nm, "id": p["id"], "commands": cmds})
+        elif zn == "New World Conquests" and nk in conq_prop_map:
+            col_key, gp_key = conq_prop_map[nk]
+            owner = normalize_power(str(gp.get(gp_key) or "")) or _detect_pwr()
+            entries.append({"power": owner, "name": nm, "column": col_key, "isColony": False, "id": p["id"], "commands": cmds})
+        elif zn in ("Colonies", "New World Conquests") and nk in colony_owner_map:
+            col_key = "Potosi" if "potosi" in nk else "Colony"
+            entries.append({"power": colony_owner_map[nk], "name": nm, "column": col_key, "isColony": True, "id": p["id"], "commands": cmds})
+
+    # Rule 20.4 Raider order: French -> English -> Protestant
+    raider_order = {"France": 0, "England": 1, "Protestant": 2}
+    raiders.sort(key=lambda r: (raider_order.get(r["power"], 9), r["id"]))
+
+    return {
+        "entries": entries,
+        "plantations": sorted(plantations),
+        "galleons": sorted(galleons),
+        "colonialGovernors": sorted(governors),
+        "nativeUprisings": sorted(uprisings),
+        "raiders": raiders,
+        "tables": nw_tbl,
+    }
+
+
+def evaluate_riches_roll(column: str, total: int, *, has_galleons: bool = False, tables: Optional[dict] = None) -> dict:
+    tbl = tables if tables is not None else load_tables_json()
+    rows = ((tbl.get("newWorld") or {}).get("richesTable") or {}).get("rows") or {}
+    clamped = max(2, min(12, int(total)))
+    raw = str((rows.get(str(clamped)) or {}).get(column) or "NE")
+    low = raw.lower()
+    if "deplete" in low:
+        return {"raw": raw, "card": True, "depleted": True, "eliminated": False, "note": "Draw 1 card; conquest depleted -> Bonus VP"}
+    if low == "card":
+        return {"raw": raw, "card": True, "depleted": False, "eliminated": False, "note": "Draw 1 card; remains active"}
+    if low == "galleon":
+        return {
+            "raw": raw,
+            "card": bool(has_galleons),
+            "depleted": False,
+            "eliminated": False,
+            "note": "Draw 1 card (Galleons active!)" if has_galleons else "No card (no Galleons in play); remains active",
+        }
+    if low == "elim":
+        return {"raw": raw, "card": False, "depleted": False, "eliminated": True, "note": "Eliminated (conquest -> Bonus VP; colony -> pool)"}
+    return {"raw": raw, "card": False, "depleted": False, "eliminated": False, "note": "No effect; remains active"}
+
+
+def evaluate_raider_roll(die: int, *, has_galleons: bool = False) -> dict:
+    """Rule 20.4 Raider 1d6 resolution against a Hapsburg New World card."""
+    d = int(die)
+    if d <= 1:
+        return {"stolen": False, "eliminated": True, "note": "Raider eliminated (card stays with Hapsburgs)"}
+    if d == 2:
+        if has_galleons:
+            return {"stolen": False, "eliminated": True, "note": "Raider eliminated by Hapsburg Galleons (card stays with Hapsburgs)"}
+        return {"stolen": False, "eliminated": False, "note": "No effect (no Galleons; card stays with Hapsburgs)"}
+    if d in (3, 4):
+        return {"stolen": False, "eliminated": False, "note": "No effect (card stays with Hapsburgs)"}
+    if d == 5:
+        return {"stolen": True, "eliminated": True, "note": "Card STOLEN! Raider retired/eliminated"}
+    return {"stolen": True, "eliminated": False, "note": "Card STOLEN! Raider remains in play"}
+
+
+def compute_pregnancy_plan(
+    state: dict,
+    tables: Optional[dict] = None,
+    *,
+    wife_override: Optional[str] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+) -> dict:
+    """Inspect England's Henry's Marital Status & Pregnancy Chart occupancy (Rule 21.3)."""
+    tbl = tables if tables is not None else load_tables_json()
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+    gp = state.get("globalProperties") or {}
+    cmds_lookup = commands_by_id or {}
+
+    status_loc = ""
+    wives: Dict[str, dict] = {}
+    for p in pc_map.get("pieces") or []:
+        zn = str(p.get("zone") or "")
+        if zn != "Henry's Marital Status":
+            continue
+        bn = str(p.get("basicName") or p.get("name") or "")
+        loc = str(p.get("location") or "")
+        props = p.get("properties") or {}
+        if "marital status" in bn.lower():
+            status_loc = loc
+        elif str(props.get("Wife") or "") == "1":
+            cmds = list(cmds_lookup.get(p["id"]) or [str(c.get("name") or "") for c in (p.get("commands") or []) if isinstance(c, dict) and c.get("name")])
+            wives[norm_key(bn)] = {"name": bn, "id": p["id"], "location": loc, "commands": cmds}
+
+    current_wife: Optional[dict] = None
+    if wife_override:
+        wk = norm_key(wife_override)
+        current_wife = next((v for k, v in wives.items() if wk == k or wk in k), {"name": wife_override, "id": None, "location": "", "commands": []})
+    else:
+        for k, v in wives.items():
+            if k and k in norm_key(status_loc):
+                current_wife = v
+                break
+
+    occupied: List[int] = []
+    for slot in range(1, 7):
+        val = str(gp.get(f"Pregnancy{slot}") or "").strip().lower()
+        if val not in ("", "0", "false", "no", "none"):
+            occupied.append(slot)
+
+    edward_born = str(gp.get("EdwardBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+    elizabeth_born = str(gp.get("ElizabethBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+
+    wife_name = current_wife["name"] if current_wife else (status_loc or "Unknown")
+    jane_bonus = 1 if "jane seymour" in norm_key(wife_name) else 0
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    if "catherine of aragon" in norm_key(wife_name):
+        violations.append("Rule 21.3: Henry VIII cannot roll on the Pregnancy Chart while married to Catherine of Aragon.")
+    if edward_born:
+        violations.append("Rule 21.3: Edward VI has already been born (no further Pregnancy Chart rolls if Healthy Edward).")
+    if not violations:
+        notes.append(f"Current wife: {wife_name}" + (" (+1 Jane Seymour)" if jane_bonus else ""))
+
+    return {
+        "maritalStatus": status_loc,
+        "wife": current_wife,
+        "wifeName": wife_name,
+        "janeBonus": jane_bonus,
+        "occupiedSlots": occupied,
+        "edwardBorn": edward_born,
+        "elizabethBorn": elizabeth_born,
+        "chart": (tbl.get("pregnancyChart") or {}).get("rows") or [],
+        "validation": make_validation(violations, warnings, notes),
+    }
+
+
+def evaluate_pregnancy_roll(raw_die: int, plan: dict, *, mod: int = 0) -> dict:
+    """Resolve Rule 21.3 Pregnancy Chart roll with automatic UP-shift past occupied lines."""
+    total = int(raw_die) + int(plan.get("janeBonus") or 0) + int(mod)
+    slot = max(1, min(6, total))
+    occupied = set(plan.get("occupiedSlots") or [])
+    bumped_from: Optional[int] = None
+    while slot in occupied and slot < 6:
+        if bumped_from is None:
+            bumped_from = slot
+        slot += 1
+
+    slot_cmds = {
+        1: "1: No Success",
+        2: "2: Unable to Conceive",
+        3: "3: Beheaded",
+        4: "4: Elizabeth Born",
+        5: "5: Sickly Edward",
+        6: "6: Healthy Edward",
+    }
+    row_text = ""
+    for r in plan.get("chart") or []:
+        sp = str(r.get("roll") or "")
+        if sp == str(slot) or (slot == 6 and sp == "6+"):
+            row_text = str(r.get("result") or "")
+            break
+
+    wife_cmds = (plan.get("wife") or {}).get("commands") or []
+    desired = slot_cmds[slot]
+    matched_cmd = next((c for c in wife_cmds if c.startswith(f"{slot}:")), desired)
+    return {
+        "rawDie": int(raw_die),
+        "modifiedRoll": total,
+        "resolvedSlot": slot,
+        "bumpedFrom": bumped_from,
+        "result": row_text or desired,
+        "command": matched_cmd,
+        "pieceId": (plan.get("wife") or {}).get("id"),
+    }

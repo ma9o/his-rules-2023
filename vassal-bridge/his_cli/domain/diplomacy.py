@@ -167,6 +167,16 @@ def get_leader_rating(name: str) -> dict:
     return {"name": name, "battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": None}
 
 
+def format_leader_badge(name: str) -> str:
+    """Format compact inline leader badge: e.g. 'Suleiman[B2/C12]' or 'Barbarossa[B2/P1]'."""
+    r = get_leader_rating(name)
+    if r["type"] == "naval":
+        if int(r["piracy"]) > 0:
+            return f"{name}[B{r['battle']}/P{r['piracy']}]"
+        return f"{name}[B{r['battle']}/N]"
+    return f"{name}[B{r['battle']}/C{r['command']}]"
+
+
 def formation_command_cap(leader_names: List[str]) -> int:
     """Rule 13.1: 4 without an army leader; top 1 or sum of top 2 army leaders' command ratings."""
     cmds = sorted(

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from his_cli.domain import (
     LEADER_OWNERS,
+    LEADER_RATINGS,
     POWERS,
     DiplomacyState,
     analyze_refo_space,
@@ -20,6 +21,7 @@ from his_cli.domain import (
     check_winter_violations,
     compute_all_forces,
     compute_move_reactors,
+    compute_new_world_plan,
     compute_piracy_info,
     compute_power_forces,
     compute_reach,
@@ -34,6 +36,7 @@ from his_cli.domain import (
     filter_spaces,
     find_shortest_land_path,
     format_all_forces_lines,
+    format_leader_badge,
     infer_piece_owner,
     is_schmalkaldic_active,
     load_cards_json,
@@ -63,6 +66,7 @@ from .context import (
     CliContext,
     SubparserAdder,
     deploy_electorate_if_needed,
+    extract_hand_card_info,
     format_runtime_status_lines,
     print_hand_cards,
     resolve_actor,
@@ -327,8 +331,9 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
       5. Own on-map armies, leaders, fleets, sieges, unrest, and force-pool summary (omitted in `--compact`)
     """
     compact = bool(getattr(args, "compact", False))
+    turn_start = bool(getattr(args, "turn_start", False))
     target_power = normalize_role(args.power) if args.power else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None)
-    need_rel = target_power in ("Papacy", "Protestant")
+    need_rel = (target_power in ("Papacy", "Protestant")) or turn_start
     maps_arg = "Map,Power Cards" + (",Religion" if need_rel else "") + ("" if compact else ",Land/Naval Units")
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": maps_arg})
 
@@ -380,6 +385,31 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
         forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_map.get("pieces") or [])
         alerts = compute_sitrep_alerts(target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map)
 
+    turn_start_bundle: Optional[dict] = None
+    if turn_start:
+        audit = compute_vp_audit(state, map_json)
+        active_debaters = extract_active_debaters(maps, include_offboard=False, include_excomm_luther=True)
+        by_num, by_title = card_meta_index()
+        disc_names: List[str] = []
+        rem_names: List[str] = []
+        for deck_n, out_l in (("Discard Pile", disc_names), ("Removed From Game", rem_names)):
+            try:
+                dk = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer, "deck": deck_n})
+                for pc in dk.get("pieces") or []:
+                    ci = extract_hand_card_info(pc, by_num, by_title)
+                    out_l.append(f"#{ci['number'] or '?'} {ci['title']}")
+            except Exception:
+                pass
+        nw = compute_new_world_plan(state)
+        turn_start_bundle = {
+            "turn": audit["turn"],
+            "vpAudit": audit,
+            "debaters": active_debaters,
+            "discards": disc_names,
+            "removed": rem_names,
+            "newWorld": nw,
+        }
+
     if ctx.as_json:
         out: Dict[str, Any] = {
             "state": state,
@@ -394,6 +424,8 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
         if target_power and target_power in MAJOR_POWERS:
             out["forces"] = forces
             out["alerts"] = alerts
+        if turn_start_bundle is not None:
+            out["turnStart"] = turn_start_bundle
         print(json.dumps(out, indent=2))
         return 0
 
@@ -434,7 +466,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             if forces["armies"]:
                 for a in forces["armies"]:
                     u_str = ", ".join(f"{v} {k}" for k, v in a["units"].items())
-                    ldr_s = f" + {', '.join(a['leaders'])}" if a["leaders"] else ""
+                    ldr_s = f" + {', '.join(format_leader_badge(x) for x in a['leaders'])}" if a["leaders"] else ""
                     fort_s = " [fort]" if a["fortified"] else ""
                     ctrl_s = f" (ctrl={a['controller']})" if a["controller"] != target_power else ""
                     print(f"  {a['space']:<16} {u_str or 'leader only'}{ldr_s}{fort_s}{ctrl_s}")
@@ -461,6 +493,33 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"\n{hdr}")
             for ln in other_lines:
                 print(ln)
+
+    if turn_start_bundle is not None:
+        audit = turn_start_bundle["vpAudit"]
+        ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
+        vp_bits = [
+            f"{p}:{audit['breakdown'][p]['computed']}" + (f"(drift{audit['breakdown'][p]['diff']:+d})" if audit["breakdown"][p]["diff"] else "")
+            for p in ranked
+        ]
+        print(f"\n=== Turn-Start Bundle (Turn {audit['turn']}) ===")
+        print("  VP Audit:    " + " | ".join(vp_bits))
+        by_rel: Dict[str, List[str]] = defaultdict(list)
+        for d in turn_start_bundle["debaters"]:
+            tag = "*" if d.get("committed") else ""
+            by_rel[str(d.get("religion") or "Other")].append(f"{d['name']}({d['val']}){tag}")
+        if by_rel:
+            deb_s = " | ".join(f"{rel}: {', '.join(items)}" for rel, items in by_rel.items())
+            print(f"  Debaters:    {deb_s}")
+        disc_names = turn_start_bundle["discards"]
+        rem_names = turn_start_bundle["removed"]
+        print(f"  Discards({len(disc_names)}): {', '.join(disc_names) or '(none)'}")
+        print(f"  Removed({len(rem_names)}):  {', '.join(rem_names) or '(none)'}")
+        nw = turn_start_bundle["newWorld"]
+        exp_s = ", ".join(f"{e['power']}:{e['name']}" for e in nw["explorations"]) or "none"
+        conq_s = ", ".join(f"{c['power']}:{c['name']}" for c in nw["conquests"]) or "none"
+        clm_d = ", ".join(f"{k}={v}" for k, v in nw["claimedDiscoveries"].items()) or "none"
+        clm_c = ", ".join(f"{k}={v}" for k, v in nw["claimedConquests"].items()) or "none"
+        print(f"  New World:   underway exp=[{exp_s}] conq=[{conq_s}] | claimed disc=[{clm_d}] conq=[{clm_c}]")
 
     return 0
 
@@ -547,7 +606,7 @@ def format_space_block(sp: dict, commands_by_id: Optional[Dict[str, List[str]]] 
         lines.append("  Markers:  " + " ; ".join(marker_parts))
 
     if sp["leaders"]:
-        lines.append("  Leaders:  " + ", ".join(f"{x['name']} ({x['id']})" for x in sp["leaders"]))
+        lines.append("  Leaders:  " + ", ".join(f"{format_leader_badge(x['name'])} ({x['id']})" for x in sp["leaders"]))
     if sp["reformers"]:
         lines.append("  Reformer: " + ", ".join(f"{x['name']} ({x['id']})" for x in sp["reformers"]))
     if sp["landUnits"]:
@@ -1265,7 +1324,7 @@ def cmd_table(args: argparse.Namespace, ctx: CliContext) -> int:
         return 1
     topic = norm_key(args.topic or "")
     if not topic:
-        print("Available tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers")
+        print("Available tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers, leaders")
         return 0
     if ctx.as_json:
         print(json.dumps(tables, indent=2))
@@ -1329,8 +1388,28 @@ def cmd_table(args: argparse.Namespace, ctx: CliContext) -> int:
             for r in pdata.get("rulers") or []:
                 note = f" ({r['note']})" if r.get("note") else ""
                 print(f"  Ruler:  {r['name']} — Admin {r['admin']}, CardBonus +{r['cardBonus']}{note}")
+    elif topic.startswith("lead"):
+        print("=== Army & Naval Leaders (Battle / Command / Piracy) ===")
+        by_owner: Dict[str, List[tuple]] = defaultdict(list)
+        seen_l: Set[str] = set()
+        for lname, meta in LEADER_RATINGS.items():
+            if lname == "Doria" or lname in seen_l:
+                continue
+            seen_l.add(lname)
+            by_owner[str(meta.get("owner") or "Neutral")].append((lname, meta))
+        for p in list(MAJOR_POWERS) + ["Neutral"]:
+            items = by_owner.get(p) or []
+            if not items:
+                continue
+            print(f"  {p}:")
+            for lname, m in items:
+                if m["type"] == "naval":
+                    pir_s = f" | piracy={m['piracy']}" if m["piracy"] else ""
+                    print(f"    {lname:<20} NAVAL  battle={m['battle']}{pir_s}")
+                else:
+                    print(f"    {lname:<20} ARMY   battle={m['battle']} | command={m['command']}")
     else:
-        print(f"ERROR: Unknown table '{args.topic}'. Choose: debaters, dow, chateau, newworld, pregnancy, protestant, powers.", file=sys.stderr)
+        print(f"ERROR: Unknown table '{args.topic}'. Choose: debaters, dow, chateau, newworld, pregnancy, protestant, powers, leaders.", file=sys.stderr)
         return 2
     return 0
 
@@ -1648,6 +1727,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sit.add_argument("--log-limit", type=int, default=200, help="Max recent log lines to print (default: 200)")
     p_sit.add_argument("--brief-hand", action="store_true", help="Omit verbatim card text in hand section")
     p_sit.add_argument("--compact", action="store_true", help="Compact mode for fast reaction wakeups (brief hand, <=12 log lines without advancing cursor, omits forces)")
+    p_sit.add_argument("--turn-start", action="store_true", help="Also append VP audit, active debaters, discards/removed cards, and New World summary in 1 call")
     p_sit.add_argument("--no-advance", action="store_true", help="Do not advance per-viewer log cursor")
     p_sit.set_defaults(func=cmd_sitrep)
 
