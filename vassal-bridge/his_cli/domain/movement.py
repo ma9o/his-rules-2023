@@ -15,6 +15,7 @@ from bridge_common import MAJOR_POWERS, norm_key, normalize_power
 from .data import (
     LAND_UNIT_KINDS,
     POWERS,
+    UNIT_SPEC_TOKEN_RE,
     _LEADER_OWNERS_NORM,
     _resolve_leader_owner,
     build_space_lookup,
@@ -24,6 +25,7 @@ from .data import (
     is_naval_piece,
     is_schmalkaldic_active,
     normalize_unit_kind,
+    parse_unit_spec,
     piece_display_name,
     resolve_space_name,
     space_is_fortified,
@@ -35,6 +37,7 @@ from .units import (
     _solve_exact_subset,
     build_pool_return_actions,
 )
+from .validation import make_validation
 
 
 # ==================== Space Filters & Reachability ====================
@@ -708,29 +711,7 @@ def compute_battle_react_facts(
     }
 
 
-# ==================== March & Sail Planners ====================
-
-UNIT_SPEC_TOKEN_RE = re.compile(
-    r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:uadron)?s?|cor(?:sair)?s?)$",
-    re.IGNORECASE,
-)
-
-
-def parse_unit_spec(raw: str) -> Dict[str, int]:
-    """Parse specs like '4reg,2merc,1cav' or '3 regular, 1 cavalry' into {'regular': 4, 'mercenary': 2, 'cavalry': 1}."""
-    totals: Dict[str, int] = {}
-    for tok in re.split(r"[,;\s]+", (raw or "").strip()):
-        if not tok:
-            continue
-        m = UNIT_SPEC_TOKEN_RE.match(tok)
-        if not m:
-            raise ValueError(f"Invalid unit spec token '{tok}'. Use e.g. '4reg,2merc,1cav' or '2sq,1cor'.")
-        cnt = int(m.group("count"))
-        kind = normalize_unit_kind(m.group("kind"))
-        if not kind or cnt <= 0:
-            raise ValueError(f"Invalid unit spec token '{tok}'.")
-        totals[kind] = totals.get(kind, 0) + cnt
-    return totals
+# ==================== March, Sail, Deploy & Intercept/Avoid Planners ====================
 
 
 def _select_counters_or_split(
@@ -917,6 +898,26 @@ def plan_march(
     dst_own_existing = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] == canon_p)
     dst_is_enemy_ctrl = dst_sp["controller"] != canon_p and not diplo.are_allied(canon_p, dst_sp["controller"])
 
+    # Rule 13.1: Entering territory controlled by a non-allied power requires a state of war
+    if dst_is_enemy_ctrl:
+        ctrl = dst_sp["controller"]
+        if ctrl not in ("Independent", "None", ""):
+            enemies = diplo.enemies_of(canon_p)
+            ctrl_major = diplo.major_controller(ctrl)
+            if ctrl not in enemies and (not ctrl_major or ctrl_major not in enemies):
+                warnings.append(
+                    f"Rule 13.1: Entering {dst} controlled by {ctrl} while {canon_p} is NOT at war with {ctrl} (and not allied)!"
+                )
+    for eu in dst_enemies:
+        e_ow = eu["owner"]
+        if e_ow not in ("Independent", "None", ""):
+            enemies = diplo.enemies_of(canon_p)
+            e_maj = diplo.major_controller(e_ow)
+            if e_ow not in enemies and (not e_maj or e_maj not in enemies):
+                msg = f"Rule 13.1: Entering {dst} containing {e_ow} units while {canon_p} is NOT at war with {e_ow}!"
+                if msg not in warnings:
+                    warnings.append(msg)
+
     if moving_total == 0 and chosen_leaders and dst_enemy_total > 0:
         msg = f"Solo leader(s) ({', '.join(leader_name_list)}) entering enemy-occupied {dst} would be AUTO-CAPTURED (Rule 13.1)!"
         blockers.append(msg)
@@ -1084,9 +1085,14 @@ def plan_sail(
         raise ValueError(f"No matching {canon_p} naval units/leaders found in {origin}.")
 
     warnings: List[str] = []
+    diplo = DiplomacyState.from_map(live_map)
     if dst_sea == "Atlantic Ocean":
         if any(norm_key(l["name"]) in ("andrea doria", "doria") for l in chosen_leaders):
             warnings.append("Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!")
+    if dst_sp:
+        ctrl = decoded[dst_sp]["controller"]
+        if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
+            warnings.append(f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!")
 
     move_ids = [s["id"] for s in chosen_ships] + [l["id"] for l in chosen_leaders]
     if dst_sp:
@@ -1105,4 +1111,336 @@ def plan_sail(
         "leadersMoved": [l["name"] for l in chosen_leaders],
         "warnings": warnings,
         "actions": actions,
+    }
+
+
+def plan_deploy(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    winter: bool = False,
+    spring_prep: bool = False,
+    actor: Optional[str] = None,
+    sl_active: Optional[bool] = True,
+) -> dict:
+    """
+    Piece-ID-free multi-hop friendly move for Rule 10 Spring Deployment (default)
+    or Rule 19.3 Winter Return to Home (`winter=True`), with auto counter-splitting
+    and full post-hoc rule validation.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p or canon_p not in POWERS:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    eff_sl = is_schmalkaldic_active(diplo=diplo) if sl_active is None else bool(sl_active)
+    sp_idx, _ = build_space_lookup(map_json)
+    src, _ = resolve_space_name(origin, sp_idx)
+    dst, _ = resolve_space_name(dest, sp_idx)
+    if not src:
+        raise ValueError(f"Unknown origin space '{origin}'.")
+    if not dst:
+        raise ValueError(f"Unknown destination space '{dest}'.")
+    if src == dst:
+        raise ValueError("Origin and destination spaces are identical.")
+
+    src_sp = decoded[src]
+    dst_sp = decoded[dst]
+    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
+    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p]
+
+    chosen_leaders: List[dict] = []
+    if move_all and not leader_names:
+        chosen_leaders = [l for l in own_leaders if get_leader_rating(l["name"])["type"] == "army"]
+    elif leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            match = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not match:
+                raise ValueError(f"Leader '{req}' owned by {canon_p} not found in {src}.")
+            if match["id"] not in {x["id"] for x in chosen_leaders}:
+                chosen_leaders.append(match)
+
+    pre_actions: List[dict] = []
+    move_ids: List[str] = []
+    split_notes: List[str] = []
+    moving_counts: Dict[str, int] = {}
+
+    if move_all and not unit_spec:
+        for u in own_units:
+            move_ids.append(u["id"])
+            k = normalize_unit_kind(u["kind"]) or "regular"
+            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
+    elif unit_spec:
+        spec = parse_unit_spec(unit_spec)
+        for kind, cnt in spec.items():
+            if kind not in LAND_UNIT_KINDS:
+                raise ValueError(f"Cannot land-deploy naval unit kind '{kind}'; use `./his sail`.")
+            ids, pre, snotes = _select_counters_or_split(
+                own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor
+            )
+            move_ids.extend(ids)
+            pre_actions.extend(pre)
+            split_notes.extend(snotes)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    elif not chosen_leaders:
+        raise ValueError("Specify `--all`, `--units <e.g. 2reg,3cav>`, and/or `--leaders <Name>`.")
+
+    for l in chosen_leaders:
+        move_ids.append(l["id"])
+
+    moving_total = sum(moving_counts.values())
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    cap = formation_command_cap(leader_name_list)
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    path_spaces: List[str] = [src, dst]
+    used_sea: Optional[str] = None
+    allies = diplo.allies_of(canon_p)
+
+    if not eff_sl:
+        if canon_p == "Protestant":
+            violations.append("Rule 21.6: Protestant cannot move military units prior to Schmalkaldic League.")
+        elif dst_sp["electorate"]:
+            violations.append(f"Rule 21.6: Cannot deploy into Electorate {dst} prior to Schmalkaldic League.")
+
+    if not winter:
+        caps = POWERS[canon_p].get("capitals") or []
+        if canon_p == "Protestant" or not caps:
+            violations.append(f"Rule 10: {canon_p} has no capital and cannot Spring Deploy.")
+        elif src not in caps:
+            violations.append(f"Rule 10: Spring Deployment must start in a friendly capital ({', '.join(caps)}), not {src}.")
+        elif src_sp["controller"] != canon_p:
+            violations.append(f"Rule 10: Capital {src} is controlled by {src_sp['controller']}, not {canon_p}.")
+
+        if moving_total > cap:
+            violations.append(
+                f"Rule 10: Formation size {moving_total} exceeds command cap {cap} "
+                f"({'leaders: ' + ', '.join(leader_name_list) if leader_name_list else 'no leader (max 4)'})."
+            )
+
+        if not spring_prep:
+            st = compute_spring_targets(decoded, sea_pieces, map_json, canon_p, diplo)
+            cap_info = next((c for c in (st.get("capitals") or []) if c["capital"] == src), None)
+            if cap_info and cap_info.get("eligible"):
+                if dst in cap_info["landTargets"]:
+                    q: deque = deque([(src, [src])])
+                    seen = {src}
+                    while q:
+                        cur, pth = q.popleft()
+                        if cur == dst:
+                            path_spaces = pth
+                            break
+                        for nxt in decoded[cur]["roads"]:
+                            if nxt in decoded and nxt not in seen:
+                                nsp = decoded[nxt]
+                                n_en = any(u["owner"] not in allies for u in nsp["landUnits"])
+                                if nsp["controller"] in allies and not nsp["unrest"] and not n_en:
+                                    seen.add(nxt)
+                                    q.append((nxt, pth + [nxt]))
+                    notes.append(f"Rule 10 land path ({len(path_spaces) - 1} hops, {moving_total}/{cap} cap)")
+                else:
+                    sea_hit = next((x for x in cap_info["seaTargets"] if x["space"] == dst), None)
+                    if sea_hit:
+                        used_sea = sea_hit["sea"]
+                        path_spaces = sea_hit["path"]
+                        if moving_total > 5:
+                            violations.append(
+                                f"Rule 10: Max 5 land units may cross sea zone {used_sea} during Spring Deployment (moving {moving_total}; requires Spring Preparations)."
+                            )
+                        else:
+                            notes.append(f"Rule 10 sea-crossing via [{used_sea}] ({moving_total}/5 sea cap, {moving_total}/{cap} cmd cap)")
+                    else:
+                        reason_extra = ""
+                        if cap_info.get("blockedSeas"):
+                            bs = "; ".join(f"{sz} ({','.join(bl)})" for sz, bl in sorted(cap_info["blockedSeas"].items()))
+                            reason_extra = f" [blocked seas: {bs}]"
+                        violations.append(
+                            f"Rule 10: {dst} is NOT a legal Spring Deployment destination from {src}{reason_extra}."
+                        )
+        else:
+            notes.append("Spring Preparations active (ignores passes, blocked seas, and 5-unit sea cap)")
+            if dst_sp["controller"] not in allies or dst_sp["unrest"]:
+                violations.append(f"Rule 10: Destination {dst} must be friendly-controlled and unrest-free.")
+    else:
+        if not space_is_fortified(dst_sp):
+            violations.append(f"Rule 19.3: Winter return destination {dst} is NOT fortified.")
+        if dst_sp["controller"] not in allies and not ((not eff_sl) and canon_p == "Protestant" and dst_sp["electorate"] and dst_sp["religion"] == "Protestant"):
+            violations.append(f"Rule 19.3: Winter return destination {dst} is controlled by non-allied {dst_sp['controller']}.")
+        dst_existing = sum(u["count"] for u in dst_sp["landUnits"])
+        if not dst_sp["capital"] and (dst_existing + moving_total) > 4:
+            violations.append(
+                f"Rule 19.3 Overstack: {dst} (non-capital fort) will hold {dst_existing + moving_total} > 4 land units."
+            )
+        if not violations:
+            notes.append(f"Rule 19.3 Winter return -> fortified {dst} ({dst_existing + moving_total} total)")
+
+    move_actions = [
+        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
+        for pid in move_ids
+    ]
+    return {
+        "mode": "winter" if winter else "spring",
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "path": path_spaces,
+        "seaZone": used_sea,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "commandCap": cap,
+        "splitNotes": split_notes,
+        "validation": make_validation(violations, warnings, notes),
+        "actions": pre_actions + move_actions,
+    }
+
+
+def plan_intercept_or_avoid(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    origin: str,
+    dest: str,
+    *,
+    mode: str,
+    unit_spec: Optional[str] = None,
+    leader_names: Optional[List[str]] = None,
+    move_all: bool = False,
+    attacker_origin: Optional[str] = None,
+    mod: int = 0,
+    actor: Optional[str] = None,
+) -> dict:
+    """
+    Plan & validate Rule 13.2 Interception (`mode='intercept'`) or Rule 13.3 Avoid Battle (`mode='avoid'`).
+    Computes exact highest army leader Battle Rating modifier, 2d6 target (`9 - battleRating - mod`),
+    and atomic move actions if the roll succeeds.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p or canon_p not in POWERS:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    sp_idx, _ = build_space_lookup(map_json)
+    src, _ = resolve_space_name(origin, sp_idx)
+    dst, _ = resolve_space_name(dest, sp_idx)
+    if not src:
+        raise ValueError(f"Unknown origin space '{origin}'.")
+    if not dst:
+        raise ValueError(f"Unknown destination space '{dest}'.")
+    if src == dst:
+        raise ValueError("Origin and destination spaces are identical.")
+
+    src_sp = decoded[src]
+    dst_sp = decoded[dst]
+    is_road = dst in src_sp["roads"]
+    is_pass = dst in src_sp["passes"]
+
+    own_units = [u for u in src_sp["landUnits"] if u["owner"] == canon_p]
+    own_leaders = [l for l in src_sp["leaders"] if l.get("owner") == canon_p and get_leader_rating(l["name"])["type"] == "army"]
+
+    chosen_leaders: List[dict] = []
+    if leader_names:
+        for req in leader_names:
+            rk = norm_key(req)
+            m = next((l for l in own_leaders if norm_key(l["name"]) == rk or rk in norm_key(l["name"])), None)
+            if not m:
+                raise ValueError(f"Army leader '{req}' owned by {canon_p} not found in {src}.")
+            if m["id"] not in {x["id"] for x in chosen_leaders}:
+                chosen_leaders.append(m)
+    elif move_all or not unit_spec:
+        chosen_leaders = list(own_leaders)
+
+    pre_actions: List[dict] = []
+    move_ids: List[str] = []
+    moving_counts: Dict[str, int] = {}
+    if unit_spec:
+        spec = parse_unit_spec(unit_spec)
+        for kind, cnt in spec.items():
+            if kind not in LAND_UNIT_KINDS:
+                raise ValueError(f"Cannot {mode} with naval unit kind '{kind}'.")
+            ids, pre, _ = _select_counters_or_split(own_units, pool_pieces, canon_p, kind, cnt, src_sp["vassalRegion"], eff_actor)
+            move_ids.extend(ids)
+            pre_actions.extend(pre)
+            moving_counts[kind] = moving_counts.get(kind, 0) + cnt
+    else:
+        for u in own_units:
+            move_ids.append(u["id"])
+            k = normalize_unit_kind(u["kind"]) or "regular"
+            moving_counts[k] = moving_counts.get(k, 0) + u["count"]
+
+    for l in chosen_leaders:
+        move_ids.append(l["id"])
+
+    moving_total = sum(moving_counts.values())
+    leader_name_list = [l["name"] for l in chosen_leaders]
+    best_battle = max((int(get_leader_rating(n)["battle"]) for n in leader_name_list), default=0)
+    cap = formation_command_cap(leader_name_list)
+    needed_2d6 = 9 - best_battle - int(mod)
+
+    violations: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+    allies = diplo.allies_of(canon_p)
+
+    if mode == "intercept":
+        if is_pass and not is_road:
+            violations.append(f"Rule 13.2: Cannot intercept from {src} to {dst} across a mountain Pass (roads only).")
+        elif not is_road:
+            violations.append(f"Rule 13.2: {src} and {dst} are not connected by a road.")
+        if moving_total == 0:
+            violations.append(f"Rule 13.2: No {canon_p} land units selected in {src} to intercept with.")
+        if moving_total > cap:
+            violations.append(f"Rule 13.2: Intercepting stack ({moving_total}) exceeds command cap {cap}.")
+        if not violations:
+            notes.append(f"Rule 13.2 road interception: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
+    else:
+        if not is_road and not is_pass:
+            violations.append(f"Rule 13.3: {src} and {dst} are not adjacent.")
+        if attacker_origin:
+            att_orig, _ = resolve_space_name(attacker_origin, sp_idx)
+            if att_orig and att_orig == dst:
+                violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst} (the space the attacker moved from!).")
+        if dst_sp["controller"] not in allies:
+            violations.append(f"Rule 13.3: Avoid Battle destination {dst} must be friendly-controlled (currently {dst_sp['controller']}).")
+        dst_en = sum(u["count"] for u in dst_sp["landUnits"] if u["owner"] not in allies)
+        if dst_en > 0:
+            violations.append(f"Rule 13.3: Cannot Avoid Battle into {dst} while {dst_en} enemy unit(s) occupy it.")
+        if moving_total > cap:
+            violations.append(f"Rule 13.3: Avoiding stack ({moving_total}) exceeds command cap {cap}.")
+        if not violations:
+            notes.append(f"Rule 13.3 avoid battle: need {max(2, needed_2d6)}+ on 2d6 (+{best_battle} battle rating)")
+
+    move_actions = [
+        {"op": "move", "pieceId": pid, "map": "Map", "region": dst_sp["vassalRegion"], "actor": eff_actor}
+        for pid in move_ids
+    ]
+    return {
+        "mode": mode,
+        "power": canon_p,
+        "origin": src,
+        "dest": dst,
+        "movingCounts": moving_counts,
+        "movingTotal": moving_total,
+        "leaders": leader_name_list,
+        "battleRating": best_battle,
+        "mod": int(mod),
+        "needed2d6": needed_2d6,
+        "commandCap": cap,
+        "validation": make_validation(violations, warnings, notes),
+        "actions": pre_actions + move_actions,
     }

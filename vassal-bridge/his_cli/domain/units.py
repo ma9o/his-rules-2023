@@ -23,13 +23,16 @@ from .data import (
     decode_spaces,
     infer_piece_owner,
     is_naval_piece,
+    is_schmalkaldic_active,
     is_unrest_prop,
     normalize_unit_kind,
+    parse_unit_spec,
     piece_display_name,
     resolve_space_name,
     space_is_fortified,
 )
-from .diplomacy import DiplomacyState
+from .diplomacy import DiplomacyState, format_leader_badge
+from .validation import UNIT_BUILD_COSTS, make_validation, validate_build_posthoc
 
 
 # ==================== Space / Sea Force & Siege Aggregation ====================
@@ -290,7 +293,7 @@ def format_all_forces_lines(
         army_strs: List[str] = []
         for a in rec["armies"]:
             u_s = _fmt_unit_counts(a["units"])
-            l_s = f"({','.join(a['leaders'])})" if a["leaders"] else ""
+            l_s = f"({','.join(format_leader_badge(x) for x in a['leaders'])})" if a["leaders"] else ""
             st = "[siege]" if a["besieging"] else ("[sieged]" if a["besieged"] else "")
             army_strs.append(f"{a['space']}:{u_s}{l_s}{st}")
         nav_strs: List[str] = []
@@ -926,4 +929,87 @@ def plan_winter_cleanup(
         "capitalAdds": cap_adds,
         "capitalSkips": cap_skips,
         "actions": actions,
+    }
+
+
+def plan_build(
+    live_map: dict,
+    pool_pieces: List[dict],
+    map_json: dict,
+    power: str,
+    space_name: str,
+    unit_spec: str,
+    *,
+    actor: Optional[str] = None,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+    sl_active: Optional[bool] = True,
+) -> dict:
+    """
+    CP-aware recruitment planner supporting multi-type unit specs (e.g. `2reg,1merc` or `1sqdn`).
+    Tracks pool IDs across types so no counter is double-allocated, computes Rule 12 CP cost,
+    and attaches full post-hoc build validation.
+    """
+    canon_p = normalize_power(power)
+    if not canon_p or canon_p not in POWERS:
+        raise ValueError(f"Unknown power '{power}'.")
+    eff_actor = actor or canon_p
+
+    decoded, _ = decode_spaces(live_map, map_json)
+    diplo = DiplomacyState.from_map(live_map)
+    eff_sl = is_schmalkaldic_active(diplo=diplo) if sl_active is None else bool(sl_active)
+    sp_idx, _ = build_space_lookup(map_json)
+    canon_sp, _ = resolve_space_name(space_name, sp_idx)
+    if not canon_sp:
+        raise ValueError(f"Unknown space '{space_name}'.")
+    sp = decoded[canon_sp]
+    spec = parse_unit_spec(unit_spec)
+    if not spec:
+        raise ValueError("Provide --units e.g. '2reg,1merc' or '1sqdn'.")
+
+    dest_payload = {"map": "Map", "region": sp["vassalRegion"]}
+    rem_pool = list(pool_pieces)
+    all_actions: List[dict] = []
+    built_items: List[dict] = []
+    total_cp = 0
+    all_violations: List[str] = []
+    all_warnings: List[str] = []
+    all_notes: List[str] = []
+
+    for kind, cnt in spec.items():
+        val = validate_build_posthoc(sp, canon_p, kind, cnt, diplo=diplo, sl_active=eff_sl)
+        for v in val["violations"]:
+            if v not in all_violations:
+                all_violations.append(v)
+        for w in val["warnings"]:
+            if w not in all_warnings:
+                all_warnings.append(w)
+
+        plan = plan_unit_adjustment(
+            sp,
+            None,
+            rem_pool,
+            canon_p,
+            kind,
+            cnt,
+            dest_payload=dest_payload,
+            actor=eff_actor,
+            commands_by_id=commands_by_id,
+        )
+        used_ids = {a["pieceId"] for a in plan["actions"] if a.get("op") == "move" and a.get("map") == "Map"}
+        rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_ids]
+        cp_cost = UNIT_BUILD_COSTS.get(kind, 2) * cnt
+        total_cp += cp_cost
+        all_actions.extend(plan["actions"])
+        built_items.append({"kind": kind, "count": cnt, "cpCost": cp_cost, "added": plan["added"], "removed": plan["removed"]})
+
+    if not all_violations:
+        all_notes.append(f"Rule 12 legal build at {canon_sp} ({total_cp} CP)")
+
+    return {
+        "power": canon_p,
+        "space": canon_sp,
+        "items": built_items,
+        "cpCost": total_cp,
+        "validation": make_validation(all_violations, all_warnings, all_notes),
+        "actions": all_actions,
     }

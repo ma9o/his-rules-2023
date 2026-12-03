@@ -30,23 +30,49 @@ from his_cli.domain.data import (
     space_has_fortress,
     space_is_fortified,
 )
-from his_cli.domain.diplomacy import DiplomacyState
+from his_cli.domain.diplomacy import DiplomacyState, format_leader_badge
 from his_cli.domain.movement import (
     filter_spaces,
     find_shortest_land_path,
     parse_unit_spec,
+    plan_deploy,
+    plan_intercept_or_avoid,
     plan_march,
+    plan_sail,
     trace_friendly_path,
     trace_loc,
 )
 from his_cli.domain.religion import extract_active_debaters, plan_electorate_deploy
-from his_cli.domain.turn import _nw_match_piece_cmd, compute_new_world_plan, compute_vp_audit, resolve_new_world_outcome
+from his_cli.domain.turn import (
+    _nw_match_piece_cmd,
+    compute_chateau_plan,
+    compute_new_world_plan,
+    compute_new_world_riches_plan,
+    compute_pregnancy_plan,
+    compute_vp_audit,
+    evaluate_chateau_roll,
+    evaluate_pregnancy_roll,
+    evaluate_raider_roll,
+    evaluate_riches_roll,
+    resolve_new_world_outcome,
+)
 from his_cli.domain.units import (
     build_pool_return_actions,
     check_winter_violations,
     compute_all_forces,
     compute_power_forces,
+    format_all_forces_lines,
+    plan_build,
     plan_winter_cleanup,
+)
+from his_cli.domain.validation import (
+    UNIT_BUILD_COSTS,
+    format_validation_lines,
+    make_validation,
+    validate_build_posthoc,
+    validate_cp_posthoc,
+    validate_flip_posthoc,
+    validate_move_posthoc,
 )
 
 
@@ -516,6 +542,182 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         nw_plan = compute_new_world_plan(nw_state, self.tables_json)
         self.assertTrue(nw_plan["explorations"][0]["uncharted"])
         self.assertEqual(nw_plan["availableExplorers"]["Hapsburgs"][0]["name"], "De Vaca")
+
+    def test_tier12_ports_build_deploy_intercept_validation_and_badges(self) -> None:
+        for sym in (
+            "UNIT_BUILD_COSTS",
+            "make_validation",
+            "format_validation_lines",
+            "validate_cp_posthoc",
+            "validate_build_posthoc",
+            "validate_flip_posthoc",
+            "validate_move_posthoc",
+            "format_leader_badge",
+            "plan_build",
+            "plan_deploy",
+            "plan_intercept_or_avoid",
+            "compute_chateau_plan",
+            "evaluate_chateau_roll",
+            "compute_new_world_riches_plan",
+            "evaluate_riches_roll",
+            "evaluate_raider_roll",
+            "compute_pregnancy_plan",
+            "evaluate_pregnancy_roll",
+        ):
+            self.assertIs(getattr(board, sym), getattr(domain, sym))
+
+        self.assertEqual(parse_unit_spec("2sq, 1cor, 3ships"), {"squadron": 5, "corsair": 1})
+        self.assertEqual(format_leader_badge("Suleiman"), "Suleiman[B2/C12]")
+        self.assertEqual(format_leader_badge("Barbarossa"), "Barbarossa[B2/P1]")
+
+        # validation helpers
+        self.assertEqual(UNIT_BUILD_COSTS["regular"], 2)
+        val_ok = make_validation(notes=["all clear"])
+        self.assertTrue(val_ok["ok"])
+        self.assertTrue(any("Validation: OK — all clear" in ln for ln in format_validation_lines(val_ok)))
+        cp_v = validate_cp_posthoc({"impulse": {"power": "France", "card": "Papal Bull", "cpBudget": 2, "cpSpent": 3}}, "France")
+        self.assertEqual(len(cp_v), 1)
+
+        paris = self.map_json["spaces"]["Paris"]
+        dijon = self.map_json["spaces"]["Dijon"]
+        rouen = self.map_json["spaces"]["Rouen"]
+        brussels = self.map_json["spaces"]["Brussels"]
+        eng_ch = self.map_json["seaZones"]["English Channel"]
+
+        live_map = {
+            "pieces": [
+                _piece("hex_par", name="N", loc="Paris", x=paris["x"], y=paris["y"], props={"Status": "4"}),
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "4"}),
+                _piece("hex_rou", name="N", loc="Rouen", x=rouen["x"], y=rouen["y"], props={"Status": "4"}),
+                _piece("hex_bru", name="N", loc="Brussels", x=brussels["x"], y=brussels["y"], props={"Status": "2"}),
+                _piece("fr_reg_par", name="4 French regular", basic="French 4", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_f1", name="Francis I", basic="Francis I", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_reg_rou", name="2 French regular", basic="French 2", loc="Rouen", x=rouen["x"], y=rouen["y"]),
+                _piece("fr_sq_rou", name="1 French Squadron", basic="French Squadron", loc="Rouen", x=rouen["x"], y=rouen["y"], props={"ShipType": "French Squadron"}),
+                _piece("hap_reg_bru", name="2 Hapsburg regular", basic="Hapsburg 2", loc="Brussels", x=brussels["x"], y=brussels["y"]),
+            ]
+        }
+        pool = [
+            _piece("pool_fr_2", name="2 French regular", basic="French 2", zone="French", loc="French"),
+            _piece("pool_fr_2b", name="2 French regular", basic="French 2", zone="French", loc="French"),
+            _piece("pool_fr_m1", name="1 French mercenary", basic="French Merc 1", zone="French", loc="French"),
+            _piece("pool_fr_sq", name="1 French Squadron", basic="French Squadron", zone="French", loc="French", props={"ShipType": "French Squadron"}),
+        ]
+
+        decoded, seas = decode_spaces(live_map, self.map_json)
+        diplo = DiplomacyState.from_map(live_map)
+        all_f = compute_all_forces(decoded, seas, diplo)
+        self.assertTrue(any("Francis I[B1/C8]" in ln for ln in format_all_forces_lines(all_f)))
+
+        # plan_build + posthoc build/flip/move checks
+        b_plan = plan_build(live_map, pool, self.map_json, "France", "Paris", "2reg,1merc")
+        self.assertTrue(b_plan["validation"]["ok"])
+        self.assertEqual(b_plan["cpCost"], 5)
+        self.assertEqual(len([a for a in b_plan["actions"] if a.get("op") == "move"]), 2)
+
+        b_prot_err = validate_build_posthoc(decoded["Paris"], "Protestant", "regular", 1, diplo=diplo, sl_active=False)
+        self.assertFalse(b_prot_err["ok"])
+        flip_err = validate_flip_posthoc(decoded["Paris"], want_ctrl="Protestant", sl_active=False)
+        self.assertFalse(flip_err["ok"])
+        mv_val = validate_move_posthoc(live_map, self.map_json, "France", ["fr_reg_rou"], dest_space="Brussels", diplo=diplo)
+        self.assertFalse(mv_val["ok"])
+        self.assertTrue(any("Rule 13.1:" in v for v in mv_val["violations"]))
+        self.assertTrue(any("Non-adjacent land move" in w for w in mv_val["warnings"]))
+
+        # plan_march non-war Rule 13.1 warning goes to warnings, not blockers
+        stq = self.map_json["spaces"]["St. Quentin"]
+        live_map["pieces"].append(_piece("hex_stq", name="N", loc="St. Quentin", x=stq["x"], y=stq["y"], props={"Status": "2"}))
+        m_nonwar = plan_march(live_map, pool, self.map_json, "France", "Paris", "St. Quentin", unit_spec="2reg")
+        self.assertEqual(m_nonwar["blockers"], [])
+        self.assertTrue(any("Rule 13.1:" in w for w in m_nonwar["warnings"]))
+
+        # plan_sail non-allied port warning
+        calais = self.map_json["spaces"]["Calais"]
+        live_map["pieces"].append(_piece("hex_cal", name="N", loc="Calais", x=calais["x"], y=calais["y"], props={"Status": "3"}))
+        live_map["pieces"].append(_piece("fr_sq_ec", name="1 French Squadron", basic="French Squadron", loc="English Channel", zone="English Channel", x=eng_ch["x"], y=eng_ch["y"], props={"ShipType": "French Squadron"}))
+        sail_plan = plan_sail(live_map, self.map_json, "France", "English Channel", "Calais", count=1)
+        self.assertTrue(any("Rule 16.1:" in w for w in sail_plan["warnings"]))
+
+        # plan_deploy (Rule 10 Spring Deployment + Winter Return)
+        dep_ok = plan_deploy(live_map, pool, self.map_json, "France", "Paris", "Dijon", unit_spec="2reg", leader_names=["Francis I"])
+        self.assertTrue(dep_ok["validation"]["ok"])
+        self.assertEqual(dep_ok["path"], ["Paris", "Dijon"])
+        dep_win_err = plan_deploy(live_map, pool, self.map_json, "France", "Paris", "Dijon", unit_spec="2reg", winter=True)
+        self.assertFalse(dep_win_err["validation"]["ok"])
+        self.assertTrue(any("NOT fortified" in v for v in dep_win_err["validation"]["violations"]))
+
+        # plan_intercept_or_avoid (Rule 13.2 & Rule 13.3)
+        int_ok = plan_intercept_or_avoid(live_map, pool, self.map_json, "France", "Paris", "Dijon", mode="intercept", unit_spec="4reg", leader_names=["Francis I"])
+        self.assertTrue(int_ok["validation"]["ok"])
+        self.assertEqual(int_ok["needed2d6"], 8)  # 9 - 1 battle rating
+        av_err = plan_intercept_or_avoid(live_map, pool, self.map_json, "France", "Dijon", "Paris", mode="avoid", attacker_origin="Paris")
+        self.assertFalse(av_err["validation"]["ok"])
+
+    def test_chateau_nw_riches_and_pregnancy_tables(self) -> None:
+        paris = self.map_json["spaces"]["Paris"]
+        dijon = self.map_json["spaces"]["Dijon"]
+        milan = self.map_json["spaces"]["Milan"]
+        florence = self.map_json["spaces"]["Florence"]
+        venice = self.map_json["spaces"]["Venice"]
+        genoa = self.map_json["spaces"]["Genoa"]
+        live_map = {
+            "pieces": [
+                _piece("key_par", name="French Key", basic="French Key", loc="Paris", x=paris["x"], y=paris["y"], props={"Power": "France"}),
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "2"}),
+                _piece("hap_dij", name="1 Hapsburg regular", basic="Hapsburg 1", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+                _piece("key_mil", name="French Key", basic="French Key", loc="Milan", x=milan["x"], y=milan["y"], props={"Power": "France"}),
+                _piece("key_flo", name="French Key", basic="French Key", loc="Florence", x=florence["x"], y=florence["y"], props={"Power": "France"}),
+                _piece("key_ven", name="French Key", basic="French Key", loc="Venice", x=venice["x"], y=venice["y"], props={"Power": "France"}),
+                _piece("key_gen", name="French Key", basic="French Key", loc="Genoa", x=genoa["x"], y=genoa["y"], props={"Power": "France"}),
+                _piece("fr_f1", name="Francis I", basic="Francis I", loc="Paris", x=paris["x"], y=paris["y"]),
+                # New World pieces
+                _piece("nw_pot", name="Potosi", basic="Potosi", zone="Colonies", loc="Potosi"),
+                _piece("nw_inc", name="Inca", basic="Inca", zone="New World Conquests", loc="Inca"),
+                _piece("nw_gal", name="Spanish Galleons", basic="Galleons", zone="Galleons", loc="Galleons", props={"Nationality": "Hapsburg"}),
+                _piece("nw_eng_r", name="English Raider", basic="Raider", zone="Crossing Atlantic", loc="Crossing Atlantic", props={"Nationality": "English"}),
+                _piece("nw_fr_r", name="French Raider", basic="Raider", zone="NewWorld", loc="NewWorld"),
+            ]
+        }
+        state = {
+            "globalProperties": {"ChateauxVP": "2", "IncaConquered": "Hapsburg", "Pregnancy4": "1", "Pregnancy5": "1"},
+            "maps": {
+                "Map": live_map,
+                "Power Cards": {
+                    "pieces": [
+                        _piece("fr_rul", name="Francis I", basic="Francis I", zone="FranceRuler", loc="FranceRuler"),
+                        _piece("wife_ms", name="Marital Status", basic="Henry's Marital Status", zone="Henry's Marital Status", loc="Jane Seymour"),
+                        {
+                            **_piece("wife_js", name="Jane Seymour", basic="Jane Seymour", zone="Henry's Marital Status", loc="Jane Seymour", props={"Wife": "1"}),
+                            "commands": [{"name": "6: Healthy Edward"}],
+                        },
+                    ]
+                },
+            },
+        }
+
+        ch = compute_chateau_plan(state, self.map_json, tournament=True)
+        # Milan +2, Florence +1, >=3 Italian keys +2, Tournament +1, Dijon lost -1, Dijon enemy occupied -2 => +3
+        self.assertEqual(ch["totalMod"], 3)
+        self.assertEqual(ch["currentChateauxVP"], 2)
+        self.assertTrue(ch["validation"]["ok"])
+        ev_ch = evaluate_chateau_roll(8, self.tables_json)
+        self.assertGreaterEqual(ev_ch["vp"], 1)
+
+        riches = compute_new_world_riches_plan(state, self.tables_json)
+        self.assertEqual(riches["galleons"], ["Hapsburgs"])
+        self.assertEqual([r["power"] for r in riches["raiders"]], ["France", "England"])
+        self.assertEqual({e["column"] for e in riches["entries"]}, {"Potosi", "Inca"})
+        self.assertTrue(evaluate_riches_roll("Potosi", 7, has_galleons=True, tables=self.tables_json)["card"])
+        self.assertTrue(evaluate_raider_roll(2, has_galleons=True)["eliminated"])
+        self.assertTrue(evaluate_raider_roll(6)["stolen"])
+
+        preg = compute_pregnancy_plan(state, self.tables_json)
+        self.assertEqual(preg["janeBonus"], 1)
+        self.assertEqual(preg["occupiedSlots"], [4, 5])
+        ev_preg = evaluate_pregnancy_roll(3, preg)  # 3 + 1(Jane) = 4 -> bumped past 4,5 -> 6!
+        self.assertEqual(ev_preg["bumpedFrom"], 4)
+        self.assertEqual(ev_preg["resolvedSlot"], 6)
+        self.assertEqual(ev_preg["command"], "6: Healthy Edward")
 
 
 if __name__ == "__main__":

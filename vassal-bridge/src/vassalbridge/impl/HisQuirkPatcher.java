@@ -58,7 +58,7 @@ public final class HisQuirkPatcher {
 
     // 1 & 2. Missing Cagliari Region and Baltic Sea / Black Sea Zones
     Map mainMap = null;
-    for (Map m : BridgeService.getAllMaps()) {
+    for (Map m : DestinationResolver.getAllMaps()) {
       if ("Map".equals(m.getMapName())) {
         mainMap = m;
         break;
@@ -179,10 +179,10 @@ public final class HisQuirkPatcher {
     if (!preg5 || preg6) return;
 
     try {
-      DrawPile mainPile = BridgeService.findDrawPileRequired("Cards");
-      DrawPile varPile = BridgeService.findDrawPileRequired("Variable");
-      Deck mainDeck = BridgeService.resolveLiveDeck(mainPile);
-      Deck varDeck = BridgeService.resolveLiveDeck(varPile);
+      DrawPile mainPile = DestinationResolver.findDrawPileRequired("Cards");
+      DrawPile varPile = DestinationResolver.findDrawPileRequired("Variable");
+      Deck mainDeck = DestinationResolver.resolveLiveDeck(mainPile);
+      Deck varDeck = DestinationResolver.resolveLiveDeck(varPile);
       if (mainDeck == null || varDeck == null || mainDeck.getMap() == null || varDeck.getMap() == null) return;
 
       if (turn == 6 && !henryDead) {

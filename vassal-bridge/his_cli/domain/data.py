@@ -200,9 +200,15 @@ UNIT_KIND_ALIASES: Dict[str, str] = {
     "cavalry": "cavalry",
     "ship": "squadron",
     "ships": "squadron",
+    "sq": "squadron",
+    "sqs": "squadron",
+    "sqdn": "squadron",
+    "sqdns": "squadron",
     "squadron": "squadron",
     "squadrons": "squadron",
     "fleet": "squadron",
+    "cor": "corsair",
+    "cors": "corsair",
     "corsair": "corsair",
     "corsairs": "corsair",
 }
@@ -210,9 +216,31 @@ LAND_UNIT_KINDS: Tuple[str, ...] = ("regular", "mercenary", "cavalry")
 NAVAL_UNIT_KINDS: Tuple[str, ...] = ("squadron", "corsair")
 POOL_RETURN_COORDS: Tuple[int, int] = (200, 200)
 
+UNIT_SPEC_TOKEN_RE = re.compile(
+    r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:dns?|uadron)?s?|cor(?:sair)?s?|ships?)$",
+    re.IGNORECASE,
+)
+
 
 def normalize_unit_kind(raw: str) -> Optional[str]:
     return UNIT_KIND_ALIASES.get(norm_key(raw))
+
+
+def parse_unit_spec(raw: str) -> Dict[str, int]:
+    """Parse specs like '4reg,2merc,1cav' or '3 regular, 1 cavalry' into {'regular': 4, 'mercenary': 2, 'cavalry': 1}."""
+    totals: Dict[str, int] = {}
+    for tok in re.split(r"[,;\s]+", (raw or "").strip()):
+        if not tok:
+            continue
+        m = UNIT_SPEC_TOKEN_RE.match(tok)
+        if not m:
+            raise ValueError(f"Invalid unit spec token '{tok}'. Use e.g. '4reg,2merc,1cav' or '2sq,1cor'.")
+        cnt = int(m.group("count"))
+        kind = normalize_unit_kind(m.group("kind"))
+        if not kind or cnt <= 0:
+            raise ValueError(f"Invalid unit spec token '{tok}'.")
+        totals[kind] = totals.get(kind, 0) + cnt
+    return totals
 
 
 # ==================== Static Rules Reference Loaders ====================
@@ -336,12 +364,12 @@ def piece_display_name(p: dict) -> str:
 def infer_piece_owner(piece: dict) -> Optional[str]:
     """
     Infer the canonical owning power of a live VASSAL piece:
-      1. `properties.Owner` / `properties.Power`
+      1. `properties.Owner` / `properties.Power` / `properties.Nationality`
       2. First word of `properties.ShipType` or `piece_display_name(piece)` via `normalize_power`
       3. Token / `POWERS[...]["variants"]` fallback over ShipType, display name, and basicName.
     """
     props = piece.get("properties") or {}
-    for prop_key in ("Owner", "Power"):
+    for prop_key in ("Owner", "Power", "Nationality"):
         raw = props.get(prop_key)
         if raw:
             ow = normalize_power(str(raw))

@@ -1,7 +1,6 @@
 package vassalbridge.impl;
 
 import VASSAL.build.GameModule;
-import VASSAL.build.module.Map;
 import VASSAL.build.module.PlayerHand;
 import VASSAL.build.module.map.DrawPile;
 import VASSAL.command.Command;
@@ -16,7 +15,9 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,7 +54,7 @@ public final class HisCardRules {
   }
 
   public static boolean isMandatoryEventCard(GamePiece p) {
-    for (java.util.Map<String, Object> cmd : PieceSerializer.extractKeyCommands(p)) {
+    for (Map<String, Object> cmd : PieceSerializer.extractKeyCommands(p)) {
       String nm = String.valueOf(cmd.getOrDefault("name", "")).toLowerCase(Locale.ROOT);
       if (nm.contains("mandatory")) return true;
     }
@@ -73,7 +74,7 @@ public final class HisCardRules {
     }
     if (stray.isEmpty()) return 0;
     DrawPile diploDp = DrawPile.findDrawPile("Diplomacy Deck");
-    Deck diploDeck = BridgeService.resolveLiveDeck(diploDp);
+    Deck diploDeck = DestinationResolver.resolveLiveDeck(diploDp);
     if (diploDeck == null || diploDeck.getMap() == null) {
       return 0;
     }
@@ -90,7 +91,7 @@ public final class HisCardRules {
     if (shuf != null && !shuf.isNull()) {
       gm.sendAndLog(shuf);
     }
-    BridgeService.repaintAllMaps();
+    DestinationResolver.repaintAllMaps();
     return stray.size();
   }
 
@@ -99,53 +100,56 @@ public final class HisCardRules {
    * Inspects ONLY non-locked AI hands internally and returns ONLY side names that hold at least
    * one trigger-matching card — never card names, IDs, or counts, and NEVER inspects the human hand.
    */
-  @SuppressWarnings("unchecked")
-  public static java.util.Map<String, Object> checkReactionEligibility(
-      BridgeService bridge, java.util.Map<String, Object> body) {
-    String trigger = PieceSerializer.normalizeKey(BridgeService.str(body, "trigger"));
+  public static Map<String, Object> checkReactionEligibility(
+      Map<String, Object> body,
+      boolean lockHumanHand,
+      String seatedSide,
+      Predicate<VASSAL.build.module.Map> humanLockedPrivateMap) {
+    String trigger = PieceSerializer.normalizeKey(Json.str(body, "trigger"));
     if (PieceSerializer.isBlank(trigger)) {
       throw new HttpException(400, "Provide 'trigger' (move, charles_transfer, piracy, naval_move, "
           + "naval_intercept, naval_avoid, naval_combat, naval_combat_post, assault, assault_post, "
           + "field_battle_step1, field_battle_combat, field_battle_post, event, papal_bull_cranmer, "
           + "debate_german, halleys_comet)");
     }
-    String actorSide = bridge.resolveSideName(BridgeService.str(body, "actor"));
-    boolean hasLeader = BridgeService.bool(body, "hasLeader", false);
-    boolean isMandatory = BridgeService.bool(body, "isMandatory", false);
-    boolean isNonPapalHome = BridgeService.bool(body, "isNonPapalHome", false);
-    boolean includeAttacker = BridgeService.bool(body, "includeAttacker", false);
-    boolean includeHalleys = BridgeService.bool(body, "includeHalleys", false);
-    boolean hasMercs = BridgeService.bool(body, "hasMercs", true);
-    boolean hasHapsburgRegulars3 = BridgeService.bool(body, "hasHapsburgRegulars3", true);
-    boolean checkMercResponses = BridgeService.bool(body, "checkMercResponses", true);
+    String actorSide = DestinationResolver.resolveSideName(Json.str(body, "actor"));
+    boolean hasLeader = Json.bool(body, "hasLeader", false);
+    boolean isMandatory = Json.bool(body, "isMandatory", false);
+    boolean isNonPapalHome = Json.bool(body, "isNonPapalHome", false);
+    boolean includeAttacker = Json.bool(body, "includeAttacker", false);
+    boolean includeHalleys = Json.bool(body, "includeHalleys", false);
+    boolean hasMercs = Json.bool(body, "hasMercs", true);
+    boolean hasHapsburgRegulars3 = Json.bool(body, "hasHapsburgRegulars3", true);
+    boolean checkMercResponses = Json.bool(body, "checkMercResponses", true);
 
     Set<String> combatSides = new LinkedHashSet<>();
-    for (String s : BridgeService.readIdList(body, "combatSides", "combatSide")) {
-      String r = bridge.resolveSideName(s);
+    for (String s : Json.readIdList(body, "combatSides", "combatSide")) {
+      String r = DestinationResolver.resolveSideName(s);
       if (r != null) combatSides.add(r);
     }
     Set<String> defenderSides = new LinkedHashSet<>();
-    for (String s : BridgeService.readIdList(body, "defenderSides", "defenderSide")) {
-      String r = bridge.resolveSideName(s);
+    for (String s : Json.readIdList(body, "defenderSides", "defenderSide")) {
+      String r = DestinationResolver.resolveSideName(s);
       if (r != null) defenderSides.add(r);
     }
     Set<String> threatenedSides = new LinkedHashSet<>();
-    for (String s : BridgeService.readIdList(body, "threatenedSides", "threatenedSide")) {
-      String r = bridge.resolveSideName(s);
+    for (String s : Json.readIdList(body, "threatenedSides", "threatenedSide")) {
+      String r = DestinationResolver.resolveSideName(s);
       if (r != null) threatenedSides.add(r);
     }
     Set<String> onlySides = new LinkedHashSet<>();
-    for (String s : BridgeService.readIdList(body, "sides", "side")) {
-      String r = bridge.resolveSideName(s);
+    for (String s : Json.readIdList(body, "sides", "side")) {
+      String r = DestinationResolver.resolveSideName(s);
       if (r != null) onlySides.add(r);
     }
 
     // Optional private per-side muted card titles from `.his-runtime.json` standing watch rules
-    java.util.Map<String, Set<String>> excludedCardsBySide = new LinkedHashMap<>();
+    Map<String, Set<String>> excludedCardsBySide = new LinkedHashMap<>();
     Object rawExcl = body.get("excludeCardsBySide");
-    if (rawExcl instanceof java.util.Map<?, ?>) {
-      for (java.util.Map.Entry<?, ?> entry : ((java.util.Map<?, ?>) rawExcl).entrySet()) {
-        String sideName = bridge.resolveSideName(entry.getKey() == null ? null : String.valueOf(entry.getKey()));
+    if (rawExcl instanceof Map<?, ?>) {
+      for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExcl).entrySet()) {
+        String sideName = DestinationResolver.resolveSideName(
+            entry.getKey() == null ? null : String.valueOf(entry.getKey()));
         if (sideName == null) continue;
         Set<String> muted = new LinkedHashSet<>();
         Object val = entry.getValue();
@@ -163,24 +167,23 @@ public final class HisCardRules {
       }
     }
 
-    boolean combatHasOttoman = BridgeService.containsIgnoreCase(combatSides, "Ottoman");
-    boolean combatHasHapsburgs = BridgeService.containsIgnoreCase(combatSides, "Hapsburgs");
+    boolean combatHasOttoman = PieceSerializer.containsIgnoreCase(combatSides, "Ottoman");
+    boolean combatHasHapsburgs = PieceSerializer.containsIgnoreCase(combatSides, "Hapsburgs");
     boolean lutherAlive = isLutherAlive();
 
-    String seated = bridge.getSeatedSide();
     List<String> eligibleSides = new ArrayList<>();
     boolean humanSkipped = false;
 
-    for (Map m : BridgeService.getAllMaps()) {
+    for (VASSAL.build.module.Map m : DestinationResolver.getAllMaps()) {
       if (!(m instanceof PlayerHand)) continue;
-      String handSide = bridge.resolveHandSide(m);
+      String handSide = DestinationResolver.resolveHandSide(m);
       if (handSide == null) continue;
-      if (bridge.isHumanLockedPrivateMap(m)
-          || (bridge.isLockHumanHand() && seated != null && seated.equalsIgnoreCase(handSide))) {
+      if (humanLockedPrivateMap.test(m)
+          || (lockHumanHand && seatedSide != null && seatedSide.equalsIgnoreCase(handSide))) {
         humanSkipped = true;
         continue;
       }
-      if (!onlySides.isEmpty() && !BridgeService.containsIgnoreCase(onlySides, handSide)) continue;
+      if (!onlySides.isEmpty() && !PieceSerializer.containsIgnoreCase(onlySides, handSide)) continue;
 
       Set<String> mutedCards = excludedCardsBySide.get(handSide.toLowerCase(Locale.ROOT));
       if (mutedCards != null && (mutedCards.contains("*") || mutedCards.contains("all"))) {
@@ -188,12 +191,12 @@ public final class HisCardRules {
       }
 
       boolean isActor = (actorSide != null && actorSide.equalsIgnoreCase(handSide));
-      boolean inCombat = combatSides.isEmpty() || BridgeService.containsIgnoreCase(combatSides, handSide);
+      boolean inCombat = combatSides.isEmpty() || PieceSerializer.containsIgnoreCase(combatSides, handSide);
       boolean isDefender = defenderSides.isEmpty()
           ? (!isActor && inCombat)
-          : BridgeService.containsIgnoreCase(defenderSides, handSide);
+          : PieceSerializer.containsIgnoreCase(defenderSides, handSide);
       boolean isThreatened = threatenedSides.isEmpty()
-          || BridgeService.containsIgnoreCase(threatenedSides, handSide);
+          || PieceSerializer.containsIgnoreCase(threatenedSides, handSide);
 
       boolean matched = false;
       for (GamePiece p : PieceSerializer.collectHandPieces(m)) {
@@ -214,7 +217,7 @@ public final class HisCardRules {
       }
     }
 
-    java.util.Map<String, Object> out = new LinkedHashMap<>();
+    Map<String, Object> out = new LinkedHashMap<>();
     out.put("ok", true);
     out.put("trigger", trigger);
     out.put("eligibleSides", eligibleSides);
@@ -231,8 +234,8 @@ public final class HisCardRules {
   }
 
   private static boolean isLutherAlive() {
-    Map relMap = null;
-    for (Map m : BridgeService.getAllMaps()) {
+    VASSAL.build.module.Map relMap = null;
+    for (VASSAL.build.module.Map m : DestinationResolver.getAllMaps()) {
       if ("Religion".equalsIgnoreCase(m.getMapName())) {
         relMap = m;
         break;
