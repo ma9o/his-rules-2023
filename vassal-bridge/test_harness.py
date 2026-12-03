@@ -1373,5 +1373,381 @@ class TestOrthogonalFixes(unittest.TestCase):
         self.assertEqual((rt.get("impulse") or {}).get("cpBudget"), 2)
 
 
+class TestLiveGameBugFixes(unittest.TestCase):
+    """Regression suite for the 5+ live Turn 1 GM bugs."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "agy", "Ottoman": "agy", "England": "agy", "France": "agy", "Papacy": "agy", "Protestant": "agy"},
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "consecutivePasses": 0,
+            "impulsePassers": [],
+            "watchRules": {},
+            "barriers": {},
+        })
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_bug1_react_escalation_and_pause_clear_watchdog_and_gm_resumes(self):
+        old_ts = time.time() - 300.0
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "activePower": "France",
+            "activeSince": old_ts,
+            "impulse": {
+                "power": "France",
+                "card": "Patron of the Arts",
+                "cpBudget": 5,
+                "cpSpent": 1,
+                "refoSpaces": [],
+                "debaterBonusUsed": False,
+                "siegesStarted": [],
+                "battleLosers": [],
+            },
+            "barriers": {},
+        })
+
+        # 1. React escalation to Human clears activePower while preserving impulse ledger
+        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--no-auto-targets", "--label", "France -> Genoa"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[ESCALATED TO GM]", out)
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertIsNone(rt.get("activePower"))
+        self.assertEqual((rt.get("impulse") or {}).get("cpSpent"), 1)
+
+        # Active-turn watchdog must NOT fire while escalated to GM!
+        sent = []
+        cfg = chat_watcher.WatcherConfig(
+            url=self.bridge.url,
+            panes=self.session["panes"],
+            human_power="Hapsburgs",
+            turn_nudge_sec=60.0,
+            escalate_after_sec=60.0,
+        )
+        sup = chat_watcher.SessionSupervisor(cfg, self.cfg_path, lambda t, p: sent.append((t, p)))
+        with mock.patch("chat_watcher.extract_pane_prompt_draft", return_value=None), \
+             mock.patch("chat_watcher.is_pane_idle", return_value=True):
+            sup.check_active_turn_watchdog()
+        self.assertEqual(sent, [])
+
+        # 2. GM clears France to proceed -> re-arms activePower without wiping impulse ledger
+        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+            rc2, _, err2 = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "France", "Hapsburgs declines to intercept — proceed."],
+                {"HIS_ROLE": "GM"},
+            )
+        self.assertEqual(rc2, 0, err2)
+        rt2 = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt2.get("activePower"), "France")
+        self.assertEqual((rt2.get("impulse") or {}).get("cpSpent"), 1)
+
+        # 3. AI sending [PAUSE] to GM also pauses activePower
+        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+            rc3, _, err3 = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "GM", "[PAUSE] Need rules check on Genoa"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc3, 0, err3)
+        rt3 = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertIsNone(rt3.get("activePower"))
+
+        # 4. Completing a react barrier refreshes activeSince for the active power
+        rt_bar = {
+            "activePower": "France",
+            "activeSince": 100.0,
+            "barriers": {},
+            "impulsePassers": [],
+        }
+        bridge_common.open_barrier(
+            rt_bar, kind="react", owner="France", label="test", order=["England"],
+            timeout_sec=300.0, mask_secret_passes=True, now=150.0,
+        )
+        handled, delivery, _, _ = bridge_common.record_barrier_reply(rt_bar, "France", "England", "[PASS]", now=250.0)
+        self.assertTrue(handled)
+        self.assertIsNotNone(delivery)
+        self.assertEqual(rt_bar["activeSince"], 250.0)
+
+    def test_bug2_winter_check_exempts_pre_sl_protestant_electorates(self):
+        # Clean out default Vienna/Paris units so only our Electorate test pieces exist
+        self.bridge.map_pieces = [
+            {"id": "mai_hex", "basicName": "Mainz", "name": "N", "location": "Mainz", "zone": "", "properties": {"Electorate": "true", "Status": "12", "Unrest": "N"}},
+            {"id": "tri_hex", "basicName": "Trier", "name": "N", "location": "Trier", "zone": "", "properties": {"Electorate": "true", "Status": "12", "Unrest": "N"}},
+            {"id": "prot_mai", "basicName": "Protestant 1", "name": "1 Protestant regular", "location": "Mainz", "zone": "", "properties": {}},
+            {"id": "prot_tri", "basicName": "Protestant 1", "name": "1 Protestant regular", "location": "Trier", "zone": "", "properties": {}},
+        ]
+        self.bridge.global_props["SLeague"] = "no"
+
+        # Pre-SL: Protestant Electorate regulars in converted Electorates are CLEAN
+        rc, out, err = _run_his(["--config", self.cfg_path, "winter-check"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("CLEAN", out)
+
+        # Pre-SL: A French regular in Hapsburg-controlled Mainz is STILL flagged as hostile!
+        self.bridge.map_pieces.append(
+            {"id": "fr_mai", "basicName": "France 1", "name": "1 French regular", "location": "Mainz", "zone": "", "properties": {}}
+        )
+        rc2, out2, err2 = _run_his(["--config", self.cfg_path, "winter-check"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("HOSTILE OCCUPANTS Mainz", out2)
+
+        # Post-SL: Protestant troops in Hapsburg-controlled Electorates ARE flagged as hostile!
+        self.bridge.map_pieces.pop()
+        self.bridge.global_props["SLeague"] = "yes"
+        rc3, out3, err3 = _run_his(["--config", self.cfg_path, "winter-check"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("HOSTILE OCCUPANTS Mainz", out3)
+        self.assertIn("HOSTILE OCCUPANTS Trier", out3)
+
+    def test_bug3_new_world_uncharted_pool_draw_roll_cascade_and_circumnav(self):
+        self.bridge.global_props.update({
+            "MississippiDiscovery": "France",
+            "IncaConquered": "Hapsburg",
+        })
+        self.bridge.map_pieces.extend([
+            {
+                "id": "nw_he",
+                "basicName": "Hapsburg Exploration",
+                "name": "Hapsburg Exploration",
+                "zone": "Crossing Atlantic",
+                "location": "Crossing Atlantic",
+                "commands": [{"name": "Charts Available"}, {"name": "Delete"}],
+            },
+            {
+                "id": "nw_fe",
+                "basicName": "French Exploration",
+                "name": "French Exploration",
+                "zone": "Crossing Atlantic",
+                "location": "Crossing Atlantic",
+                "commands": [{"name": "Delete"}],
+            },
+            {
+                "id": "nw_hc",
+                "basicName": "Hapsburg Conquest",
+                "name": "Hapsburg Conquest",
+                "zone": "Crossing Atlantic",
+                "location": "Crossing Atlantic",
+                "commands": [{"name": "Delete"}],
+            },
+            {
+                "id": "nw_merc",
+                "basicName": "+2 Mercator",
+                "name": "+2 Mercator",
+                "zone": "Crossing Atlantic",
+                "location": "Crossing Atlantic",
+                "commands": [],
+            },
+            {
+                "id": "exp_desoto",
+                "basicName": "DeSoto",
+                "name": "DeSoto",
+                "location": "Seville",
+                "zone": "",
+                "properties": {"Nationality": "Hapsburg"},
+                "commands": [{"name": "Circumnavigates"}, {"name": "Pacific Strait"}, {"name": "Great Lakes"}, {"name": "Amazon River"}, {"name": "Lost at Sea"}],
+            },
+            {
+                "id": "exp_devaca",
+                "basicName": "De Vaca",
+                "name": "De Vaca",
+                "location": "Seville",
+                "zone": "",
+                "properties": {"Nationality": "Hapsburg"},
+                "commands": [{"name": "Lost at Sea"}],
+            },
+            {
+                "id": "exp_cartier",
+                "basicName": "Cartier",
+                "name": "Cartier",
+                "location": "Corunna",
+                "zone": "",
+                "properties": {"Nationality": "French"},
+                "commands": [{"name": "Circumnavigates"}, {"name": "Great Lakes"}, {"name": "Amazon River"}, {"name": "Lost at Sea"}],
+            },
+            {
+                "id": "conq_pizarro",
+                "basicName": "Pizarro",
+                "name": "Pizarro",
+                "location": "Seville",
+                "zone": "",
+                "properties": {"Nationality": "Hapsburg"},
+                "commands": [{"name": "Aztecs"}, {"name": "Maya"}, {"name": "Killed by Natives"}],
+            },
+        ])
+
+        # 1. Status detects -1 Uncharted via 'Charts Available' command + De Vaca(0) in Seville pool
+        rc, out, err = _run_his(["--config", self.cfg_path, "new-world", "--json"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        exps_by_p = {e["power"]: e for e in data["explorations"]}
+        self.assertTrue(exps_by_p["Hapsburgs"]["uncharted"])
+        self.assertEqual(exps_by_p["Hapsburgs"]["chartsCmd"], "Charts Available")
+        self.assertFalse(exps_by_p["France"]["uncharted"])
+        haps_pool = {x["name"]: x["rating"] for x in data["availableExplorers"]["Hapsburgs"]}
+        self.assertEqual(haps_pool.get("De Vaca"), 0)
+        self.assertEqual(haps_pool.get("DeSoto"), 2)
+
+        # 2. --draw sorts highest Explorer rating first (Cartier +3 before DeSoto +2) & transitions phase
+        rc2, out2, err2 = _run_his(
+            ["--config", self.cfg_path, "new-world", "--draw", "--explorer", "Hapsburgs=DeSoto,France=Cartier", "--conquistador", "Hapsburgs=Pizarro"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc2, 0, err2)
+        draw_section = out2.split("=== Random Draw & Resolution Order", 1)[1]
+        self.assertLess(draw_section.index("Cartier"), draw_section.index("DeSoto"))
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt.get("phase"), "newworld")
+        self.assertIsNone(rt.get("activePower"))
+
+        # 3. --roll applies -1 Uncharted and +2 Mercator (net +1 for Hapsburgs; mock dice=[6,4]=10 -> 13) + prints flip command
+        rc3, out3, err3 = _run_his(
+            ["--config", self.cfg_path, "new-world", "--roll", "--explorer", "Hapsburgs=DeSoto,France=Cartier", "--conquistador", "Hapsburgs=Pizarro"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("[EXPLORATION] Hapsburgs (DeSoto): 2d6=[6, 4] + rating(+2) + mod(+1) = 13", out3)
+        self.assertIn("Charts Available", out3)
+        self.assertIn("10+ CHOICE", out3)
+        self.assertIn("--circumnavigate Hapsburgs=DeSoto", out3)
+
+        # 4. --circumnavigate never includes -1 Uncharted (mock dice=[6,4]=10 + 2 rating + 2 Mercator = 14 -> Circumnav 12+!)
+        rc4, out4, err4 = _run_his(
+            ["--config", self.cfg_path, "new-world", "--circumnavigate", "Hapsburgs=DeSoto"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc4, 0, err4)
+        self.assertIn("[CIRCUMNAV] Hapsburgs (DeSoto): 2d6=[6, 4] + rating(+2) + mod(+2) = 14", out4)
+        self.assertIn("./his draw 1 --to Hapsburgs", out4)
+
+        # 5. Pure outcome cascade checks (claimed Mississippi -> Great Lakes; claimed Inca -> Aztecs; 14 -> 12+)
+        o_exp = board.resolve_new_world_outcome("exploration", 9, {"MississippiDiscovery"}, ["Great Lakes", "Lost at Sea"])
+        self.assertEqual(o_exp["claimedProp"], "GreatLakesDiscovery")
+        self.assertEqual(o_exp["command"], "Great Lakes")
+        o_conq = board.resolve_new_world_outcome("conquest", 11, {"IncaConquered"}, ["Aztecs", "Incas"])
+        self.assertEqual(o_conq["claimedProp"], "AztecsConquered")
+        self.assertEqual(o_conq["command"], "Aztecs")
+        o_circ = board.resolve_new_world_outcome("circumnavigation", 14, set(), ["Circumnavigates"])
+        self.assertEqual(o_circ["status"], "circumnavigated_card")
+        self.assertTrue(o_circ["drawCard"])
+
+    def test_bug4_vp_audit_electorates_and_maya_1vp(self):
+        map_json = board.load_map_json()
+        # Mock state has Wittenberg (Protestant ctrl & rel = 1 clean Electorate) + 5 Hapsburg Electorates
+        base_state = {
+            "turn": {"turn": 1},
+            "globalProperties": {
+                "SLeague": "no",
+                "MayaConquered": "Hapsburg",
+                "OttomanVP": "0", "HapsburgVP": "3", "EnglandVP": "0",
+                "FranceVP": "2", "PapacyVP": "15", "ProtestantVP": "2",
+                "ProtestantSpaces": "1",
+            },
+            "maps": {
+                "Map": {"pieces": self.bridge.map_pieces},
+                "Power Cards": {"pieces": self.bridge.pc_pieces},
+                "Religion": {"pieces": []},
+            },
+        }
+        audit_pre = board.compute_vp_audit(base_state, map_json)
+        # Protestant gets 2 VP for 1 clean Protestant-controlled & Protestant-religion Electorate
+        self.assertEqual(audit_pre["breakdown"]["Protestant"]["parts"]["electorates"], 2)
+        # Hapsburgs gets 0 Electorate VP pre-SL, and MayaConquered = 1 VP (NOT 2!)
+        self.assertNotIn("electorates", audit_pre["breakdown"]["Hapsburgs"]["parts"])
+        self.assertEqual(audit_pre["breakdown"]["Hapsburgs"]["parts"]["newWorld"], 1)
+        haps_keys_vp = audit_pre["breakdown"]["Hapsburgs"]["parts"]["keys"]
+        self.assertEqual(audit_pre["breakdown"]["Hapsburgs"]["computed"], haps_keys_vp + 1)
+
+        # Post-SL: Hapsburgs gets +1 VP per clean Hapsburg-controlled Electorate (5 clean -> +5 VP!)
+        base_state["globalProperties"]["SLeague"] = "yes"
+        audit_post = board.compute_vp_audit(base_state, map_json)
+        self.assertEqual(audit_post["breakdown"]["Hapsburgs"]["parts"]["electorates"], 5)
+        self.assertEqual(audit_post["breakdown"]["Hapsburgs"]["computed"], haps_keys_vp + 5 + 1)
+
+        # Bonus VP marker for Maya also scores +1 (not +2)
+        base_state["maps"]["Power Cards"]["pieces"] = list(self.bridge.pc_pieces) + [
+            {"id": "b_maya", "basicName": "Maya", "name": "Maya", "zone": "Hapsburg Bonus VP"}
+        ]
+        audit_bonus = board.compute_vp_audit(base_state, map_json)
+        self.assertEqual(audit_bonus["breakdown"]["Hapsburgs"]["parts"]["bonusMarkers"], 1)
+        self.assertNotIn("newWorld", audit_bonus["breakdown"]["Hapsburgs"]["parts"])
+
+    def test_bug5_phase_transitions_clear_stale_runtime(self):
+        def _seed_stale():
+            bridge_common.save_runtime_atomic(self.cfg_path, {
+                "diplomacyOpen": False,
+                "phase": "action",
+                "consecutivePasses": 5,
+                "activePower": "Hapsburgs",
+                "activeSince": time.time() - 60.0,
+                "impulse": {"power": "Hapsburgs", "card": "Charles V", "cpBudget": 5, "cpSpent": 3, "refoSpaces": [], "debaterBonusUsed": False, "siegesStarted": [], "battleLosers": []},
+                "impulsePassers": ["France"],
+                "barriers": {},
+            })
+
+        # 1. Winter poll clears activePower, passes & phase
+        _seed_stale()
+        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+            rc, _, err = _run_his(["--config", self.cfg_path, "poll", "--to", "all", "--label", "Winter 19.3", "Return troops"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc, 0, err)
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt["phase"], "winter")
+        self.assertEqual(rt["consecutivePasses"], 0)
+        self.assertIsNone(rt["activePower"])
+
+        # 2. winter-cleanup resets phase/passes/activePower/impulse
+        _seed_stale()
+        rc2, _, err2 = _run_his(["--config", self.cfg_path, "winter-cleanup", "--no-checkpoint"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc2, 0, err2)
+        rt2 = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt2["phase"], "winter")
+        self.assertEqual(rt2["consecutivePasses"], 0)
+        self.assertIsNone(rt2["activePower"])
+        self.assertEqual(rt2["impulse"]["cpSpent"], 0)
+
+        # 3. turn next resets to card_draw
+        _seed_stale()
+        rc3, _, err3 = _run_his(["--config", self.cfg_path, "turn", "next", "--no-checkpoint"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc3, 0, err3)
+        rt3 = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt3["phase"], "card_draw")
+        self.assertEqual(rt3["consecutivePasses"], 0)
+        self.assertIsNone(rt3["activePower"])
+
+        # 4. memory resets to end_of_turn
+        _seed_stale()
+        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+            rc4, _, err4 = _run_his(["--config", self.cfg_path, "memory", "--turn", "1"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc4, 0, err4)
+        rt4 = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt4["phase"], "end_of_turn")
+        self.assertEqual(rt4["consecutivePasses"], 0)
+        self.assertIsNone(rt4["activePower"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

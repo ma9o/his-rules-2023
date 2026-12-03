@@ -69,7 +69,7 @@
       {"roll": "4 or less", "result": "Explorer is lost at sea"}
     ],
     "circumnavigationTable": [
-      {"roll": "12", "result": "Circumnavigates (3 VP), bringing home huge cargo of spice! (draw 1 card immediately)"},
+      {"roll": "12+", "result": "Circumnavigates (3 VP), bringing home huge cargo of spice! (draw 1 card immediately)"},
       {"roll": "10-11", "result": "Circumnavigates! (3 VP)"},
       {"roll": "9", "result": "Speared by islanders"},
       {"roll": "8", "result": "Captured by Portuguese"},
@@ -103,7 +103,7 @@
       }
     },
     "explorers": {
-      "Hapsburgs": {"Magellan": 4, "Orellana": 3, "DeSoto": 2, "Leon": 1, "Cabot": 1, "Narvaez": -1},
+      "Hapsburgs": {"Magellan": 4, "Orellana": 3, "DeSoto": 2, "Leon": 1, "Cabot": 1, "De Vaca": 0, "Narvaez": -1},
       "England":   {"Chancellor": 1, "Rut": 1, "Cabot": 1, "Willoughby": 0},
       "France":    {"Cartier": 3, "Verrazano": 2, "Cabot": 1, "Roberval": 0}
     },

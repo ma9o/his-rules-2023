@@ -806,6 +806,8 @@ def check_winter_violations(
     decoded: Dict[str, dict],
     sea_pieces: Dict[str, List[dict]],
     diplo: DiplomacyState,
+    *,
+    sl_active: bool = False,
 ) -> List[str]:
     """Audit board for Rule 19.3 Winter violations (sea units, unfortified stacks, overstacks, hostile occupants)."""
     violations: List[str] = []
@@ -829,7 +831,15 @@ def check_winter_violations(
             if not sp["capital"] and total > 4:
                 violations.append(f"OVERSTACK {sp_name} [{sp['controller']}]: {total} > 4 unit(s) ({u_desc}) in non-capital fort")
             ctrl_allies = diplo.allies_of(sp["controller"])
-            non_friendly = [k for k in owners if k not in ctrl_allies and diplo.major_controller(k) not in ctrl_allies]
+            non_friendly = []
+            for k in owners:
+                if k in ctrl_allies or diplo.major_controller(k) in ctrl_allies:
+                    continue
+                # Rule 21.6: Prior to the Schmalkaldic League, Protestant Electorate regulars
+                # legally garrison Protestant-religion Electorates despite Hapsburg political control.
+                if (not sl_active) and k == "Protestant" and sp["electorate"] and sp["religion"] == "Protestant":
+                    continue
+                non_friendly.append(k)
             if non_friendly:
                 violations.append(f"HOSTILE OCCUPANTS {sp_name} [ctrl={sp['controller']}]: enemy units ({u_desc}) must withdraw")
     return violations

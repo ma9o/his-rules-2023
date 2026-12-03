@@ -95,6 +95,7 @@ from .turn import (
     _keys_vp_for_power,
     _match_nw_table_row,
     _match_ruler_entry,
+    _nw_match_piece_cmd,
     _prot_track_vp,
     check_pass_legality,
     compute_new_world_plan,
@@ -102,6 +103,7 @@ from .turn import (
     compute_turn_draw_counts,
     compute_vp_audit,
     get_ruler_admin_rating,
+    resolve_new_world_outcome,
 )
 from .units import (
     _flip_cmd_for_kind,
@@ -223,6 +225,8 @@ __all__ = [
     "_prot_track_vp",
     "compute_vp_audit",
     "_match_nw_table_row",
+    "_nw_match_piece_cmd",
+    "resolve_new_world_outcome",
     "compute_new_world_plan",
     "compute_sitrep_alerts",
 ]

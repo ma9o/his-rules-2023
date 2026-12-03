@@ -40,6 +40,7 @@ from his_cli.domain.movement import (
     trace_loc,
 )
 from his_cli.domain.religion import extract_active_debaters, plan_electorate_deploy
+from his_cli.domain.turn import _nw_match_piece_cmd, compute_new_world_plan, compute_vp_audit, resolve_new_world_outcome
 from his_cli.domain.units import (
     build_pool_return_actions,
     check_winter_violations,
@@ -90,6 +91,8 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertIs(board.extract_active_debaters, domain.extract_active_debaters)
         self.assertIs(board.check_winter_violations, domain.check_winter_violations)
         self.assertIs(board.plan_winter_cleanup, domain.plan_winter_cleanup)
+        self.assertIs(board._nw_match_piece_cmd, domain._nw_match_piece_cmd)
+        self.assertIs(board.resolve_new_world_outcome, domain.resolve_new_world_outcome)
         self.assertEqual(LAND_UNIT_KINDS, ("regular", "mercenary", "cavalry"))
         self.assertEqual(NAVAL_UNIT_KINDS, ("squadron", "corsair"))
         self.assertEqual(POOL_RETURN_COORDS, (200, 200))
@@ -429,6 +432,90 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertEqual(vienna_added, ["p_hap_1"])
         self.assertEqual(val_added, ["p_hap_2"])
         self.assertTrue(any(a["op"] == "move" and a["pieceId"] == "hap_val" and a["map"] == "Land/Naval Units" for a in by_cap["Valladolid"]["actions"]))
+
+    def test_winter_check_pre_sl_electorate_and_vp_audit_new_world_sync(self) -> None:
+        mainz = self.map_json["spaces"]["Mainz"]
+        witt = self.map_json["spaces"]["Wittenberg"]
+        trier = self.map_json["spaces"]["Trier"]
+        aug = self.map_json["spaces"]["Augsburg"]
+        bra = self.map_json["spaces"]["Brandenburg"]
+        col = self.map_json["spaces"]["Cologne"]
+        live_map = {
+            "pieces": [
+                _piece("hex_mai", name="N", loc="Mainz", x=mainz["x"], y=mainz["y"], props={"Status": "12"}),
+                _piece("prot_mai", name="1 Protestant regular", basic="Protestant 1", loc="Mainz", x=mainz["x"], y=mainz["y"]),
+                _piece("hex_witt", name="N", loc="Wittenberg", x=witt["x"], y=witt["y"], props={"Status": "16"}),
+                _piece("hex_tri", name="N", loc="Trier", x=trier["x"], y=trier["y"], props={"Status": "2"}),
+                _piece("hex_aug", name="N", loc="Augsburg", x=aug["x"], y=aug["y"], props={"Status": "2"}),
+                _piece("hex_bra", name="N", loc="Brandenburg", x=bra["x"], y=bra["y"], props={"Status": "2"}),
+                _piece("hex_col", name="N", loc="Cologne", x=col["x"], y=col["y"], props={"Status": "2"}),
+            ]
+        }
+        decoded, seas = decode_spaces(live_map, self.map_json)
+        diplo = DiplomacyState.from_map(live_map)
+        self.assertEqual(check_winter_violations(decoded, seas, diplo, sl_active=False), [])
+        post_sl = check_winter_violations(decoded, seas, diplo, sl_active=True)
+        self.assertTrue(any("HOSTILE OCCUPANTS Mainz" in v for v in post_sl))
+
+        # VP Audit: Protestant Electorates = 2 VP each; Hapsburgs Electorates = 1 VP post-SL only; Maya = 1 VP
+        state_pre = {
+            "turn": {"turn": 1},
+            "globalProperties": {"SLeague": "no", "MayaConquered": "Hapsburg"},
+            "maps": {"Map": live_map, "Power Cards": {"pieces": []}, "Religion": {"pieces": []}},
+        }
+        audit_pre = compute_vp_audit(state_pre, self.map_json, self.tables_json)
+        self.assertFalse(audit_pre["sLeagueActive"])
+        self.assertEqual(audit_pre["breakdown"]["Protestant"]["parts"]["electorates"], 2)
+        self.assertNotIn("electorates", audit_pre["breakdown"]["Hapsburgs"]["parts"])
+        self.assertEqual(audit_pre["breakdown"]["Hapsburgs"]["parts"]["newWorld"], 1)
+
+        state_post = {
+            **state_pre,
+            "globalProperties": {"SLeague": "yes", "MayaConquered": "Hapsburg"},
+        }
+        audit_post = compute_vp_audit(state_post, self.map_json, self.tables_json)
+        self.assertTrue(audit_post["sLeagueActive"])
+        self.assertEqual(audit_post["hapsElectoratesClean"], 5)
+        self.assertEqual(audit_post["breakdown"]["Hapsburgs"]["parts"]["electorates"], 5)
+
+        # New World cascade + command matching
+        self.assertEqual(_nw_match_piece_cmd(["Circumnavigates", "Circumnavigates!"], ["Circumnavigates!", "Lost at Sea"]), "Circumnavigates!")
+        self.assertEqual(_nw_match_piece_cmd(["St. Lawrence River", "St Lawrence River"], ["St. Lawrence River", "Lost at Sea"]), "St. Lawrence River")
+        out_exp = resolve_new_world_outcome("exploration", 9, {"MississippiDiscovery"}, ["Great Lakes"], self.tables_json)
+        self.assertEqual(out_exp["claimedProp"], "GreatLakesDiscovery")
+        self.assertEqual(out_exp["command"], "Great Lakes")
+        out_circ = resolve_new_world_outcome("circumnavigation", 12, set(), ["Circumnavigates!"], self.tables_json)
+        self.assertEqual(out_circ["status"], "circumnavigated_card")
+        self.assertTrue(out_circ["drawCard"])
+
+        nw_state = {
+            "globalProperties": {},
+            "maps": {
+                "Map": {
+                    "pieces": [
+                        {
+                            "id": "nw_he",
+                            "basicName": "Hapsburg Exploration",
+                            "name": "Hapsburg Exploration",
+                            "zone": "Crossing Atlantic",
+                            "location": "Crossing Atlantic",
+                            "commands": [{"name": "Charts Available"}],
+                        },
+                        {
+                            "id": "exp_dv",
+                            "basicName": "De Vaca",
+                            "name": "De Vaca",
+                            "location": "Seville",
+                            "properties": {"Nationality": "Hapsburg"},
+                            "commands": [],
+                        },
+                    ]
+                }
+            },
+        }
+        nw_plan = compute_new_world_plan(nw_state, self.tables_json)
+        self.assertTrue(nw_plan["explorations"][0]["uncharted"])
+        self.assertEqual(nw_plan["availableExplorers"]["Hapsburgs"][0]["name"], "De Vaca")
 
 
 if __name__ == "__main__":
