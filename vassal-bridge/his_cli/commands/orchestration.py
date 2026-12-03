@@ -954,6 +954,43 @@ def reset_panes(
     return 0
 
 
+_EXPLICIT_REACT_TAILS: Dict[str, str] = {
+    "debate_german": 'or `"[HERE I STAND]"`.',
+    "event": 'or `"[RESPONSE] ..."`.',
+    "papal_bull_cranmer": 'or `"[RESPONSE] ..."`.',
+    "halleys_comet": 'or `"[RESPONSE] ..."`.',
+    "piracy": 'or `"[RESPONSE] ..."`.',
+    "field_battle_step1": 'or `"[RESPONSE] ..."`.',
+    "assault_post": 'or `"[RESPONSE] ..."`.',
+    "field_battle_combat": 'or `"[COMBAT CARD] ..."`.',
+    "field_battle_post": 'or `"[COMBAT CARD] ..."`.',
+    "naval_combat": 'or `"[COMBAT CARD] ..."`.',
+    "naval_combat_post": 'or `"[COMBAT CARD] ..."`.',
+    "naval_intercept": 'or `"[RESPONSE] Professional Rowers ..."`.',
+    "naval_avoid": 'or `"[RESPONSE] Professional Rowers ..."`.',
+    "naval_move": "or declare `[INTERCEPT]` / `[AVOID]` / `[RESPONSE]`.",
+    "naval_transport": "or declare `[INTERCEPT]` / `[AVOID]` / `[RESPONSE]`.",
+    "assault": 'or `"[RESPONSE] ..."` / `"[COMBAT CARD] ..."`.',
+}
+_DEFAULT_EXPLICIT_REACT_TAIL = "or declare `[INTERCEPT]` / `[AVOID]` / `[WITHDRAW]` / `[RESPONSE]`."
+
+
+def _react_reply_hint(trigger: str, is_explicit: bool, reply_cmd: str) -> str:
+    """Return a trigger-tailored reply hint for explicit or secret react targets."""
+    if is_explicit:
+        tail = _EXPLICIT_REACT_TAILS.get(trigger, _DEFAULT_EXPLICIT_REACT_TAIL)
+        return f'Reply via `{reply_cmd} "[PASS]"` {tail}'
+    pass_hint = (
+        '`"[PASS]"` (or `"[PASS IMPULSE]"` to skip further routine checks this impulse)'
+        if trigger in IMPULSE_OPT_OUT_TRIGGERS
+        else '`"[PASS]"`'
+    )
+    return (
+        f"Do you play an applicable Response/Combat card? "
+        f'Reply via `{reply_cmd}` with {pass_hint} or `"[RESPONSE] ..."`.'
+    )
+
+
 def check_reactions(
     ctx: CliContext,
     *,
@@ -1192,21 +1229,12 @@ def check_reactions(
         out: List[Tuple[str, str, str]] = []
         reply_cmd = f"./his send --to {reply_owner_role}"
         for role in all_targets:
-            if role in explicit_ai:
-                msg_txt = (
-                    f"[REACT from {from_role} | {clean_label}] {body_desc}{ctx_str}.{extra_q} "
-                    f"Reply via `{reply_cmd} \"[PASS]\"` or declare `[INTERCEPT]` / `[AVOID]` / `[WITHDRAW]` / `[RESPONSE]` / `[COMBAT CARD]`."
-                )
+            is_explicit = role in explicit_ai
+            hint = _react_reply_hint(norm_trigger, is_explicit, reply_cmd)
+            if is_explicit:
+                msg_txt = f"[REACT from {from_role} | {clean_label}] {body_desc}{ctx_str}.{extra_q} {hint}"
             else:
-                pass_hint = (
-                    "`\"[PASS]\"` (or `\"[PASS IMPULSE]\"` to skip further routine checks this impulse)"
-                    if norm_trigger in IMPULSE_OPT_OUT_TRIGGERS
-                    else "`\"[PASS]\"`"
-                )
-                msg_txt = (
-                    f"[RESPONSE CHECK from {from_role} | {clean_label}] {body_desc}.{extra_q} "
-                    f"Do you play an applicable Response/Combat card? Reply via `{reply_cmd}` with {pass_hint} or `\"[RESPONSE] ...\"`."
-                )
+                msg_txt = f"[RESPONSE CHECK from {from_role} | {clean_label}] {body_desc}.{extra_q} {hint}"
             out.append((role, panes[role], msg_txt))
         return out
 

@@ -6,6 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 import json
 import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set
@@ -37,6 +38,7 @@ from his_cli.domain import (
     find_shortest_land_path,
     format_all_forces_lines,
     format_leader_badge,
+    format_validation_lines,
     infer_piece_owner,
     is_schmalkaldic_active,
     load_cards_json,
@@ -46,10 +48,12 @@ from his_cli.domain import (
     resolve_space_name,
     space_has_jesuit,
     trace_friendly_path,
+    validate_refo_posthoc,
 )
 from his_cli.infra import (
     MAJOR_POWERS,
     cursor_path_for,
+    default_impulse_ledger,
     http_get_json,
     http_post_json,
     load_runtime,
@@ -57,6 +61,7 @@ from his_cli.infra import (
     normalize_power,
     normalize_role,
     parse_dice_results,
+    record_impulse_cp,
     repo_root,
     split_csv_args,
     update_impulse_runtime,
@@ -274,6 +279,212 @@ def _fetch_log_delta(
     return eff_since, latest_seq, entries, data
 
 
+_AUDIT_ACTOR_PATTERNS = (
+    re.compile(r"^<human \(([^)]+)\)>", re.IGNORECASE),
+    re.compile(r"^<([^>]+)>\s*-"),
+    re.compile(r"^\*\s*\[([^\]]+)\]"),
+    re.compile(r"^\*\*\s+([A-Za-z]+)\s+rolls\b", re.IGNORECASE),
+    re.compile(r"^\*\s+([A-Za-z]+)\s+(?:plays?|discards?)\b", re.IGNORECASE),
+)
+_AUDIT_SYSTEM_RE = re.compile(r"^(?:-\s+(?:Saving game|Game Saved|Loading game)|\*+\s+HTTP Bridge)", re.IGNORECASE)
+_AUDIT_SUSPICIOUS_RE = re.compile(
+    r"\[VALIDATION VIOLATION\]|\[VALIDATION WARNING\]|\[DRIFT|\b(?:VALIDATION VIOLATION|BLOCKED:|FORBIDDEN:|ILLEGAL)\b|^\s*ERROR:|\[HOLD\]|\bUndid\s+\d+\s+VASSAL",
+    re.IGNORECASE,
+)
+_AUDIT_DEFENSE_HEADER_RE = re.compile(
+    r"^\*\s*\[([^\]]+)\]\s+(?:Reformation|Counter-Refo|.*Debate|.*Battle|Naval|Piracy)\b.*—\s*\w+",
+    re.IGNORECASE,
+)
+
+
+def _classify_log_entry(text: str) -> tuple:
+    """Extract explicit actor (if any), action tags, and suspicious flag from a VASSAL log line."""
+    actor: Optional[str] = None
+    if _AUDIT_SYSTEM_RE.search(text):
+        actor = "System"
+    else:
+        for pat in _AUDIT_ACTOR_PATTERNS:
+            m = pat.search(text)
+            if m:
+                raw_a = m.group(1).strip()
+                norm_a = normalize_role(raw_a)
+                actor = norm_a or raw_a
+                break
+
+    tags: List[str] = []
+    if "[ACT]" in text:
+        tags.append("act")
+    if not _AUDIT_SYSTEM_RE.search(text):
+        if re.search(r"\b(?:plays?|discards?)\b", text, re.IGNORECASE):
+            tags.append("card_play")
+        if re.search(r"\brolls\s+\d+\s*d6\b", text, re.IGNORECASE):
+            tags.append("roll")
+        if re.search(r"\b(?:moves?\s+from|marches?|sails?|deploys?|retreats?|added\s+to|removed\s+from|sent\s+to|returned\s+to)\b|Crossing Atlantic", text, re.IGNORECASE):
+            tags.append("movement")
+        if re.search(r"\b(?:captures?|captured|is\s+now\s+controlled\s+by|Key\s+capture)\b", text, re.IGNORECASE):
+            tags.append("capture")
+        if re.search(r"\b(?:reforms|counter-reforms|converted\s+to|unrest|flips?)\b", text, re.IGNORECASE):
+            tags.append("flip")
+        if re.search(r"^\s*<[^>]+>\s*-.*@(?:Ottoman|Hapsburgs|England|France|Papacy|Protestant|GM)\b", text, re.IGNORECASE):
+            tags.append("baton")
+
+    suspicious = bool(_AUDIT_SUSPICIOUS_RE.search(text))
+    if suspicious:
+        tags.append("flagged")
+    return actor, tags, suspicious
+
+
+def _build_log_audit(
+    entries: List[dict],
+    state: dict,
+    map_json: dict,
+    *,
+    since: int,
+    latest_seq: int,
+    viewer: str,
+) -> dict:
+    """Group VASSAL log entries chronologically by actor/power and attach Turn, Hands, and VP Audit."""
+    groups: List[dict] = []
+    flagged: List[dict] = []
+    current_group: Optional[dict] = None
+    in_defense_roll = False
+
+    for e in entries:
+        seq = int(e.get("seq", 0))
+        text = str(e.get("text") or "")
+        explicit_actor, tags, suspicious = _classify_log_entry(text)
+
+        keep_in_current = False
+        if current_group is not None and current_group["actor"] in MAJOR_POWERS:
+            if explicit_actor and explicit_actor != current_group["actor"]:
+                if _AUDIT_DEFENSE_HEADER_RE.search(text) and any(
+                    re.search(r"\b(?:Reformation|Counter-Refo|Debate|Battle|Naval|Piracy|plays)\b", item["text"], re.IGNORECASE)
+                    for item in current_group["entries"]
+                ):
+                    keep_in_current = True
+                    in_defense_roll = True
+                elif in_defense_roll and re.match(r"^\*\*\s+\w+\s+rolls\b", text, re.IGNORECASE):
+                    keep_in_current = True
+                else:
+                    in_defense_roll = False
+            elif explicit_actor == current_group["actor"]:
+                in_defense_roll = False
+
+        eff_actor = (
+            current_group["actor"]
+            if (keep_in_current and current_group is not None)
+            else (explicit_actor or (current_group["actor"] if current_group else "System"))
+        )
+
+        if current_group is None or (not keep_in_current and explicit_actor is not None and explicit_actor != current_group["actor"]):
+            in_defense_roll = False
+            current_group = {
+                "actor": eff_actor,
+                "startSeq": seq,
+                "endSeq": seq,
+                "counts": Counter(),
+                "entries": [],
+            }
+            groups.append(current_group)
+
+        current_group["endSeq"] = seq
+        for t in tags:
+            current_group["counts"][t] += 1
+        current_group["entries"].append({"seq": seq, "text": text, "tags": tags})
+        if suspicious:
+            flagged.append({"seq": seq, "actor": eff_actor, "text": text})
+
+    for g in groups:
+        g["counts"] = dict(g["counts"])
+
+    hands = state.get("hands") or {}
+    hand_counts = {p: (hands.get(p) or {}).get("count", "?") for p in MAJOR_POWERS}
+    audit = compute_vp_audit(state, map_json)
+    drifts = audit.get("drifts") or []
+    return {
+        "viewer": viewer,
+        "since": since,
+        "latestSeq": latest_seq,
+        "entryCount": len(entries),
+        "turn": audit.get("turn", (state.get("turn") or {}).get("turn", "?")),
+        "seatedSide": state.get("seatedSide") or "?",
+        "logSeq": state.get("logSeq", latest_seq),
+        "hands": hand_counts,
+        "groups": groups,
+        "flagged": flagged,
+        "vpAudit": audit,
+        "vpStatus": "DRIFT" if drifts else "OK",
+        "entries": entries,
+    }
+
+
+def _print_log_audit(report: dict) -> None:
+    entries = report["entries"]
+    span = f"#{entries[0].get('seq')}..#{entries[-1].get('seq')}" if entries else f"after #{report['since']}"
+    print(
+        f"=== GM Baton-Chain Audit (viewer={report['viewer']}, {span}, "
+        f"{report['entryCount']} new entry(s), latestSeq=#{report['latestSeq']}) ==="
+    )
+    print(f"Turn {report['turn']} | Seated: {report['seatedSide']} | LogSeq: #{report['logSeq']}")
+    print("Hands:     " + " | ".join(f"{p} {report['hands'].get(p, '?')}" for p in MAJOR_POWERS))
+
+    groups = report["groups"]
+    print(f"\n--- Chronological Actions ({len(groups)} group(s)) ---")
+    if not groups:
+        print(f"  (no new log entries for {report['viewer']} after #{report['since']})")
+    for idx, g in enumerate(groups, start=1):
+        cnts = g["counts"]
+        summary_bits = [
+            f"{lbl}={cnts[key]}"
+            for key, lbl in (
+                ("act", "act"),
+                ("card_play", "card"),
+                ("roll", "roll"),
+                ("movement", "move"),
+                ("capture", "cap"),
+                ("flip", "flip"),
+                ("baton", "baton"),
+                ("flagged", "FLAG"),
+            )
+            if cnts.get(key)
+        ]
+        meta_s = f" [{', '.join(summary_bits)}]" if summary_bits else ""
+        seq_s = f"#{g['startSeq']}" if g["startSeq"] == g["endSeq"] else f"#{g['startSeq']}..#{g['endSeq']}"
+        print(f"  [{idx}] {g['actor']} ({seq_s}, {len(g['entries'])} line(s)){meta_s}")
+        for item in g["entries"]:
+            tag_s = f"[{','.join(t.upper() for t in item['tags'])}] " if item["tags"] else ""
+            print(f"      #{item['seq']}: {tag_s}{item['text']}")
+
+    flagged = report["flagged"]
+    audit = report["vpAudit"]
+    victory_alerts = audit.get("victoryAlerts") or []
+    print("\n--- Alerts & Suspicious Lines ---")
+    if not flagged and not victory_alerts:
+        print("  (none detected)")
+    else:
+        for f in flagged:
+            print(f"  ! [FLAG] #{f['seq']} ({f['actor']}): {f['text']}")
+        for v in victory_alerts:
+            print(f"  *** {v}")
+
+    print(
+        f"\n--- VP Audit Summary (Turn {audit['turn']} | ProtSpaces={audit['protSpacesClean']} clean, "
+        f"{audit['protSpacesUnrest']} unrest | Status: [{report['vpStatus']}]) ---"
+    )
+    ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
+    for p in ranked:
+        row = audit["breakdown"][p]
+        diff_s = f" [DRIFT {row['diff']:+d}!]" if row["diff"] != 0 else " [OK]"
+        unr_s = f" ({row['keysUnrest']} key unrest!)" if row["keysUnrest"] else ""
+        print(f"  {p:<11} calc={row['computed']:>2} | VASSAL={row['vassal']:>2}{diff_s:<14} | keys={row['keysClean']}{unr_s}")
+    if audit.get("drifts"):
+        print("  [DRIFT] Drifts detected:")
+        for d in audit["drifts"]:
+            print(f"    ! {d}")
+    else:
+        print("  [OK] All VASSAL VP counters match board calculation.")
+
+
 # ==================== Subcommand Handlers ====================
 
 def cmd_status(args: argparse.Namespace, ctx: CliContext) -> int:
@@ -297,6 +508,15 @@ def cmd_log(args: argparse.Namespace, ctx: CliContext) -> int:
         advance=not args.no_advance,
         cursor_file=args.cursor_file,
     )
+    if getattr(args, "audit", False):
+        map_json = load_map_json()
+        state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards,Religion"})
+        report = _build_log_audit(entries, state, map_json, since=since, latest_seq=latest_seq, viewer=ctx.viewer)
+        if ctx.as_json:
+            print(json.dumps(report, indent=2))
+            return 0
+        _print_log_audit(report)
+        return 0
     if ctx.as_json:
         print(json.dumps(data, indent=2))
         return 0
@@ -850,6 +1070,11 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
 
     att_side = "Papacy" if is_counter else "Protestant"
     def_side = "Protestant" if is_counter else "Papacy"
+    cp_cost = int(getattr(args, "cp", 0) or 0)
+    if cp_cost < 0:
+        print("ERROR: --cp must be non-negative.", file=sys.stderr)
+        return 2
+    eff_cp = 0 if bool(getattr(args, "free", False)) else cp_cost
     if not info["eligible"] and not force:
         err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
         print(f"BLOCKED: {sp_name} is INELIGIBLE — {err_msg} (pass --force for special event overrides).", file=sys.stderr)
@@ -913,17 +1138,29 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     hi_def = max(d_def) if d_def else 0
     att_wins = (def_dice == 0 and att_dice > 0) or (hi_att > hi_def) or (hi_att == hi_def and info["attackerWinsTies"] and att_dice > 0)
 
-    def _rec_refo(rt: dict) -> None:
-        imp = rt.get("impulse") or {}
-        if imp.get("power") != att_side:
+    cp_summary = ""
+
+    def _rec_refo(rt: dict) -> tuple:
+        w: Optional[str] = None
+        if eff_cp > 0:
+            imp, w = record_impulse_cp(rt, att_side, eff_cp)
+        else:
+            imp = rt.get("impulse")
+            if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != att_side):
+                imp = default_impulse_ledger(att_side)
             imp["power"] = att_side
         if sp_name not in imp.setdefault("refoSpaces", []):
             imp["refoSpaces"].append(sp_name)
         if deb_bonus:
             imp["debaterBonusUsed"] = True
         rt["impulse"] = imp
+        return imp, w
 
-    update_impulse_runtime(ctx.session_path, ctx.session, _rec_refo)
+    upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _rec_refo)
+    if upd_res:
+        imp, _ = upd_res
+        if imp.get("cpBudget") is not None:
+            cp_summary = f" | Impulse CP: {imp['cpSpent']}/{imp['cpBudget']} ({imp['cpBudget'] - imp['cpSpent']} left)"
 
     applied = False
     deployed_elec: List[str] = []
@@ -940,6 +1177,17 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
                 gp = state.get("globalProperties") or {}
                 sl_active = is_schmalkaldic_active(gp, diplo)
                 deployed_elec, elec_note = deploy_electorate_if_needed(ctx.base_url, live_map, sp_obj, sl_active)
+
+    post_rt = load_runtime(ctx.session_path, ctx.session) if (ctx.session_path and ctx.session) else None
+    val = validate_refo_posthoc(
+        info,
+        att_side,
+        sp_name,
+        is_counter=is_counter,
+        debater_bonus=deb_bonus,
+        cp_cost=eff_cp,
+        runtime=post_rt,
+    )
 
     result_obj = {
         "space": sp_name,
@@ -958,12 +1206,14 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         "applied": applied,
         "deployedElectorateTroops": deployed_elec,
         "electorateNote": elec_note,
+        "cpCost": eff_cp,
+        "validation": val,
     }
     if ctx.as_json:
         print(json.dumps(result_obj, indent=2))
         return 0
 
-    print(f"=== {lbl} ({att_side} {att_dice}d6 vs {def_side} {def_dice}d6) ===")
+    print(f"=== {lbl} ({att_side} {att_dice}d6 vs {def_side} {def_dice}d6){cp_summary} ===")
     if committed_deb:
         print(f"  Committed {committed_deb} (+1d6 bonus)")
     print(f"  {att_side:<10}: {d_att} (high={hi_att})")
@@ -977,6 +1227,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"  Electorate: {elec_note}")
     else:
         print(f"  Result:     {def_side} HOLDS ({hi_def} vs {hi_att}) -> {sp_name} remains {info['religion']}.")
+    for ln in format_validation_lines(val):
+        print(ln)
     return 0
 
 
@@ -1751,6 +2003,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_log.add_argument("--limit", type=int, default=200, help="Max entries to fetch (default: 200)")
     p_log.add_argument("--no-advance", action="store_true", help="Do not advance stored log cursor")
     p_log.add_argument("--cursor-file", default=None, help="Custom cursor file path")
+    p_log.add_argument("--audit", action="store_true", help="GM baton-chain audit: group entries by power, flag violations, show Hands/Turn/VP Audit")
     p_log.set_defaults(func=cmd_log)
 
     p_sp = add_sub("space", aliases=["spaces"], help="Inspect 1+ named spaces/seas OR filter spaces across the map.")
@@ -1781,6 +2034,8 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--no-electorate-troops", action="store_true", help="Skip auto-deploying waiting Electorate Display regulars when converting an Electorate")
     p_refo.add_argument("--debater-bonus", default=None, help="Commit named debater for +1d6 (enforces 1 debater bonus/impulse)")
     p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice (e.g. +1 for 95 Theses / event bonus)")
+    p_refo.add_argument("--cp", type=int, default=0, help="CP spent on this attempt (recorded in impulse ledger unless --free)")
+    p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (e.g. free event attempt)")
     p_refo.add_argument("--force", action="store_true", help="Override eligibility or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
 

@@ -82,6 +82,7 @@ HUMAN_QUICK_CMD_RE = re.compile(r"^/(done|pass|pass-impulse|pause)(?:\s+(.*))?$"
 HARNESS_MSG_PREFIXES: Tuple[str, ...] = (
     "[gm] ",
     "[react ",
+    "[react escalation",
     "[response check ",
     "[secret diplo",
     "[vassal chat ",
@@ -141,10 +142,10 @@ class WatcherConfig:
     wait_timeout_ms: int = 45_000
     enter_delay_sec: Optional[float] = None
     watchdog_enabled: bool = True
-    react_nudge_sec: float = 60.0
+    react_nudge_sec: float = 30.0
     poll_nudge_sec: float = 150.0
     turn_nudge_sec: float = 150.0
-    escalate_after_sec: float = 60.0
+    escalate_after_sec: float = 45.0
     dialog_watch_enabled: bool = True
     dialog_poll_sec: float = 8.0
     fast_human_done: bool = True
@@ -539,11 +540,11 @@ class SessionSupervisor:
     ) -> bool:
         """
         Run the 3-step stall recovery for one pane:
-          1. Dropped-Enter auto-recovery after 12s (returns True when triggered).
+          1. Dropped-Enter auto-recovery after 8s (returns True when triggered).
           2. Single polite nudge if pane is idle past `nudge_threshold`.
           3. GM escalation if stalled past `nudge_threshold + escalate_after_sec`.
         """
-        if age >= 12.0 and (now - enter_retried.get(key, 0.0)) >= 20.0:
+        if age >= 8.0 and (now - enter_retried.get(key, 0.0)) >= 15.0:
             draft = extract_pane_prompt_draft(target)
             if draft:
                 dlow = draft.lower()
@@ -640,7 +641,7 @@ class SessionSupervisor:
         """
         Watch whoever currently holds the active baton (`runtime['activePower']`) when no
         barrier or Diplomacy timer is active:
-          1. Dropped-Enter auto-recovery after 12s
+          1. Dropped-Enter auto-recovery after 8s
           2. Single polite nudge if pane goes idle past `turn_nudge_sec`
           3. Escalation to GM if still stalled past `turn_nudge_sec + escalate_after_sec`
         """
@@ -760,10 +761,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait-ms", type=int, default=45_000, help="Long-poll timeoutMs per /api/log/wait call (default: 45000)")
     p.add_argument("--enter-delay", type=float, default=None, help="Override tmux text-to-Enter delay")
     p.add_argument("--no-watchdog", action="store_true", help="Disable stuck-barrier / dropped-Enter watchdog")
-    p.add_argument("--react-nudge-sec", type=float, default=60.0, help="Seconds before nudging an idle AI on a react barrier (default: 60)")
+    p.add_argument("--react-nudge-sec", type=float, default=30.0, help="Seconds before nudging an idle AI on a react barrier (default: 30)")
     p.add_argument("--poll-nudge-sec", type=float, default=150.0, help="Seconds before nudging an idle AI on a poll barrier (default: 150)")
     p.add_argument("--turn-nudge-sec", type=float, default=150.0, help="Seconds before nudging an idle active-turn AI holding the baton (default: 150)")
-    p.add_argument("--escalate-after-sec", type=float, default=60.0, help="Seconds after nudge before escalating to GM (default: 60)")
+    p.add_argument("--escalate-after-sec", type=float, default=45.0, help="Seconds after nudge before escalating to GM (default: 45)")
     p.add_argument("--no-dialog-watch", action="store_true", help="Disable /api/dialogs modal popup alerts")
     p.add_argument("--dialog-poll-sec", type=float, default=8.0, help="Seconds between /api/dialogs checks (default: 8)")
     p.add_argument("--no-fast-human-done", action="store_true", help="Disable fast-path baton handoff on Human VASSAL chat `/done` / `/pass`")

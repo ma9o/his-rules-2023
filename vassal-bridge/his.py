@@ -8,7 +8,7 @@ by modular command handlers under `his_cli/commands/`:
                    refo, interceptors, path, reach, spring-targets, card,
                    discards, table [leaders], debaters, pool, piece, dialogs,
                    meta, screenshot, vp-audit, winter-check, audit-cards
-  - Actions:       play, deploy, march, sail, build, intercept, avoid, battle,
+  - Actions:       play, deploy, march, sail, build, intercept, avoid, retreat, battle,
                    assault, piracy, adjust/recruit, capture-key, flip, command,
                    move, spawn, delete, prop, roll, chat, button, diplo-mark,
                    activate-minor, draw, track, debate, debater, chateau,
@@ -36,6 +36,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from his_cli.commands import (  # noqa: E402
     CliContext,
+    build_destination_payload,
     register_action_subcommands,
     register_gm_subcommands,
     register_orchestration_subcommands,
@@ -52,7 +53,7 @@ from his_cli.infra import (  # noqa: E402
     parse_dice_results,
 )
 
-__all__ = ["build_parser", "main", "parse_dice_results"]
+__all__ = ["build_destination_payload", "build_parser", "main", "parse_dice_results"]
 
 
 def build_parser() -> argparse.ArgumentParser:

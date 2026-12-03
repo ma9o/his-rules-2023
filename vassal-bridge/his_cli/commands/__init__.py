@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .actions import register_action_subcommands
+from .actions import build_destination_payload, register_action_subcommands
 from .context import (
     CliContext,
     deploy_electorate_if_needed,
@@ -27,6 +27,7 @@ from .queries import register_query_subcommands
 
 __all__ = [
     "CliContext",
+    "build_destination_payload",
     "check_reactions",
     "deliver_briefs",
     "deploy_electorate_if_needed",

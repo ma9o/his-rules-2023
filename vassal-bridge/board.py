@@ -3,7 +3,7 @@
 Backwards-compatible facade re-exporting all Here I Stand domain symbols from `his_cli.domain`.
 
 Existing callers (`his.py`, `gameplay.py`, `orchestrator.py`, `test_harness.py`) can
-continue importing `board` while Wave 2 migrates callers directly to `his_cli.domain`.
+continue importing `board` while callers migrate directly to `his_cli.domain`.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from his_cli.domain import (  # noqa: E402, F401
     LEADER_RATINGS,
     MAX_BOARD_SNAP_DIST_PX,
     MINOR_POWERS,
+    NAVAL_LEADERS,
     NAVAL_UNIT_KINDS,
     NON_CHRISTIAN_SPACES,
     POOL_RETURN_COORDS,
@@ -37,13 +38,19 @@ from his_cli.domain import (  # noqa: E402, F401
     DiplomacyState,
     _LEADER_OWNERS_NORM,
     _LEADER_RATINGS_NORM,
+    _NAVAL_LEADERS_NORM,
     _collect_side_forces,
     _flip_cmd_for_kind,
     _fmt_naval_counts,
     _fmt_unit_counts,
+    _gather_naval_location,
+    _is_naval_or_naval_leader,
     _keys_vp_for_power,
+    _legal_naval_retreats,
     _match_nw_table_row,
     _match_ruler_entry,
+    _naval_piece_owner,
+    _nearest_sea_zone,
     _nw_match_piece_cmd,
     _parse_diplo_pair,
     _pool_power_land_counters,
@@ -53,6 +60,7 @@ from his_cli.domain import (  # noqa: E402, F401
     _roll_matches_spec,
     _select_counters_or_split,
     _solve_exact_subset,
+    _summarize_naval_forces,
     analyze_refo_space,
     build_pool_return_actions,
     build_space_lookup,
@@ -66,6 +74,8 @@ from his_cli.domain import (  # noqa: E402, F401
     compute_chateau_plan,
     compute_field_battle,
     compute_move_reactors,
+    compute_naval_battle,
+    compute_naval_casualties,
     compute_new_world_plan,
     compute_new_world_riches_plan,
     compute_piracy_combat,
@@ -118,11 +128,13 @@ from his_cli.domain import (  # noqa: E402, F401
     plan_intercept_or_avoid,
     plan_key_capture,
     plan_march,
+    plan_retreat,
     plan_sail,
     plan_unit_adjustment,
     plan_winter_cleanup,
     resolve_new_world_outcome,
     resolve_space_name,
+    sea_zone_move_payload,
     space_has_camp_land,
     space_has_fortress,
     space_has_jesuit,
@@ -130,9 +142,18 @@ from his_cli.domain import (  # noqa: E402, F401
     trace_friendly_path,
     trace_loc,
     unit_religious_camp,
+    validate_activate_minor_posthoc,
     validate_build_posthoc,
+    validate_capture_key_posthoc,
     validate_cp_posthoc,
+    validate_debate_posthoc,
+    validate_diplo_mark_posthoc,
     validate_flip_posthoc,
     validate_move_posthoc,
+    validate_piracy_posthoc,
+    validate_play_posthoc,
+    validate_refo_posthoc,
+    validate_track_posthoc,
+    validate_unrest_posthoc,
 )
 from his_cli.domain import __all__  # noqa: E402, F401
