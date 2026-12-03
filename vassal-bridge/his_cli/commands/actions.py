@@ -1,0 +1,1648 @@
+"""Board-mutating gameplay action subcommands for `./his`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+from his_cli.domain import (
+    MINOR_POWERS,
+    POWERS,
+    DiplomacyState,
+    build_space_lookup,
+    compute_assault,
+    compute_field_battle,
+    compute_piracy_combat,
+    decode_spaces,
+    diplomacy_region_name,
+    extract_active_debaters,
+    is_schmalkaldic_active,
+    load_map_json,
+    lookup_dow_cost,
+    minor_power_spaces,
+    plan_key_capture,
+    plan_march,
+    plan_sail,
+    plan_unit_adjustment,
+    resolve_space_name,
+)
+from his_cli.infra import (
+    MAJOR_POWERS,
+    http_get_json,
+    http_post_json,
+    http_request_status,
+    load_runtime,
+    norm_key,
+    normalize_power,
+    normalize_role,
+    parse_dice_results,
+    post_act_silent,
+    record_impulse_card,
+    record_impulse_cp,
+    split_csv_args,
+    update_impulse_runtime,
+)
+
+from .context import (
+    CliContext,
+    SubparserAdder,
+    deploy_electorate_if_needed,
+    match_hand_card,
+    resolve_actor,
+)
+from .orchestration import check_reactions
+
+
+TRACK_SPECS: Dict[str, dict] = {
+    "chateaux": {"kind": "cmd", "piece": "Chateaux VP", "prop": "ChateauxVP", "inc": "Add VP", "dec": "Remove VP", "min": 0, "max": 6},
+    "piracy": {"kind": "cmd", "piece": "Piracy VP", "prop": "PiracyVP", "inc": "Add VP", "dec": "Remove VP", "min": 0, "max": 10},
+    "stpeters-cp": {"kind": "cmd", "piece": "St. Peter's CP", "prop": "StPetersCP", "inc": "Add CP", "dec": "Subtract CP", "min": 0, "max": 5},
+    "stpeters-vp": {"kind": "cmd", "piece": "St. Peter's VP", "prop": "StPetersVP", "inc": "Add VP", "dec": "Remove VP", "min": 0, "max": 5},
+    "german-nt": {"kind": "region", "piece": "German New Testament", "prop": "GermanNTCP", "zone": "New Testament", "min": 0, "max": 6},
+    "english-nt": {"kind": "region", "piece": "English New Testament", "prop": "EnglishNTCP", "zone": "New Testament", "min": 0, "max": 6},
+    "french-nt": {"kind": "region", "piece": "French New Testament", "prop": "FrenchNTCP", "zone": "New Testament", "min": 0, "max": 6},
+    "german-bible": {"kind": "region", "piece": "German Bible", "prop": "GermanBibleCP", "zone": "Bibles", "min": 0, "max": 10},
+    "english-bible": {"kind": "region", "piece": "English Bible", "prop": "EnglishBibleCP", "zone": "Bibles", "min": 0, "max": 10},
+    "french-bible": {"kind": "region", "piece": "French Bible", "prop": "FrenchBibleCP", "zone": "Bibles", "min": 0, "max": 10},
+}
+
+
+# ==================== Helpers ====================
+
+def build_destination_payload(
+    dest_raw: str,
+    map_arg: Optional[str],
+    is_zone: bool,
+    is_deck: bool = False,
+    allow_shorthands: bool = False,
+) -> Dict[str, Any]:
+    """
+    Build destination fields for `/api/pieces/move` or `/api/pieces/spawn`.
+    Lets the bridge's resolveDestination handle exact/accent-insensitive regions & sea zones
+    natively; only consults map.json for prefix/substring disambiguation (or shorthands).
+    """
+    dest = dest_raw.strip()
+    dest_low = norm_key(dest)
+    if allow_shorthands:
+        if dest_low in ("pool", "forcepool", "force pool", "land/naval units"):
+            return {"map": "Land/Naval Units", "x": 200, "y": 200}
+        if dest_low in ("discard", "discard pile"):
+            return {"deck": "Discard Pile"}
+        if dest_low in ("removed", "removed from game"):
+            return {"deck": "Removed From Game"}
+    if is_deck:
+        return {"deck": dest}
+
+    target_map = map_arg or "Map"
+    if norm_key(target_map) != "map":
+        return {"map": target_map, "zone" if is_zone else "region": dest}
+
+    map_json = load_map_json()
+    space_idx, sea_idx = build_space_lookup(map_json)
+    if is_zone:
+        if dest_low in sea_idx:
+            return {"map": "Map", "zone": dest}
+        _, sea_name = resolve_space_name(dest, {}, sea_idx)
+        return {"map": "Map", "zone": sea_name or dest}
+
+    if dest_low in space_idx or dest_low in sea_idx:
+        return {"map": "Map", "region": dest}
+    sp_name, sea_name = resolve_space_name(dest, space_idx, sea_idx)
+    if sp_name:
+        return {"map": "Map", "region": sp_name}
+    if sea_name:
+        return {"map": "Map", "zone": sea_name}
+    return {"map": "Map", "region": dest}
+
+
+# ==================== Card Play & Hand Actions ====================
+
+def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
+    actor = resolve_actor(args, ctx)
+    side = actor if actor in MAJOR_POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None)
+    if not side or side not in MAJOR_POWERS:
+        print("ERROR: Specify a Major Power via HIS_ROLE or --actor <Power>.", file=sys.stderr)
+        return 2
+
+    hand_resp = http_get_json(ctx.base_url, "/api/hand", {"side": side, "viewer": ctx.viewer})
+    pieces = hand_resp.get("pieces") or []
+    matched = match_hand_card(args.card, pieces)
+    info = matched["info"]
+    pc = matched["piece"]
+    cmds = info["commands"]
+
+    if args.give:
+        target_p = normalize_role(args.give)
+        if not target_p or target_p not in MAJOR_POWERS:
+            print(f"ERROR: Unknown --give power '{args.give}'.", file=sys.stderr)
+            return 2
+        give_cmd = next((c for c in cmds if "give" in c.lower() and target_p.lower()[:4] in c.lower()), None)
+        if not give_cmd:
+            print(f"ERROR: No 'Give to {target_p}' command enabled on {info['title']} (available: {cmds}).", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            print(f"[DRY-RUN] {side}: {give_cmd} on #{info['number']} {info['title']} ({pc['id']})")
+            return 0
+        resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": give_cmd, "actor": side})
+        if ctx.as_json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"{side} gave #{info['number']} {info['title']} -> {target_p} via '{give_cmd}'")
+        return 0
+
+    mode = (args.mode or "").strip().lower()
+    if not mode:
+        print("ERROR: Specify --as <cp|event|mandatory|combat|response|discard> or --give <Power>.", file=sys.stderr)
+        return 2
+
+    if mode == "discard":
+        disc_cmd = next((c for c in cmds if "discard" in c.lower()), None)
+        if args.dry_run:
+            print(f"[DRY-RUN] {side}: discard #{info['number']} {info['title']} ({pc['id']})")
+            return 0
+        if disc_cmd:
+            resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": disc_cmd, "actor": side})
+        else:
+            resp = http_post_json(ctx.base_url, "/api/pieces/move", {"pieceId": pc["id"], "deck": "Discard Pile", "actor": side})
+        if ctx.as_json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"{side} discarded #{info['number']} {info['title']} ({info['cp']} CP)")
+        return 0
+
+    def find_cmd(needles: Tuple[str, ...]) -> Optional[str]:
+        for nd in needles:
+            for c in cmds:
+                if nd in c.lower():
+                    return c
+        return None
+
+    chosen_cmd: Optional[str] = None
+    if mode == "cp":
+        chosen_cmd = find_cmd(("play for cp", "cp"))
+    elif mode == "mandatory":
+        chosen_cmd = find_cmd(("play mandatory", "mandatory"))
+    elif mode == "event":
+        chosen_cmd = find_cmd(("play as event", "play mandatory", "event"))
+    elif mode == "combat":
+        chosen_cmd = find_cmd(("play as combat", "combat"))
+    elif mode == "response":
+        chosen_cmd = find_cmd(("play as response", "response"))
+    else:
+        print(f"ERROR: Unknown --as mode '{mode}'. Choose: cp, event, mandatory, combat, response, discard.", file=sys.stderr)
+        return 2
+
+    if not chosen_cmd:
+        print(
+            f"ERROR: Command for --as {mode} not enabled on #{info['number']} {info['title']} (available: {cmds}).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.dry_run and not getattr(args, "react", False):
+        print(f"[DRY-RUN] {side}: '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, id={pc['id']})")
+        return 0
+
+    if getattr(args, "react", False) and mode in ("event", "mandatory"):
+        cat_norm = norm_key(info.get("category") or "")
+        is_mandatory = (mode == "mandatory") or (cat_norm == "mandatory")
+        is_non_papal_home = (cat_norm == "home") and (side != "Papacy")
+        announce_txt = getattr(args, "announce", "") or f"{side} plays {info['title']} as {'Mandatory Event' if is_mandatory else 'Event'}."
+        react_label = getattr(args, "label", "") or f"{side} {info['title']}"
+        rc_react, outcome = check_reactions(
+            ctx,
+            sender=side,
+            trigger="event",
+            to=list(getattr(args, "to", None) or []),
+            mandatory=is_mandatory,
+            non_papal_home=is_non_papal_home,
+            include_halleys=bool(getattr(args, "include_halleys", False)),
+            no_auto_targets=True,
+            label=react_label,
+            announce=announce_txt,
+            dry_run=bool(args.dry_run),
+        )
+        if rc_react != 0:
+            return rc_react
+        if args.dry_run:
+            print(
+                f"[DRY-RUN] {side}: after reaction gate (mandatory={is_mandatory}, nonPapalHome={is_non_papal_home}), "
+                f"would execute '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, id={pc['id']})"
+            )
+            return 0
+        if outcome in ("waiting", "escalated"):
+            print(
+                f"[HOLD] #{info['number']} '{info['title']}' NOT yet executed in VASSAL while reaction check resolves. "
+                f"Once cleared, run: `./his play \"{info['title']}\" --as {mode}` (or `--as discard` if canceled by The Wartburg)."
+            )
+            return 0
+    elif getattr(args, "announce", "") and not args.dry_run:
+        ann = str(args.announce).strip()
+        chat_msg = ann if ann.upper().startswith(("[ACT]", "[INFO]", "[LOG]")) else f"[ACT] {ann}"
+        try:
+            http_post_json(ctx.base_url, "/api/chat", {"actor": side, "message": chat_msg})
+        except Exception as e:
+            print(f"WARN: Could not post [ACT] VASSAL chat announcement: {e}", file=sys.stderr)
+
+    resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pc["id"], "command": chosen_cmd, "actor": side})
+    if mode in ("cp", "mandatory"):
+        cp_val = int(info["cp"]) if info["cp"] is not None and str(info["cp"]).isdigit() else None
+        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_card(rt, side, info["title"], cp_val))
+    elif mode == "event":
+        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_card(rt, side, info["title"], None))
+
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"{side} executed '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, logSeq=#{resp.get('logSeq', '?')})")
+    if mode in ("cp", "mandatory") and info["cp"] is not None:
+        print(f"  Impulse CP budget initialized: {info['cp']} CP")
+    for ln in resp.get("newLogLines") or []:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_draw(args: argparse.Namespace, ctx: CliContext) -> int:
+    caller = ctx.caller_role
+    is_gm = (caller == "GM") or (caller is None and norm_key(ctx.viewer) in ("gm", "omni"))
+
+    target = normalize_role(args.to) if args.to else (caller if caller in MAJOR_POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None))
+    if not target or target not in MAJOR_POWERS:
+        print("ERROR: Specify --to <MajorPower> (or run inside a Power AI pane).", file=sys.stderr)
+        return 2
+
+    if not is_gm:
+        if caller and target != caller:
+            print(f"ERROR: Fog-of-war / guardrail block: {caller} may only draw cards into its own hand.", file=sys.stderr)
+            return 2
+        if args.count < 1 or args.count > 2:
+            print("ERROR: Power AIs may only self-draw 1–2 cards for Event effects (ask GM for larger draws).", file=sys.stderr)
+            return 2
+        if norm_key(args.deck) != "cards":
+            print("ERROR: Power AIs may only self-draw from the main 'Cards' deck.", file=sys.stderr)
+            return 2
+
+    res = http_post_json(
+        ctx.base_url,
+        "/api/decks/draw",
+        {"deck": args.deck, "count": int(args.count), "toSide": target, "actor": caller or target},
+    )
+    if ctx.as_json:
+        print(json.dumps(res, indent=2))
+        return 0
+
+    print(f"Drew {args.count} card(s) from '{args.deck}' -> {target} hand.")
+    post_act_silent(ctx.base_url, caller or target, f"{target} drew {args.count} card(s) from {args.deck}.")
+
+    if target == caller or (not is_gm and target == ctx.viewer):
+        hdata = http_get_json(ctx.base_url, "/api/hand", {"side": target, "viewer": target})
+        pieces = hdata.get("pieces") or []
+        print(f"  {target} hand now has {len(pieces)} card(s): " + ", ".join(str(p.get("name") or p.get("basicName")) for p in pieces))
+    return 0
+
+
+# ==================== March, Sail, Battle, Assault, Piracy ====================
+
+def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
+    power = normalize_role(args.power) if args.power else resolve_actor(args, ctx)
+    if not power or power not in POWERS:
+        print("ERROR: Specify --power <Power> (or run inside a Power AI pane).", file=sys.stderr)
+        return 2
+    actor = ctx.caller_role or power
+
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
+    live_map = state["maps"]["Map"]
+    pool_pieces = (state["maps"].get("Land/Naval Units") or {}).get("pieces") or []
+    gp = state.get("globalProperties") or {}
+    sl_active = is_schmalkaldic_active(gp) if "SLeague" in gp else None
+
+    leaders = split_csv_args(args.leaders if isinstance(args.leaders, list) else [args.leaders]) if args.leaders else None
+    try:
+        plan = plan_march(
+            live_map,
+            pool_pieces,
+            map_json,
+            power,
+            args.origin,
+            args.dest,
+            unit_spec=args.units,
+            leader_names=leaders,
+            move_all=bool(args.all),
+            actor=actor,
+            schmalkaldic_active=sl_active,
+        )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    if plan.get("blockers") and not args.force and not args.dry_run:
+        for b in plan["blockers"]:
+            print(f"BLOCKED: {b}", file=sys.stderr)
+        for w in plan["warnings"]:
+            if w not in plan["blockers"]:
+                print(f"WARN: {w}", file=sys.stderr)
+        print("Re-run with --force to override if permitted by a special card/rule.", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(f"[DRY-RUN] March {power}: {plan['origin']} -> {plan['dest']} ({plan['edgeType']}, {plan['cpCost']} CP)")
+            print(f"  Force: {plan['movingTotal']} unit(s) {plan['movingCounts']} | leaders={plan['leaders']} | cap={plan['commandCap']}")
+            print(f"  Outcome: {plan['outcome']} | ops={len(plan['actions'])}")
+            for n in plan["notes"]:
+                print(f"  Note: {n}")
+            for w in plan["warnings"]:
+                print(f"  WARN: {w}")
+        return 0
+
+    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+
+    cp_warn: Optional[str] = None
+    cp_summary = ""
+    if not args.free:
+        def _upd(rt: dict) -> Tuple[dict, Optional[str]]:
+            imp, w = record_impulse_cp(rt, power, plan["cpCost"])
+            if plan["startsSiege"] and plan["dest"] not in imp["siegesStarted"]:
+                imp["siegesStarted"].append(plan["dest"])
+            return imp, w
+
+        upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _upd)
+        if upd_res:
+            imp, cp_warn = upd_res
+            if imp.get("cpBudget") is not None:
+                cp_summary = f" | Impulse CP: {imp['cpSpent']}/{imp['cpBudget']} ({imp['cpBudget'] - imp['cpSpent']} left)"
+
+    if ctx.as_json:
+        print(json.dumps({**plan, "cpWarning": cp_warn}, indent=2))
+        return 0
+
+    u_desc = ", ".join(f"{v} {k}" for k, v in plan["movingCounts"].items()) or "0 units"
+    ldr_desc = f" + {', '.join(plan['leaders'])}" if plan["leaders"] else ""
+    print(f"Marched {power}: {plan['origin']} -> {plan['dest']} ({plan['edgeType']}, {plan['cpCost']} CP): {u_desc}{ldr_desc}{cp_summary}")
+    for n in plan["notes"]:
+        print(f"  Split: {n}")
+    for w in plan["warnings"]:
+        print(f"  WARN: {w}")
+    if cp_warn:
+        print(f"  WARN: {cp_warn}")
+
+    oc = plan["outcome"]
+    if oc == "siege_empty_fort":
+        print(f"  Status: SIEGE STARTED on empty {plan['dstController']} fort {plan['dest']} (no separate siege marker needed in VASSAL; assault next impulse per Rule 15.1).")
+    elif oc == "contested_fort":
+        print(f"  Status: CONTESTED FORT ({plan['dstEnemyUnits']} defender(s) in {plan['dest']}) — check Field Battle or Withdrawal into Fortifications (siege started if defender withdraws).")
+    elif oc == "field_battle":
+        print(f"  Status: FIELD BATTLE in {plan['dest']} ({plan['dstEnemyUnits']} defender(s)) — run `./his battle {plan['dest']} --origin {plan['origin']}`.")
+    elif oc == "unfortified_capture":
+        print(f"  Status: UNFORTIFIED ENEMY SPACE ({plan['dstController']}) — flip control via `./his flip {plan['dest']} --control {power}` if you have LOC.")
+    return 0
+
+
+def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
+    power = normalize_role(args.power) if args.power else resolve_actor(args, ctx)
+    if not power or power not in POWERS:
+        print("ERROR: Specify --power <Power> (or run inside a Power AI pane).", file=sys.stderr)
+        return 2
+    actor = ctx.caller_role or power
+
+    map_json = load_map_json()
+    live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
+    leaders = split_csv_args(args.leaders if isinstance(args.leaders, list) else [args.leaders]) if args.leaders else None
+    try:
+        plan = plan_sail(
+            live_map,
+            map_json,
+            power,
+            args.origin,
+            args.dest,
+            count=args.count,
+            unit_type=args.type,
+            leader_names=leaders,
+            move_all=bool(args.all),
+            actor=actor,
+        )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(f"[DRY-RUN] Sail {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}, leaders={plan['leadersMoved']})")
+            for w in plan["warnings"]:
+                print(f"  WARN: {w}")
+        return 0
+
+    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+    if ctx.as_json:
+        print(json.dumps(plan, indent=2))
+        return 0
+    print(
+        f"Sailed {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}"
+        + (f", leaders={plan['leadersMoved']}" if plan["leadersMoved"] else "")
+        + ")."
+    )
+    print("  Note: 1 CP Naval Move moves ALL your naval units this action (Rule 16.1).")
+    for w in plan["warnings"]:
+        print(f"  WARN: {w}")
+    return 0
+
+
+def cmd_battle(args: argparse.Namespace, ctx: CliContext) -> int:
+    attacker = normalize_role(args.attacker) if args.attacker else resolve_actor(args, ctx)
+    if attacker not in POWERS:
+        print("ERROR: Specify --attacker <Power> (or run inside a Power AI pane).", file=sys.stderr)
+        return 2
+    map_json = load_map_json()
+    live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
+    try:
+        info = compute_field_battle(
+            live_map,
+            map_json,
+            args.space,
+            attacker,
+            origin=args.origin,
+            att_mod=int(args.att_mod),
+            def_mod=int(args.def_mod),
+        )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    roll_res: Optional[dict] = None
+    if args.roll:
+        if info["attDice"] <= 0 or info["defDice"] <= 0:
+            print("ERROR: Both sides must have >0 dice to roll a Field Battle.", file=sys.stderr)
+            return 2
+        def_actor = info["primaryDefender"] if info["primaryDefender"] in MAJOR_POWERS else "GM"
+        lbl = f"Field Battle at {info['space']}"
+        r_att = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": info["attacker"], "count": info["attDice"], "label": f"{lbl} — {info['attacker']}"})
+        r_def = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": def_actor, "count": info["defDice"], "label": f"{lbl} — {info['primaryDefender']}"})
+        d_att = parse_dice_results(r_att.get("newLogLines") or [])
+        d_def = parse_dice_results(r_def.get("newLogLines") or [])
+        h_att = sum(1 for x in d_att if x >= 5)
+        h_def = sum(1 for x in d_def if x >= 5)
+        winner = info["attacker"] if h_att > h_def else info["primaryDefender"]
+        roll_res = {"attRolls": d_att, "attHits": h_att, "defRolls": d_def, "defHits": h_def, "winner": winner}
+
+    if ctx.as_json:
+        print(json.dumps({**info, "roll": roll_res}, indent=2))
+        return 0
+
+    af, df = info["attForces"], info["defForces"]
+    print(f"=== Field Battle: {info['space']} ===")
+    print(f"  Attacker ({', '.join(info['attPowers'])}): {af['total']} unit(s) (reg={af['regulars']}, merc={af['mercs']}, cav={af['cavalry']}) + ldr={af['bestBattle']} + mod={info['attMod']:+d} => {info['attDice']}d6 (cap={af['commandCap']})")
+    print(f"  Defender ({', '.join(info['defPowers'])}): {df['total']} unit(s) (reg={df['regulars']}, merc={df['mercs']}, cav={df['cavalry']}) + ldr={df['bestBattle']} + 1 def + mod={info['defMod']:+d} => {info['defDice']}d6 (uncapped, wins ties)")
+    print(f"  Retreats: Attacker -> {', '.join(info['attRetreat'])} | Defender -> {', '.join(info['defRetreats']) or 'NONE (ELIMINATED & LEADERS CAPTURED!)'}")
+    for w in info["warnings"]:
+        print(f"  WARN: {w}")
+    if roll_res:
+        print(f"  Roll Attacker ({info['attDice']}d6): {roll_res['attRolls']} -> {roll_res['attHits']} hit(s) (defender takes {roll_res['attHits']} loss(es))")
+        print(f"  Roll Defender ({info['defDice']}d6): {roll_res['defRolls']} -> {roll_res['defHits']} hit(s) (attacker takes {roll_res['defHits']} loss(es))")
+        print(f"  Winner: {roll_res['winner']} (ties go to defender). Apply simultaneous losses with `./his adjust` and retreat loser.")
+    return 0
+
+
+def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
+    attacker = normalize_role(args.attacker) if args.attacker else resolve_actor(args, ctx)
+    if attacker not in POWERS:
+        print("ERROR: Specify --attacker <Power> (or run inside a Power AI pane).", file=sys.stderr)
+        return 2
+
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
+    live_map = state["maps"]["Map"]
+    gp = state.get("globalProperties") or {}
+    sl_active = is_schmalkaldic_active(gp) if "SLeague" in gp else None
+
+    sieges_started: List[str] = []
+    if ctx.session_path and ctx.session:
+        try:
+            rt = load_runtime(ctx.session_path, ctx.session)
+            imp = rt.get("impulse") or {}
+            if imp.get("power") == attacker:
+                sieges_started = list(imp.get("siegesStarted") or [])
+        except Exception:
+            pass
+
+    try:
+        info = compute_assault(
+            live_map,
+            map_json,
+            args.space,
+            attacker,
+            schmalkaldic_active=sl_active,
+            sieges_started_this_impulse=sieges_started,
+            att_mod=int(args.att_mod),
+            def_mod=int(args.def_mod),
+        )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    if not info["legal"] and args.roll and not args.force:
+        for b in info["blockers"]:
+            print(f"BLOCKED: {b}", file=sys.stderr)
+        print("Re-run with --force only if permitted by a special event (e.g. Roxelana / Scots Raid).", file=sys.stderr)
+        return 2
+
+    roll_res: Optional[dict] = None
+    captured = False
+    if args.roll:
+        if info["attDice"] <= 0:
+            print("ERROR: Attacker has 0 assault dice (remember cavalry roll 0 assault dice!).", file=sys.stderr)
+            return 2
+        lbl = f"Siege Assault at {info['space']}"
+        r_att = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": info["attacker"], "count": info["attDice"], "label": f"{lbl} — {info['attacker']}"})
+        d_att = parse_dice_results(r_att.get("newLogLines") or [])
+        h_att = sum(1 for x in d_att if x >= 5)
+        d_def: List[int] = []
+        h_def = 0
+        if info["defDice"] > 0:
+            def_side = info["defPowers"][0] if info["defPowers"] else info["controller"]
+            def_actor = def_side if def_side in MAJOR_POWERS else "GM"
+            r_def = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": def_actor, "count": info["defDice"], "label": f"{lbl} — {def_side}"})
+            d_def = parse_dice_results(r_def.get("newLogLines") or [])
+            h_def = sum(1 for x in d_def if x >= 5)
+
+        def_eliminated = (h_att >= 1) if info["emptyFort"] else (h_att >= info["defForces"]["total"])
+        att_survives = (info["attForces"]["total"] - h_def) > 0
+        falls = def_eliminated and att_survives
+        roll_res = {
+            "attRolls": d_att,
+            "attHits": h_att,
+            "defRolls": d_def,
+            "defHits": h_def,
+            "fortFalls": falls,
+        }
+        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, attacker, 1))
+
+        if falls and args.capture:
+            if info["key"]:
+                plan = plan_key_capture(live_map, state["maps"]["Power Cards"], map_json, info["space"], attacker, actor=attacker)
+                if plan["actions"]:
+                    http_post_json(ctx.base_url, "/api/batch", {"actions": plan["actions"]})
+                    captured = True
+            else:
+                decoded, _ = decode_spaces(live_map, map_json)
+                hid = decoded[info["space"]].get("hexMarkerId")
+                cmd = (POWERS.get(attacker) or {}).get("controlCommand")
+                if hid and cmd:
+                    http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": hid, "command": cmd, "actor": attacker})
+                    captured = True
+
+    if ctx.as_json:
+        print(json.dumps({**info, "roll": roll_res, "captured": captured}, indent=2))
+        return 0
+
+    af, df = info["attForces"], info["defForces"]
+    garr_lbl = "EMPTY FORT" if info["emptyFort"] else f"{df['total']} garrison"
+    print(f"=== Siege Assault: {info['space']} ({garr_lbl}) ===")
+    print(f"  LOC:      {'OK (' + ' -> '.join(info['loc']['path']) + ')' if info['loc']['hasLoc'] else 'FAILED — ' + info['loc'].get('reason', '')}")
+    if info["portBlockade"]["isPort"]:
+        print(f"  Blockade: {'BLOCKED — ' if info['portBlockade']['blocked'] else 'OK — '}{info['portBlockade']['detail']}")
+    print(f"  Attacker ({attacker}): {af['nonCavalry']} non-cav ({af['cavalry']} cav=0d) + ldr={af['bestBattle']} => {info['attDice']}d6")
+    if info["defDice"] > 0:
+        print(f"  Defender ({', '.join(info['defPowers'])}): {df['total']} unit(s) + ldr={df['bestBattle']} + 1 def => {info['defDice']}d6")
+    for b in info["blockers"]:
+        print(f"  BLOCKER: {b}")
+    for w in info["warnings"]:
+        print(f"  WARN: {w}")
+    if roll_res:
+        print(f"  Roll Attacker ({info['attDice']}d6): {roll_res['attRolls']} -> {roll_res['attHits']} hit(s)")
+        if info["defDice"] > 0:
+            print(f"  Roll Defender ({info['defDice']}d6): {roll_res['defRolls']} -> {roll_res['defHits']} hit(s)")
+        if roll_res["fortFalls"]:
+            print(
+                f"  RESULT: {info['space']} FALLS to {attacker}!"
+                + (" (Control/Key captured!)" if captured else f" Run `./his {'capture-key' if info['key'] else 'flip'} {info['space']}` & apply casualties.")
+            )
+        else:
+            print("  RESULT: Assault repulsed — apply casualties (`./his adjust`) and check Rule 15.3 siege outnumbering.")
+    return 0
+
+
+def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
+    target = normalize_power(args.target)
+    if not target:
+        print(f"ERROR: Unknown target power '{args.target}'.", file=sys.stderr)
+        return 2
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
+    live_map = state["maps"]["Map"]
+    gp = state.get("globalProperties") or {}
+    try:
+        info = compute_piracy_combat(live_map, map_json, args.sea_zone, target, global_props=gp)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    roll_res: Optional[dict] = None
+    if args.roll:
+        anti_dice = int(info["antiPiracyDice"])
+        pir_dice = int(info["piracyDice"])
+        d_anti: List[int] = []
+        h_anti = 0
+        if anti_dice > 0:
+            def_actor = target if target in MAJOR_POWERS else "GM"
+            r_anti = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": def_actor, "count": anti_dice, "label": f"Anti-Piracy in {info['seaZone']} ({target})"})
+            d_anti = parse_dice_results(r_anti.get("newLogLines") or [])
+            h_anti = sum(1 for x in d_anti if x >= 5)
+        surviving_dice = max(0, pir_dice - h_anti)
+        d_pir: List[int] = []
+        h_pir = 0
+        if surviving_dice > 0:
+            r_pir = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": "Ottoman", "count": surviving_dice, "label": f"Ottoman Piracy in {info['seaZone']} vs {target}"})
+            d_pir = parse_dice_results(r_pir.get("newLogLines") or [])
+            h_pir = sum(1 for x in d_pir if x >= 5)
+        roll_res = {"antiRolls": d_anti, "antiHits": h_anti, "survivingPiracyDice": surviving_dice, "piracyRolls": d_pir, "piracyHits": h_pir}
+        update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, "Ottoman", 2))
+
+    if ctx.as_json:
+        print(json.dumps({**info, "roll": roll_res}, indent=2))
+        return 0
+
+    print(f"=== Ottoman Piracy: {info['seaZone']} vs {target} ===")
+    print(f"  Anti-Piracy ({target}): {info['antiPiracyDice']}d6 ({', '.join(info['antiPiracySources']) or 'none'})")
+    ldrs = ", ".join(f"{l['name']}(+{l['piracy']})" for l in info["ottomanLeaders"]) or "none"
+    print(f"  Ottoman Piracy: {info['corsairs']} corsair(s) | leaders={ldrs} => {info['piracyDice']}d6 | Piracy VP={info['currentPiracyVP']}/10")
+    if roll_res:
+        print(f"  Anti-Piracy Roll: {roll_res['antiRolls']} -> {roll_res['antiHits']} hit(s) (eliminate {roll_res['antiHits']} corsair(s))")
+        print(f"  Piracy Roll ({roll_res['survivingPiracyDice']}d6): {roll_res['piracyRolls']} -> {roll_res['piracyHits']} hit(s)!")
+        if roll_res["piracyHits"] > 0:
+            print(f"  Target ({target}) must satisfy {roll_res['piracyHits']} piracy hit(s): +1 Piracy VP (max {info['vpCapRemaining']} left), give 1 random card, or eliminate 1 squadron in/bordering {info['seaZone']}.")
+    return 0
+
+
+# ==================== Units, Keys, Flips, Diplomacy, Minors, Tracks ====================
+
+def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
+    actor = resolve_actor(args, ctx)
+    power = normalize_power(args.power) if args.power else (actor if actor in MAJOR_POWERS else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None))
+    if not power:
+        print("ERROR: Specify --power <Power> (or run inside a power pane).", file=sys.stderr)
+        return 2
+
+    delta = int(args.delta) if getattr(args, "delta", None) is not None else int(getattr(args, "count", 0))
+    if delta == 0:
+        print("ERROR: Provide non-zero --delta (e.g. +2 or -1) or --count.", file=sys.stderr)
+        return 2
+
+    map_json = load_map_json()
+    sp_idx, sea_idx = build_space_lookup(map_json)
+    sp_name, sea_name = resolve_space_name(args.space, sp_idx, sea_idx)
+    if not sp_name and not sea_name:
+        print(f"ERROR: Unknown space or sea zone '{args.space}'.", file=sys.stderr)
+        return 2
+
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Land/Naval Units"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    pool_pieces = ((state.get("maps") or {}).get("Land/Naval Units") or {}).get("pieces") or []
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+
+    commands_by_id: Dict[str, List[str]] = {}
+    if sp_name:
+        dest_payload: Dict[str, Any] = {"map": "Map", "region": decoded[sp_name]["vassalRegion"]}
+        try:
+            cmd_map = http_get_json(
+                ctx.base_url,
+                "/api/map",
+                {"name": "Map", "viewer": ctx.viewer, "locations": decoded[sp_name]["vassalRegion"], "includeCommands": "true"},
+            )
+            for pc in cmd_map.get("pieces") or []:
+                commands_by_id[pc["id"]] = [c.get("name", "") for c in (pc.get("commands") or [])]
+        except Exception:
+            pass
+    else:
+        dest_payload = {"map": "Map", "zone": sea_name}
+
+    plan = plan_unit_adjustment(
+        decoded[sp_name] if sp_name else None,
+        sea_pieces.get(sea_name, []) if sea_name else None,
+        pool_pieces,
+        power,
+        args.type,
+        delta,
+        dest_payload=dest_payload,
+        actor=actor,
+        eliminated_ships=bool(getattr(args, "eliminated", False)),
+        commands_by_id=commands_by_id,
+    )
+
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps(plan, indent=2))
+            return 0
+        loc_lbl = sp_name or sea_name
+        print(f"[DRY-RUN] Adjust {power} {plan['kind']} at {loc_lbl} (delta={delta:+d}):")
+        print(f"  Remove: {plan['removed'] or '(none)'}")
+        print(f"  Add:    {plan['added'] or '(none)'}")
+        print(f"  Batch:  {len(plan['actions'])} step(s)")
+        return 0
+
+    resp = http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+    if ctx.as_json:
+        print(json.dumps({"plan": plan, "response": resp}, indent=2))
+        return 0
+    loc_lbl = sp_name or sea_name
+    tot_s = f" ({plan['currentTotal']} -> {plan['targetTotal']})" if "currentTotal" in plan else ""
+    print(
+        f"Adjusted {power} {plan['kind']} at {loc_lbl} ({delta:+d}){tot_s}: "
+        f"removed={len(plan['removed'])}, added={len(plan['added'])} (logSeq=#{resp.get('logSeq', '?')})"
+    )
+    return 0
+
+
+def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
+    actor = resolve_actor(args, ctx)
+    target_p = normalize_power(args.by) if args.by else (actor if actor in MAJOR_POWERS else None)
+    if not target_p:
+        print("ERROR: Specify --by <Power>.", file=sys.stderr)
+        return 2
+
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+
+    plan = plan_key_capture(live_map, pc_map, map_json, args.space, target_p, actor=actor)
+    if plan.get("alreadyControlled"):
+        print(f"{plan['space']} is already controlled by {target_p}.")
+        return 0
+
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps(plan, indent=2))
+            return 0
+        print(f"[DRY-RUN] Capture Key {plan['space']}: {plan['oldController']} -> {plan['newController']}")
+        for n in plan.get("notes") or []:
+            print(f"  - {n}")
+        return 0
+
+    resp = http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": plan["actions"]})
+    if ctx.as_json:
+        print(json.dumps({"plan": plan, "response": resp}, indent=2))
+        return 0
+    print(f"Captured Key {plan['space']}: {plan['oldController']} -> {plan['newController']} (logSeq=#{resp.get('logSeq', '?')})")
+    for n in plan.get("notes") or []:
+        print(f"  - {n}")
+    return 0
+
+
+def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    gp = state.get("globalProperties") or {}
+    decoded, _ = decode_spaces(live_map, map_json)
+    space_idx, _ = build_space_lookup(map_json)
+
+    sp_name, _ = resolve_space_name(args.space, space_idx)
+    if not sp_name:
+        print(f"ERROR: Unknown space '{args.space}'.", file=sys.stderr)
+        return 2
+    sp = decoded[sp_name]
+    actor = resolve_actor(args, ctx)
+    actions_done: List[str] = []
+
+    if args.religion:
+        want_rel = (
+            "Catholic" if norm_key(args.religion).startswith("cat") else (
+                "Protestant" if norm_key(args.religion).startswith("prot") else None
+            )
+        )
+        if not want_rel:
+            print(f"ERROR: --religion must be Catholic or Protestant (got '{args.religion}').", file=sys.stderr)
+            return 2
+        if sp["religion"] == want_rel:
+            actions_done.append(f"religion already {want_rel}")
+        else:
+            marker_id = sp["keyMarkerId"] or sp["hexMarkerId"]
+            if not marker_id:
+                print(f"ERROR: No religious marker found in {sp_name}.", file=sys.stderr)
+                return 1
+            cmd_name = f"Convert to {want_rel}"
+            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": marker_id, "command": cmd_name, "actor": actor})
+            actions_done.append(f"religion -> {want_rel} (piece {marker_id})")
+            if want_rel == "Protestant" and sp.get("electorate") and not getattr(args, "no_electorate_troops", False):
+                diplo = None if "SLeague" in gp else DiplomacyState.from_map(live_map)
+                sl_active = is_schmalkaldic_active(gp, diplo)
+                deployed, note = deploy_electorate_if_needed(ctx.base_url, live_map, sp, sl_active)
+                if deployed:
+                    actions_done.append(f"deployed Electorate troops ({', '.join(deployed)}) -> {sp_name}")
+                elif note:
+                    actions_done.append(note)
+
+    if args.controller:
+        want_ctrl = normalize_power(args.controller)
+        ctrl_cmd = (POWERS.get(want_ctrl) or {}).get("controlCommand") if want_ctrl else None
+        if not want_ctrl or not ctrl_cmd:
+            print(f"ERROR: Unknown controller '{args.controller}'.", file=sys.stderr)
+            return 2
+        if sp["controller"] == want_ctrl:
+            actions_done.append(f"controller already {want_ctrl}")
+        elif sp["key"]:
+            print(
+                f"ERROR: {sp_name} is a Key space — use `./his capture-key {sp_name} --by {want_ctrl}` instead.",
+                file=sys.stderr,
+            )
+            return 2
+        else:
+            marker_id = sp["hexMarkerId"]
+            if not marker_id:
+                print(f"ERROR: No control hex marker found in {sp_name}.", file=sys.stderr)
+                return 1
+            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": marker_id, "command": ctrl_cmd, "actor": actor})
+            actions_done.append(f"controller -> {want_ctrl} (piece {marker_id})")
+
+    if args.unrest:
+        want_unrest = args.unrest.lower() in ("on", "true", "yes", "1", "add")
+        if sp["unrest"] == want_unrest:
+            actions_done.append(f"unrest already {'ON' if want_unrest else 'OFF'}")
+        else:
+            marker_id = sp["keyMarkerId"] or sp["hexMarkerId"]
+            if not marker_id:
+                print(f"ERROR: No marker found in {sp_name} for unrest toggle.", file=sys.stderr)
+                return 1
+            detail = http_get_json(ctx.base_url, "/api/piece", {"id": marker_id, "viewer": ctx.viewer})
+            cmds = [c.get("name", "") for c in ((detail.get("piece") or detail).get("commands") or [])]
+            cmd_name = next((c for c in cmds if "unrest" in c.lower()), "Unrest")
+            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": marker_id, "command": cmd_name, "actor": actor})
+            actions_done.append(f"unrest -> {'ON' if want_unrest else 'OFF'} via '{cmd_name}'")
+
+    if not actions_done:
+        print("ERROR: Specify at least one of --religion, --controller, or --unrest.", file=sys.stderr)
+        return 2
+    print(f"Updated {sp_name}: " + "; ".join(actions_done))
+    return 0
+
+
+def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
+    a = normalize_power(args.power_a)
+    b = normalize_power(args.power_b)
+    if not a:
+        print(f"ERROR: Unknown power '{args.power_a}'.", file=sys.stderr)
+        return 2
+    if not b:
+        print(f"ERROR: Unknown power '{args.power_b}'.", file=sys.stderr)
+        return 2
+    region, zone = diplomacy_region_name(a, b)
+    if not region:
+        print(f"ERROR: No Diplomacy grid box exists for '{a}' and '{b}'.", file=sys.stderr)
+        return 2
+
+    mode = "war" if args.war else ("ally" if args.ally else "clear")
+    actor = resolve_actor(args, ctx)
+    live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
+
+    existing: List[dict] = []
+    for p in live_map.get("pieces") or []:
+        if str(p.get("location") or "") == region:
+            bn = str(p.get("basicName") or p.get("name") or "")
+            if bn in ("At War", "Allied") or (args.force and bn in ("HapsProtWar", "PapacyProtWar")):
+                existing.append(p)
+
+    actions: List[dict] = []
+    for p in existing:
+        actions.append({"op": "delete", "pieceId": p["id"], "actor": actor})
+    if mode == "war":
+        actions.append({"op": "spawn", "slot": "At War", "map": "Map", "region": region, "actor": actor})
+    elif mode == "ally":
+        actions.append({"op": "spawn", "slot": "Allied", "map": "Map", "region": region, "actor": actor})
+
+    dow_info = lookup_dow_cost(a, b) if mode == "war" else None
+
+    if args.dry_run:
+        out = {"pair": [a, b], "region": region, "zone": zone, "mode": mode, "actions": actions, "dow": dow_info}
+        if ctx.as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"[DRY-RUN] diplo-mark {a} <-> {b} ({region}): mode={mode} ({len(actions)} action(s))")
+            if dow_info:
+                print(f"  DOW Cost ({a} -> {b}): {dow_info['cost']}")
+                for w in dow_info["warnings"]:
+                    print(f"  WARN: {w}")
+        return 0
+
+    if actions:
+        res = http_post_json(ctx.base_url, "/api/batch", {"actions": actions})
+        if ctx.as_json:
+            print(json.dumps({"region": region, "mode": mode, "dow": dow_info, "result": res}, indent=2))
+            return 0
+    elif ctx.as_json:
+        print(json.dumps({"region": region, "mode": mode, "noop": True}, indent=2))
+        return 0
+
+    lbl = "AT WAR" if mode == "war" else ("ALLIED" if mode == "ally" else "CLEARED")
+    print(f"Diplomacy box '{region}' ({zone}) -> {lbl} ({len(actions)} op(s)).")
+    if dow_info:
+        print(f"  Rule 9.6 DOW cost ({a} -> {b}): {dow_info['cost']}")
+        for w in dow_info["warnings"]:
+            print(f"  WARN: {w}")
+    return 0
+
+
+def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
+    minor = normalize_power(args.minor)
+    if not minor or minor not in MINOR_POWERS:
+        print(f"ERROR: Minor power must be one of {', '.join(sorted(MINOR_POWERS))} (got '{args.minor}').", file=sys.stderr)
+        return 2
+    by_power = normalize_power(args.by)
+    if not by_power or by_power not in MAJOR_POWERS:
+        print(f"ERROR: --by must be a Major Power (got '{args.by}').", file=sys.stderr)
+        return 2
+
+    region, _zone = diplomacy_region_name(by_power, minor)
+    if not region:
+        print(f"ERROR: {by_power} cannot ally with {minor} on the Diplomacy grid.", file=sys.stderr)
+        return 2
+
+    actor = resolve_actor(args, ctx)
+    map_json = load_map_json()
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
+    live_map = state["maps"]["Map"]
+    pc_map = state["maps"]["Power Cards"]
+    decoded, _ = decode_spaces(live_map, map_json)
+    key_spaces, non_key_spaces = minor_power_spaces(minor, map_json)
+
+    actions: List[dict] = []
+    notes: List[str] = []
+
+    for p in live_map.get("pieces") or []:
+        if str(p.get("location") or "") == region and str(p.get("basicName") or "") in ("At War", "Allied"):
+            actions.append({"op": "delete", "pieceId": p["id"], "actor": actor})
+            notes.append(f"Removed {p.get('basicName')} in '{region}'")
+    if not args.deactivate:
+        actions.append({"op": "spawn", "slot": "Allied", "map": "Map", "region": region, "actor": actor})
+        notes.append(f"Placed Allied marker in '{region}'")
+
+    if not args.deactivate:
+        ctrl_cmd = (POWERS.get(by_power) or {}).get("controlCommand")
+        used_key_ids = set()
+        for ksp in key_spaces:
+            if decoded[ksp]["controller"] == minor:
+                pc_filtered = {
+                    **pc_map,
+                    "pieces": [p for p in (pc_map.get("pieces") or []) if p.get("id") not in used_key_ids],
+                }
+                plan = plan_key_capture(live_map, pc_filtered, map_json, ksp, by_power, actor=actor)
+                for act in plan["actions"]:
+                    if act.get("op") == "move" and act.get("map") == "Map":
+                        used_key_ids.add(act["pieceId"])
+                actions.extend(plan["actions"])
+                notes.extend(plan.get("notes") or [f"Captured Key {ksp} -> {by_power}"])
+        for nsp in non_key_spaces:
+            sp = decoded[nsp]
+            if sp["controller"] == minor and sp.get("hexMarkerId") and ctrl_cmd:
+                actions.append({"op": "command", "pieceId": sp["hexMarkerId"], "command": ctrl_cmd, "actor": actor})
+                notes.append(f"Flipped {nsp} -> {by_power}")
+    else:
+        for ksp in key_spaces:
+            if decoded[ksp]["controller"] == by_power:
+                plan = plan_key_capture(live_map, pc_map, map_json, ksp, minor, actor=actor)
+                actions.extend(plan["actions"])
+                notes.extend(plan.get("notes") or [f"Returned Key {ksp} -> {minor}"])
+        for nsp in non_key_spaces:
+            sp = decoded[nsp]
+            if sp["controller"] == by_power and sp.get("hexMarkerId"):
+                actions.append({"op": "command", "pieceId": sp["hexMarkerId"], "command": "Independent", "actor": actor})
+                notes.append(f"Returned {nsp} -> {minor} (Independent hex)")
+
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps({"minor": minor, "by": by_power, "deactivate": bool(args.deactivate), "notes": notes, "actions": actions}, indent=2))
+        else:
+            verb = "Deactivate" if args.deactivate else "Activate"
+            print(f"[DRY-RUN] {verb} {minor} ({by_power}) — {len(actions)} op(s):")
+            for n in notes:
+                print(f"  - {n}")
+        return 0
+
+    if actions:
+        http_post_json(ctx.base_url, "/api/batch", {"actions": actions})
+    verb = "Deactivated" if args.deactivate else "Activated"
+    print(f"{verb} {minor} for {by_power} ({len(actions)} op(s)):")
+    for n in notes:
+        print(f"  - {n}")
+    if not args.quiet:
+        post_act_silent(ctx.base_url, actor, f"{verb} {minor} as {by_power} ally ({', '.join(key_spaces + non_key_spaces)}).")
+    return 0
+
+
+def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
+    key = norm_key(args.name).replace(" ", "-").replace("_", "-")
+    aliases = {
+        "chateau": "chateaux",
+        "chateaux-vp": "chateaux",
+        "piracy-vp": "piracy",
+        "stpeters": "stpeters-cp",
+        "st-peters": "stpeters-cp",
+        "st-peters-cp": "stpeters-cp",
+        "st-peters-vp": "stpeters-vp",
+    }
+    key = aliases.get(key, key)
+    spec = TRACK_SPECS.get(key)
+    if not spec:
+        print(f"ERROR: Unknown track '{args.name}'. Valid: {', '.join(sorted(TRACK_SPECS))}.", file=sys.stderr)
+        return 2
+
+    raw_val = str(args.change).strip()
+    is_abs = raw_val.startswith("=")
+    try:
+        num = int(raw_val[1:] if is_abs else raw_val)
+    except ValueError:
+        print(f"ERROR: Track change must be +N, -N, or =N (got '{args.change}').", file=sys.stderr)
+        return 2
+
+    actor = resolve_actor(args, ctx)
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Power Cards"})
+    gp = state.get("globalProperties") or {}
+    cur_val = int(gp.get(spec["prop"]) or 0)
+    new_val = num if is_abs else (cur_val + num)
+    new_val = max(spec["min"], min(spec["max"], new_val))
+    delta = new_val - cur_val
+
+    pc_pieces = (state["maps"].get("Power Cards") or {}).get("pieces") or []
+    piece = next((p for p in pc_pieces if norm_key(str(p.get("basicName") or "")) == norm_key(spec["piece"])), None)
+
+    actions: List[dict] = []
+    if spec["kind"] == "cmd" and piece is not None and delta != 0:
+        cmd_name = spec["inc"] if delta > 0 else spec["dec"]
+        for _ in range(abs(delta)):
+            actions.append({"op": "command", "pieceId": piece["id"], "command": cmd_name, "actor": actor})
+    elif spec["kind"] == "region" and piece is not None:
+        actions.append({"op": "move", "pieceId": piece["id"], "map": "Power Cards", "region": str(new_val), "actor": actor})
+        actions.append({"op": "property", "name": spec["prop"], "value": new_val, "actor": actor})
+    else:
+        actions.append({"op": "property", "name": spec["prop"], "value": new_val, "actor": actor})
+
+    if args.dry_run:
+        if ctx.as_json:
+            print(json.dumps({"dryRun": True, "track": key, "property": spec["prop"], "oldValue": cur_val, "newValue": new_val, "delta": delta, "actions": actions}, indent=2))
+        else:
+            print(f"[DRY-RUN] track {key}: {cur_val} -> {new_val} (delta={delta:+d}, {len(actions)} op(s))")
+        return 0
+
+    res = http_post_json(ctx.base_url, "/api/batch", {"actor": actor, "actions": actions}) if actions else {"ok": True, "noop": True}
+    if ctx.as_json:
+        print(json.dumps({"track": key, "property": spec["prop"], "oldValue": cur_val, "newValue": new_val, "delta": delta, "actions": actions, "result": res}, indent=2))
+        return 0
+    print(f"Track '{key}' ({spec['prop']}): {cur_val} -> {new_val} (delta={delta:+d}).")
+    return 0
+
+
+# ==================== Low-Level Piece, Property, Dice & Chat Actions ====================
+
+def cmd_command(args: argparse.Namespace, ctx: CliContext) -> int:
+    raw_ids = list(args.piece_ids)
+    cmd_name = args.cmd_name
+    if not cmd_name:
+        if len(raw_ids) < 2:
+            print("ERROR: Usage: `./his command <pieceId...> \"<Command Name>\"` (or pass --cmd).", file=sys.stderr)
+            return 2
+        cmd_name = raw_ids[-1]
+        raw_ids = raw_ids[:-1]
+
+    piece_ids = split_csv_args(raw_ids)
+    if not piece_ids:
+        print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
+        return 2
+    actor = resolve_actor(args, ctx)
+    resp = http_post_json(ctx.base_url, "/api/pieces/command", {"pieceIds": piece_ids, "command": cmd_name, "actor": actor})
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Executed '{cmd_name}' on {len(piece_ids)} piece(s) (logSeq=#{resp.get('logSeq', '?')})")
+    for ln in resp.get("newLogLines") or []:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_move(args: argparse.Namespace, ctx: CliContext) -> int:
+    piece_ids = split_csv_args(args.piece_ids)
+    if not piece_ids:
+        print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
+        return 2
+
+    actor = resolve_actor(args, ctx)
+    dest_raw = args.to.strip()
+    dest_payload = build_destination_payload(
+        dest_raw, args.map, args.zone, is_deck=args.deck, allow_shorthands=True
+    )
+    payload: Dict[str, Any] = {"pieceIds": piece_ids, "actor": actor, **dest_payload}
+
+    resp = http_post_json(ctx.base_url, "/api/pieces/move", payload)
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(f"Moved {len(piece_ids)} piece(s) -> {dest_raw} (logSeq=#{resp.get('logSeq', '?')})")
+    return 0
+
+
+def cmd_spawn(args: argparse.Namespace, ctx: CliContext) -> int:
+    actor = resolve_actor(args, ctx)
+    dest_raw = args.to.strip()
+    dest_payload = build_destination_payload(dest_raw, args.map, args.zone)
+    payload: Dict[str, Any] = {"slot": args.slot, "actor": actor, **dest_payload}
+
+    resp = http_post_json(ctx.base_url, "/api/pieces/spawn", payload)
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+    else:
+        pid = (resp.get("piece") or {}).get("id") or resp.get("pieceId") or "?"
+        print(f"Spawned '{args.slot}' -> {payload.get('map', args.map or 'Map')}/{dest_raw} (id={pid})")
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace, ctx: CliContext) -> int:
+    piece_ids = split_csv_args(args.piece_ids)
+    if not piece_ids:
+        print("ERROR: Provide one or more piece IDs.", file=sys.stderr)
+        return 2
+    actor = resolve_actor(args, ctx)
+    resp = http_post_json(ctx.base_url, "/api/pieces/delete", {"pieceIds": piece_ids, "actor": actor})
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Deleted {len(piece_ids)} piece(s) (logSeq=#{resp.get('logSeq', '?')})")
+    return 0
+
+
+def cmd_prop(args: argparse.Namespace, ctx: CliContext) -> int:
+    actor = resolve_actor(args, ctx)
+    resp = http_post_json(ctx.base_url, "/api/properties/set", {"name": args.name, "value": args.value, "actor": actor})
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(f"Property {resp.get('name')}: {resp.get('oldValue')} -> {resp.get('newValue')}")
+    return 0
+
+
+def cmd_roll(args: argparse.Namespace, ctx: CliContext) -> int:
+    default_actor = resolve_actor(args, ctx)
+    results = []
+    for spec in args.specs:
+        if ":" in spec:
+            raw_actor, raw_count = spec.split(":", 1)
+            actor = normalize_power(raw_actor) or raw_actor
+            count = int(raw_count)
+        else:
+            actor = default_actor
+            count = int(spec)
+        label = args.label or ""
+        roll_label = f"{label} ({actor} {count}d6)" if (len(args.specs) > 1 and label) else label
+        payload: Dict[str, Any] = {"actor": actor, "count": count}
+        if roll_label:
+            payload["label"] = roll_label
+        resp = http_post_json(ctx.base_url, "/api/dice/roll", payload)
+        lines = resp.get("newLogLines") or []
+        dice = parse_dice_results(lines)
+        results.append({
+            "actor": actor,
+            "count": count,
+            "dice": dice,
+            "hits56": sum(1 for d in dice if d >= 5),
+            "hits36": sum(1 for d in dice if d >= 3),
+            "highest": max(dice) if dice else None,
+            "newLogLines": lines,
+        })
+
+    if ctx.as_json:
+        print(json.dumps(results, indent=2))
+        return 0
+
+    for r in results:
+        dice_s = ", ".join(str(d) for d in r["dice"]) if r["dice"] else "(check log)"
+        extra = f" | 3-6 hits={r['hits36']}" if args.siege_artillery else ""
+        print(f"{r['actor']} ({r['count']}d6): [{dice_s}] -> 5-6 hits={r['hits56']}, high={r['highest']}{extra}")
+    return 0
+
+
+def cmd_chat(args: argparse.Namespace, ctx: CliContext) -> int:
+    msg = " ".join(args.message).strip()
+    if not msg:
+        print("ERROR: Chat message cannot be empty.", file=sys.stderr)
+        return 2
+    actor = resolve_actor(args, ctx)
+    resp = http_post_json(ctx.base_url, "/api/chat", {"actor": actor, "message": msg})
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(f"Posted chat as {actor} (logSeq=#{resp.get('logSeq', '?')}): {msg}")
+    return 0
+
+
+def cmd_button(args: argparse.Namespace, ctx: CliContext) -> int:
+    actor = resolve_actor(args, ctx)
+    payload: Dict[str, Any] = {"name": args.name, "actor": actor}
+    if args.map:
+        payload["map"] = args.map
+    resp = http_post_json(ctx.base_url, "/api/buttons/trigger", payload)
+    if ctx.as_json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"Triggered button '{args.name}' (logSeq=#{resp.get('logSeq', '?')})")
+    for ln in resp.get("newLogLines") or []:
+        print(f"  {ln}")
+    return 0
+
+
+# ==================== Theological Debate ====================
+
+def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
+    human_power = normalize_role(ctx.session.get("humanPower"))
+    if ctx.caller_role and ctx.caller_role != "GM":
+        if ctx.caller_role not in ("Papacy", "Protestant"):
+            print(f"ERROR: Only GM, Papacy, or Protestant may invoke `./his debate` (detected role: {ctx.caller_role}).", file=sys.stderr)
+            return 2
+        if human_power in ("Papacy", "Protestant"):
+            print(
+                f"PAUSE: Human plays {human_power} — pause and notify GM via `./his send --to GM \"[PAUSE] ...\"` to resolve this Theological Debate.",
+                file=sys.stderr,
+            )
+            return 2
+
+    zone_map = {"german": "Lutheran", "lutheran": "Lutheran", "french": "Calvinist", "calvinist": "Calvinist", "english": "Anglican", "anglican": "Anglican"}
+    zone_canon_map = {"Lutheran": "German", "Calvinist": "French", "Anglican": "English"}
+    prot_rel = zone_map.get(norm_key(args.zone))
+    if not prot_rel:
+        print(f"ERROR: --zone must be German, French, or English (got '{args.zone}').", file=sys.stderr)
+        return 2
+    lang_zone = zone_canon_map[prot_rel]
+    att_side = normalize_power(args.side) or "Papacy"
+    if att_side not in ("Papacy", "Protestant"):
+        print(f"ERROR: --side must be Papacy or Protestant (got '{args.side}').", file=sys.stderr)
+        return 2
+
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion,Map"})
+    all_debaters = extract_active_debaters(
+        state.get("maps") or {},
+        include_offboard=False,
+        include_excomm_luther=True,
+    )
+    debaters = [
+        d for d in all_debaters
+        if d.get("status") in ("active", "excommunicated") and (d.get("map") == "Religion" or d.get("excommunicated"))
+    ]
+
+    excluded = {norm_key(x) for x in split_csv_args(args.exclude)}
+    att_rel = "Catholic" if att_side == "Papacy" else prot_rel
+    def_rel = prot_rel if att_side == "Papacy" else "Catholic"
+
+    att_pool = [d for d in debaters if d["religion"] == att_rel and not d["committed"] and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
+    want_comm = norm_key(args.target).startswith("comm")
+    def_pool = [d for d in debaters if d["religion"] == def_rel and (d["committed"] == want_comm) and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
+
+    def pick_debater(pool: List[dict], explicit: Optional[str], role_lbl: str) -> dict:
+        if explicit:
+            ek = norm_key(explicit)
+            matches = [d for d in debaters if d["religion"] == (att_rel if role_lbl == "attacker" else def_rel) and norm_key(d["name"]) == ek]
+            if not matches:
+                raise RuntimeError(f"Requested {role_lbl} '{explicit}' not found active in {att_rel if role_lbl == 'attacker' else def_rel} pool.")
+            return matches[0]
+        if not pool:
+            raise RuntimeError(f"No eligible {role_lbl} debaters available.")
+        return secrets.choice(pool)
+
+    attacker = pick_debater(att_pool, args.attacker, "attacker")
+    defender = pick_debater(def_pool, args.defender, "defender")
+
+    att_dice = attacker["val"] + 3
+    def_dice = defender["val"] + (1 if defender["committed"] else 2)
+    notes: List[str] = []
+
+    att_eff = (attacker["meta"].get("debateEffect") or {}) if not attacker["committed"] else {}
+    def_eff = (defender["meta"].get("debateEffect") or {}) if not defender["committed"] else {}
+    if att_eff.get("attackDice"):
+        zreq = att_eff.get("attackDiceZone")
+        if not zreq or norm_key(zreq) == norm_key(lang_zone):
+            att_dice += int(att_eff["attackDice"])
+            notes.append(f"+{att_eff['attackDice']}d6 {attacker['name']} attack bonus")
+    if args.papal_mod:
+        if att_side == "Papacy":
+            att_dice += int(args.papal_mod)
+        else:
+            def_dice += int(args.papal_mod)
+        notes.append(f"Papal mod {args.papal_mod:+d}d6")
+    if args.prot_mod:
+        if att_side == "Protestant":
+            att_dice += int(args.prot_mod)
+        else:
+            def_dice += int(args.prot_mod)
+        notes.append(f"Protestant mod {args.prot_mod:+d}d6")
+
+    bonus_flip = int(att_eff.get("winnerBonusFlip", 0)) + int(def_eff.get("winnerBonusFlip", 0))
+    if bonus_flip:
+        notes.append(f"Aleander mandatory +{bonus_flip} extra space flip to winner!")
+    if att_eff.get("ignoreLossOn56") or def_eff.get("ignoreLossOn56"):
+        notes.append("Campeggio active (roll 1d6 if Papacy loses; 5-6 ignores result!)")
+    if defender.get("excommunicated"):
+        notes.append(f"{defender['name']} is excommunicated (substituted via Here I Stand -> committed dice)")
+
+    att_dice = max(1, att_dice)
+    def_dice = max(1, def_dice)
+    def_side = "Protestant" if att_side == "Papacy" else "Papacy"
+
+    if args.draw or args.dry_run:
+        sub_check: Optional[dict] = None
+        if lang_zone == "German" and not args.dry_run:
+            code, resp = http_request_status("POST", ctx.base_url, "/api/reactions/eligible", payload={"trigger": "debate_german", "actor": att_side})
+            if code == 200 and resp.get("ok"):
+                sub_check = resp
+        if ctx.as_json:
+            print(json.dumps({
+                "stage": "draw",
+                "zone": lang_zone,
+                "attSide": att_side,
+                "defSide": def_side,
+                "attacker": attacker,
+                "defender": defender,
+                "attDice": att_dice,
+                "defDice": def_dice,
+                "notes": notes,
+                "reactionEligible": (sub_check or {}).get("eligibleSides"),
+            }, indent=2))
+            return 0
+        tag = "[DRAW]" if args.draw else "[DRY-RUN]"
+        print(f"{tag} {lang_zone} Debate ({att_side} attacks {args.target}):")
+        print(f"  Attacker ({att_side}): {attacker['name']} (val {attacker['val']}, {'comm' if attacker['committed'] else 'uncomm'}) -> {att_dice}d6")
+        print(f"  Defender ({def_side}): {defender['name']} (val {defender['val']}, {'comm' if defender['committed'] else 'uncomm'}) -> {def_dice}d6")
+        if notes:
+            print("  Notes:    " + " | ".join(notes))
+        if sub_check is not None:
+            elig = sub_check.get("eligibleSides") or []
+            if "Protestant" in elig and norm_key(defender["name"]) != "luther":
+                print(
+                    "  Window:   Protestant holds an eligible German-debate card (Here I Stand) — "
+                    "prompt via `./his react --trigger debate_german --to Protestant --announce \"...\"` before resolving!"
+                )
+            else:
+                print("  Window:   [ALL CLEAR] No Protestant German-debate substitution card eligible — proceed to `--resolve`!")
+        print(
+            f"  Next:     `./his debate --zone {lang_zone} --side {att_side} --target {args.target} "
+            f"--attacker \"{attacker['name']}\" --defender \"{defender['name']}\" --resolve --apply`"
+        )
+        return 0
+
+    lbl = f"{lang_zone} Debate: {attacker['name']} ({att_dice}d6) vs {defender['name']} ({def_dice}d6)"
+    r_att = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": att_side, "count": att_dice, "label": f"{lbl} — {att_side}"})
+    r_def = http_post_json(ctx.base_url, "/api/dice/roll", {"actor": def_side, "count": def_dice, "label": f"{lbl} — {def_side}"})
+    d_att = parse_dice_results(r_att.get("newLogLines") or [])
+    d_def = parse_dice_results(r_def.get("newLogLines") or [])
+    h_att = sum(1 for x in d_att if x >= 5)
+    h_def = sum(1 for x in d_def if x >= 5)
+
+    for deb, side_owner in ((attacker, att_side), (defender, def_side)):
+        if not deb["committed"]:
+            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": deb["id"], "command": "Commit", "actor": side_owner})
+
+    fate_applied = False
+    winner = None
+    loser_deb = None
+    margin = abs(h_att - h_def)
+    flips = margin + bonus_flip
+    fatal = False
+    if h_att != h_def:
+        winner = att_side if h_att > h_def else def_side
+        loser_deb = defender if h_att > h_def else attacker
+        fatal = margin > loser_deb["val"]
+        if fatal and getattr(args, "apply", False):
+            fate_cmd = "Burned at the Stake!" if winner == "Papacy" else "Disgraced!"
+            http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": loser_deb["id"], "command": fate_cmd, "actor": winner})
+            fate_applied = True
+
+    if ctx.as_json:
+        print(json.dumps({
+            "zone": lang_zone,
+            "attacker": attacker["name"],
+            "defender": defender["name"],
+            "attDice": att_dice,
+            "defDice": def_dice,
+            "attRolls": d_att,
+            "defRolls": d_def,
+            "attHits": h_att,
+            "defHits": h_def,
+            "winner": winner,
+            "margin": margin,
+            "flips": flips if winner else 0,
+            "fatal": fatal,
+            "fateApplied": fate_applied,
+            "notes": notes,
+        }, indent=2))
+        return 0
+
+    print(f"=== {lbl} ===")
+    print(f"  {att_side:<10} {attacker['name']:<14} ({att_dice}d6): {d_att} -> {h_att} hit(s)")
+    print(f"  {def_side:<10} {defender['name']:<14} ({def_dice}d6): {d_def} -> {h_def} hit(s)")
+    if notes:
+        print("  Notes:     " + " | ".join(notes))
+
+    if h_att == h_def:
+        print("  Result:    TIE! Both debaters committed — proceed to Round 2 (unless this was Round 2).")
+    else:
+        assert winner is not None and loser_deb is not None
+        fate = ("BURNED AT THE STAKE!" if winner == "Papacy" else "DISGRACED!") if fatal else f"survives ({margin} <= {loser_deb['val']})"
+        app_s = " [APPLIED in VASSAL]" if fate_applied else (" (pass `--apply` or run `./his command` to burn/disgrace)" if fatal else "")
+        print(f"  Result:    {winner} WINS by {margin} -> flip {flips} space(s) in {lang_zone} zone! {loser_deb['name']} {fate}{app_s}")
+    return 0
+
+
+# ==================== Subparser Registration ====================
+
+def register_action_subcommands(add_sub: SubparserAdder) -> None:
+    """Register all board-mutating gameplay action subcommands."""
+    p_play = add_sub("play", help="Play/discard/give a card from your hand by title or number (supports --react pre-check on events).")
+    p_play.add_argument("card", help="Card title, unique substring, card #, or piece ID")
+    p_play.add_argument("--as", dest="mode", default=None, choices=["cp", "event", "mandatory", "combat", "response", "discard"], help="How to play the card")
+    p_play.add_argument("--give", default=None, help="Give card to another major power (e.g. --give France)")
+    p_play.add_argument("--react", action="store_true", help="Run zero-leak event reaction check (auto-setting mandatory/non-papal-home) BEFORE executing Play as Event")
+    p_play.add_argument("--announce", default="", help="Silent [ACT] narration posted to VASSAL chat (forwarded to --react if set)")
+    p_play.add_argument("--to", action="append", default=[], help="Explicit board/intervention target power(s) for --react (e.g. --to France)")
+    p_play.add_argument("--label", default="", help="Custom label for --react barrier")
+    p_play.add_argument("--include-halleys", action="store_true", help="Also gate Halley's Comet during --react")
+    p_play.add_argument("--actor", default=None, help="Power playing the card (auto-detected via HIS_ROLE)")
+    p_play.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
+    p_play.set_defaults(func=cmd_play)
+
+    p_mc = add_sub("march", help="Piece-ID-free 1-step land march with auto counter-splitting and rules guardrails.")
+    p_mc.add_argument("origin", help="Origin space.")
+    p_mc.add_argument("dest", help="Adjacent destination space.")
+    p_mc.add_argument("--units", default=None, help="Unit spec e.g. '4reg,2merc,1cav'.")
+    p_mc.add_argument("--leaders", default=None, help="Comma-separated leader name(s) e.g. 'Suleiman,Ibrahim'.")
+    p_mc.add_argument("--all", action="store_true", help="Move all own land units and army leaders in origin.")
+    p_mc.add_argument("--power", default=None, help="Moving power (auto-detected).")
+    p_mc.add_argument("--free", action="store_true", help="Do not charge CP in impulse ledger (e.g. Spring Deployment / retreat).")
+    p_mc.add_argument("--force", action="store_true", help="Override command-cap / solo-leader guardrails.")
+    p_mc.add_argument("--dry-run", action="store_true", help="Preview plan without mutating VASSAL.")
+    p_mc.set_defaults(func=cmd_march)
+
+    p_sl = add_sub("sail", help="Piece-ID-free 1-step naval move (Port <-> Sea Zone or Sea <-> Sea) with adjacency checks.")
+    p_sl.add_argument("origin", help="Origin port or sea zone.")
+    p_sl.add_argument("dest", help="Adjacent destination port or sea zone.")
+    p_sl.add_argument("--count", type=int, default=None, help="Number of naval units to move (default: all matching).")
+    p_sl.add_argument("--type", default=None, help="Filter by 'squadron' or 'corsair'.")
+    p_sl.add_argument("--leaders", default=None, help="Comma-separated naval leader(s) e.g. 'Barbarossa'.")
+    p_sl.add_argument("--all", action="store_true", help="Move all own naval units and naval leaders in origin.")
+    p_sl.add_argument("--power", default=None, help="Moving power (auto-detected).")
+    p_sl.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    p_sl.set_defaults(func=cmd_sail)
+
+    p_bt = add_sub("battle", help="Compute (and optionally --roll) a Rule 14 Field Battle with caps, ratings & retreats.")
+    p_bt.add_argument("space", help="Battle space.")
+    p_bt.add_argument("--attacker", default=None, help="Attacking power (auto-detected).")
+    p_bt.add_argument("--origin", default=None, help="Attacker origin space (for exact retreat rule).")
+    p_bt.add_argument("--att-mod", type=int, default=0, help="Attacker extra dice (e.g. combat card).")
+    p_bt.add_argument("--def-mod", type=int, default=0, help="Defender extra dice (e.g. combat card).")
+    p_bt.add_argument("--roll", action="store_true", help="Roll native VASSAL dice for both sides.")
+    p_bt.set_defaults(func=cmd_battle)
+
+    p_as = add_sub("assault", help="Validate & compute (and optionally --roll / --capture) a Rule 15.1 Siege Assault.")
+    p_as.add_argument("space", help="Besieged fortified space.")
+    p_as.add_argument("--attacker", default=None, help="Attacking power (auto-detected).")
+    p_as.add_argument("--att-mod", type=int, default=0, help="Attacker extra dice (e.g. Siege Artillery).")
+    p_as.add_argument("--def-mod", type=int, default=0, help="Defender extra dice.")
+    p_as.add_argument("--roll", action="store_true", help="Roll native VASSAL assault dice.")
+    p_as.add_argument("--capture", action="store_true", help="Auto-run capture-key / flip if the fortification falls.")
+    p_as.add_argument("--force", action="store_true", help="Override 2-impulse/LOC/blockade blockers (e.g. Roxelana).")
+    p_as.set_defaults(func=cmd_assault)
+
+    p_pi = add_sub("piracy", help="Compute (and optionally --roll) Rule 16.4 Ottoman Piracy & Anti-Piracy dice.")
+    p_pi.add_argument("sea_zone", help="Target sea zone.")
+    p_pi.add_argument("--target", required=True, help="Target power being raided.")
+    p_pi.add_argument("--roll", action="store_true", help="Roll native VASSAL anti-piracy & piracy dice.")
+    p_pi.set_defaults(func=cmd_piracy)
+
+    p_adj = add_sub("adjust", aliases=["recruit"], help="Add/remove units at a space with automatic 1/2/4/6 denomination making-change.")
+    p_adj.add_argument("space", help="Target space (or sea zone for naval units)")
+    p_adj.add_argument("--type", required=True, help="Unit type: regular, merc, cavalry, squadron, corsair")
+    p_adj.add_argument("--delta", type=int, default=None, help="Signed change (e.g. +2 to recruit, -1 for casualty)")
+    p_adj.add_argument("--count", type=int, default=None, help="Positive count to recruit (alias for --delta +N)")
+    p_adj.add_argument("--power", default=None, help="Unit owner power (defaults to own role)")
+    p_adj.add_argument("--eliminated", action="store_true", help="For removed ships, send to next Turn Track via 'Eliminated'")
+    p_adj.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_adj.add_argument("--dry-run", action="store_true", help="Preview counter swap plan without mutating")
+    p_adj.set_defaults(func=cmd_adjust)
+
+    p_ck = add_sub("capture-key", help="Transfer a Key space cleanly (swaps Map <-> Power Cards keys, preserves religion/unrest).")
+    p_ck.add_argument("space", help="Key space name (accent-insensitive)")
+    p_ck.add_argument("--by", required=True, help="Capturing power (e.g. France, Hapsburgs, Ottoman, England, Papacy, Protestant)")
+    p_ck.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_ck.add_argument("--dry-run", action="store_true", help="Preview Key swap without mutating")
+    p_ck.set_defaults(func=cmd_capture_key)
+
+    p_flip = add_sub("flip", help="Flip space religion (auto-deploying waiting Electorate regulars), non-key control, or unrest cleanly.")
+    p_flip.add_argument("space", help="Space name (accent-insensitive)")
+    p_flip.add_argument("--religion", default=None, help="Catholic or Protestant")
+    p_flip.add_argument("--controller", "--control", dest="controller", default=None, help="New controller for non-Key space")
+    p_flip.add_argument("--unrest", default=None, help="on or off")
+    p_flip.add_argument("--no-electorate-troops", action="store_true", help="Skip auto-deploying waiting Electorate Display regulars when converting an Electorate to Protestant")
+    p_flip.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_flip.set_defaults(func=cmd_flip)
+
+    p_cmd = add_sub("command", help="Invoke a right-click command on 1+ piece IDs (e.g. `./his command <id> Commit`).")
+    p_cmd.add_argument("piece_ids", nargs="+", help="Piece ID(s) followed by the command name as the last argument — OR pass --cmd")
+    p_cmd.add_argument("--cmd", dest="cmd_name", default=None, help="Exact right-click command name (if omitted, last positional arg is used)")
+    p_cmd.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_cmd.set_defaults(func=cmd_command)
+
+    p_mv = add_sub("move", help="Move one or more piece IDs to a space, sea zone, pool, or deck.")
+    p_mv.add_argument("piece_ids", nargs="+", help="Piece ID(s), space- or comma-separated")
+    p_mv.add_argument("--to", required=True, help="Destination space, sea zone, 'pool', 'discard', or deck name")
+    p_mv.add_argument("--map", default=None, help="Target map (default: Map)")
+    p_mv.add_argument("--zone", action="store_true", help="Treat --to as a VASSAL zone name")
+    p_mv.add_argument("--deck", action="store_true", help="Treat --to as a VASSAL deck name")
+    p_mv.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_mv.set_defaults(func=cmd_move)
+
+    p_spn = add_sub("spawn", help="Spawn a palette piece (Jesuit University, Allied, At War, Fortress, etc.).")
+    p_spn.add_argument("slot", help="Palette slot name")
+    p_spn.add_argument("--to", required=True, help="Destination space, zone, or region")
+    p_spn.add_argument("--map", default="Map", help="Target map (default: Map)")
+    p_spn.add_argument("--zone", action="store_true", help="Treat --to as a zone name")
+    p_spn.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_spn.set_defaults(func=cmd_spawn)
+
+    p_del = add_sub("delete", help="Delete 1+ piece IDs (e.g. temporary markers).")
+    p_del.add_argument("piece_ids", nargs="+", help="Piece ID(s), space- or comma-separated")
+    p_del.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_del.set_defaults(func=cmd_delete)
+
+    p_pr = add_sub("prop", help="Set a GlobalProperty (e.g. `./his prop StPetersCP 3`).")
+    p_pr.add_argument("name", help="GlobalProperty name")
+    p_pr.add_argument("value", help="New value")
+    p_pr.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_pr.set_defaults(func=cmd_prop)
+
+    p_roll = add_sub("roll", help="Roll native VASSAL dice (e.g. `./his roll England:5 GM:4 --label 'Edinburgh'`).")
+    p_roll.add_argument("specs", nargs="+", help="One or more `Actor:Count` specs (or bare `Count` with --actor)")
+    p_roll.add_argument("--actor", default=None, help="Default actor when bare count is passed")
+    p_roll.add_argument("--label", default="", help="Label included in VASSAL roll report")
+    p_roll.add_argument("--siege-artillery", action="store_true", help="Also report 3-6 hit count")
+    p_roll.set_defaults(func=cmd_roll)
+
+    p_chat = add_sub("chat", help="Post a public message to VASSAL Chatter.")
+    p_chat.add_argument("--actor", default=None, help="Sender attribution (auto-detected via HIS_ROLE)")
+    p_chat.add_argument("message", nargs="+", help="Chat message text")
+    p_chat.set_defaults(func=cmd_chat)
+
+    p_btn = add_sub("button", help="Trigger a VASSAL GlobalKeyCommand / MultiAction button.")
+    p_btn.add_argument("name", help="Button name (discover via `./his meta --buttons`)")
+    p_btn.add_argument("--map", default=None, help="Map name if button lives on a specific map")
+    p_btn.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
+    p_btn.set_defaults(func=cmd_button)
+
+    p_dm = add_sub("diplo-mark", help="Place or clear At War / Allied marker on VASSAL's Diplomacy grid.")
+    p_dm.add_argument("power_a", help="First power (major or minor).")
+    p_dm.add_argument("power_b", help="Second power (major or minor).")
+    dm_g = p_dm.add_mutually_exclusive_group(required=True)
+    dm_g.add_argument("--war", action="store_true", help="Place 'At War' marker (also prints Rule 9.6 DOW cost & warnings).")
+    dm_g.add_argument("--ally", action="store_true", help="Place 'Allied' marker.")
+    dm_g.add_argument("--clear", action="store_true", help="Remove At War / Allied marker from this pair's box.")
+    p_dm.add_argument("--actor", default=None, help="Acting power (auto-detected).")
+    p_dm.add_argument("--force", action="store_true", help="Allow clearing permanent religious war markers.")
+    p_dm.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    p_dm.set_defaults(func=cmd_diplo_mark)
+
+    p_am = add_sub("activate-minor", help="Atomically activate (or --deactivate) Venice/Scotland/Hungary/Genoa for a Major Power.")
+    p_am.add_argument("minor", help="Minor power: Venice, Scotland, Hungary, or Genoa.")
+    p_am.add_argument("--by", required=True, help="Activating Major Power.")
+    p_am.add_argument("--deactivate", action="store_true", help="Deactivate minor alliance and return minor spaces.")
+    p_am.add_argument("--actor", default=None, help="Acting power (auto-detected).")
+    p_am.add_argument("--quiet", action="store_true", help="Skip silent [ACT] narration.")
+    p_am.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    p_am.set_defaults(func=cmd_activate_minor)
+
+    p_dr = add_sub("draw", help="Draw 1-2 cards from Cards into your own hand for Event effects (or [GM] any power).")
+    p_dr.add_argument("count", nargs="?", type=int, default=1, help="Number of cards to draw (default: 1; max 2 for Power AIs).")
+    p_dr.add_argument("--to", default=None, help="Target Major Power (auto-detected; Power AIs may only draw to own hand).")
+    p_dr.add_argument("--deck", default="Cards", help="Source deck (default: Cards).")
+    p_dr.set_defaults(func=cmd_draw)
+
+    p_tr = add_sub("track", help="Adjust Power Card tracks (chateaux, piracy, stpeters-cp/vp, *-nt, *-bible).")
+    p_tr.add_argument("name", help="Track name: chateaux, piracy, stpeters-cp, stpeters-vp, german/english/french-nt, german/english/french-bible.")
+    p_tr.add_argument("change", help="Delta or absolute value: +1, +2, -1, or =4.")
+    p_tr.add_argument("--actor", default=None, help="Acting power (auto-detected).")
+    p_tr.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    p_tr.set_defaults(func=cmd_track)
+
+    p_dbt = add_sub("debate", help="Draw (`--draw`) or resolve (`--resolve --apply`) a Theological Debate (GM or AI-vs-AI Papacy/Protestant).")
+    p_dbt.add_argument("--zone", required=True, help="Language zone (German, French, English)")
+    p_dbt.add_argument("--target", default="uncommitted", choices=["uncommitted", "committed"], help="Defender commitment pool")
+    p_dbt.add_argument("--side", default="Papacy", help="Attacking power (Papacy or Protestant)")
+    p_dbt.add_argument("--attacker", default=None, help="Named attacker debater (e.g. Eck)")
+    p_dbt.add_argument("--defender", default=None, help="Named defender debater (e.g. Luther)")
+    p_dbt.add_argument("--exclude", action="append", default=[], help="Excluded debater name(s)")
+    p_dbt.add_argument("--papal-mod", type=int, default=0, help="Modifier to Papal dice")
+    p_dbt.add_argument("--prot-mod", type=int, default=0, help="Modifier to Protestant dice")
+    p_dbt.add_argument("--draw", action="store_true", help="Stage 1: draw debaters & check Here I Stand / Wartburg eligibility without rolling")
+    p_dbt.add_argument("--resolve", action="store_true", help="Stage 2: roll dice and commit debaters (default when --draw omitted)")
+    p_dbt.add_argument("--apply", action="store_true", help="Also execute 'Burned at the Stake!' / 'Disgraced!' if margin > loser value")
+    p_dbt.add_argument("--dry-run", action="store_true", help="Preview without rolling or committing")
+    p_dbt.set_defaults(func=cmd_debate)

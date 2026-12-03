@@ -1,11 +1,4 @@
-#!/usr/bin/env python3
-"""
-Multi-agent orchestration commands for the unified `./his` CLI:
-  session, init, tag, bootstrap, flush-gm, send, diplomacy, poll, react, watch,
-  next, memory, strategy, reset.
-
-All shared runtime state, barrier logic, and tmux delivery helpers live in `bridge_common.py`.
-"""
+"""Multi-agent tmux orchestration, barriers, diplomacy, reactions, and baton subcommands."""
 
 from __future__ import annotations
 
@@ -14,23 +7,32 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from bridge_common import (
-    ALL_POWERS,
+from his_cli.domain import (
+    build_space_lookup,
+    check_pass_legality,
+    compute_battle_react_facts,
+    compute_move_reactors,
+    compute_piracy_info,
+    extract_rulers,
+    load_map_json,
+    resolve_space_name,
+)
+from his_cli.infra import (
     DEFAULT_MEMORY_DIR,
     DEFAULT_URL,
+    MAJOR_POWERS,
     SHELL_COMMANDS,
+    advance_baton,
     atomic_write_json,
     auto_checkpoint_save,
     deliver_tmux,
-    detect_caller_role,
     diplomacy_remaining_seconds,
     effective_memory_dir,
-    enforce_role_guardrails,
+    fetch_hand_counts,
     find_live_barrier_by_kind,
     flush_all_pane_queues,
     format_barrier_summary,
@@ -44,19 +46,20 @@ from bridge_common import (
     infer_harness_name,
     is_tui_ready,
     load_runtime,
-    load_session,
     norm_key,
     normalize_panes,
     normalize_role,
     open_barrier,
     parse_pane_spec,
     peek_gm_queue,
+    post_act_silent,
     prune_expired_barriers,
     record_barrier_reply,
     redact_barrier_for_json,
     repo_root,
     reset_impulse_ledger,
     resolve_session_path,
+    run_tmux,
     runtime_lock,
     runtime_path_for,
     sanitize_single_line,
@@ -66,6 +69,13 @@ from bridge_common import (
     transition_runtime_phase,
     verify_tmux_pane,
     _is_barrier_expired,
+)
+
+from .context import (
+    CliContext,
+    SubparserAdder,
+    format_runtime_status_lines,
+    require_session,
 )
 
 
@@ -95,7 +105,10 @@ TURN_MEMORY_GUIDE = "vassal-bridge/guides/turn-memory.md"
 STRATEGY_GUIDE = "vassal-bridge/guides/strategy.md"
 DEFAULT_DIPLOMACY_MINUTES = 5.0
 DEFAULT_POLL_TIMEOUT_SEC = 600.0
-ENTER_DELAY_HELP = "Seconds between literal text input and Enter in tmux (default: auto per harness — codex 0.80s, claude 0.20s, agy 0.15s)."
+ENTER_DELAY_HELP = (
+    "Seconds between literal text input and Enter in tmux "
+    "(default: auto per harness — codex 0.80s, claude 0.20s, agy 0.15s)."
+)
 
 REACT_TRIGGERS: Tuple[str, ...] = (
     "move",
@@ -128,8 +141,14 @@ IMPULSE_OPT_OUT_TRIGGERS = {
 }
 
 
-def resolve_sender_role(explicit_sender: Optional[str], session: dict, *, allow_gm: bool = True) -> Optional[str]:
-    caller_role, _ = detect_caller_role(session)
+# ==================== Shared Orchestration Helpers ====================
+
+def resolve_sender_role(
+    explicit_sender: Optional[str],
+    ctx: CliContext,
+    *,
+    allow_gm: bool = True,
+) -> Optional[str]:
     if explicit_sender:
         s = normalize_role(explicit_sender)
         if not s:
@@ -137,21 +156,21 @@ def resolve_sender_role(explicit_sender: Optional[str], session: dict, *, allow_
         if not allow_gm and s == "GM":
             return None
         return s
-    if caller_role and (allow_gm or caller_role != "GM"):
-        return caller_role
+    if ctx.caller_role and (allow_gm or ctx.caller_role != "GM"):
+        return ctx.caller_role
     return None
 
 
 def manage_barrier(
     action: str,
-    path: str,
+    ctx: CliContext,
     kind: str,
     enter_delay: Optional[float],
     dry_run: bool,
 ) -> int:
+    path, session = require_session(ctx)
     deliver_payload: Optional[Tuple[str, str, str]] = None
     with runtime_lock(path):
-        session = load_session(path)
         panes = normalize_panes(session)
         runtime = load_runtime(path, session)
         found = find_live_barrier_by_kind(runtime, kind)
@@ -189,7 +208,6 @@ def manage_barrier(
             print(f"Cancelled active {noun} ({label}).")
             return 0
 
-        # flush
         runtime["barriers"].pop(owner, None)
         if not dry_run:
             save_runtime_atomic(path, runtime)
@@ -239,11 +257,7 @@ def tag_tmux_panes(panes: Dict[str, str]) -> List[str]:
     errors: List[str] = []
     windows: List[str] = []
     for role, target in panes.items():
-        info = subprocess.run(
-            ["tmux", "display-message", "-p", "-t", target, "#{session_name}:#{window_index}\t#{pane_current_command}"],
-            capture_output=True,
-            text=True,
-        )
+        info = run_tmux("display-message", "-p", "-t", target, "#{session_name}:#{window_index}\t#{pane_current_command}")
         if info.returncode != 0:
             errors.append(f"Could not inspect {role} ({target}): {info.stderr.strip()}")
             continue
@@ -255,13 +269,13 @@ def tag_tmux_panes(panes: Dict[str, str]) -> List[str]:
         fg, bg = ROLE_COLORS.get(role, ("colour255", "colour240"))
 
         cmds = [
-            ["tmux", "set-option", "-p", "-t", target, "@his_label", label],
-            ["tmux", "set-option", "-p", "-t", target, "@his_fg", fg],
-            ["tmux", "set-option", "-p", "-t", target, "@his_bg", bg],
-            ["tmux", "select-pane", "-t", target, "-T", label],
+            ("set-option", "-p", "-t", target, "@his_label", label),
+            ("set-option", "-p", "-t", target, "@his_fg", fg),
+            ("set-option", "-p", "-t", target, "@his_bg", bg),
+            ("select-pane", "-t", target, "-T", label),
         ]
         for c in cmds:
-            proc = subprocess.run(c, capture_output=True, text=True)
+            proc = run_tmux(*c)
             if proc.returncode != 0:
                 errors.append(f"Failed tagging {role} ({target}): {proc.stderr.strip()}")
                 break
@@ -274,11 +288,7 @@ def tag_tmux_panes(panes: Dict[str, str]) -> List[str]:
             ("pane-border-status", "top"),
             ("pane-border-format", PANE_BORDER_FORMAT),
         ):
-            proc = subprocess.run(
-                ["tmux", "set-window-option", "-t", win, opt, val],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_tmux("set-window-option", "-t", win, opt, val)
             if proc.returncode != 0:
                 errors.append(f"Failed setting {opt} on window {win}: {proc.stderr.strip()}")
 
@@ -325,30 +335,77 @@ def resolve_saved_harness(
     return None
 
 
-def _relaunch_cmd_for_harness(harness: str, role: str, root_dir: str, args: argparse.Namespace) -> Optional[str]:
+def refresh_session_pane_meta(path: str, session: dict, panes: Dict[str, str]) -> List[str]:
+    """Tag tmux panes and persist updated `harnesses` and `paneIds` into `.his-session.json`."""
+    errors = tag_tmux_panes(panes)
+    updated_harnesses = detect_panes_harnesses(panes, session.get("harnesses"))
+    updated_pane_ids = collect_pane_ids(panes)
+    changed = False
+    if updated_harnesses != (session.get("harnesses") or {}):
+        session["harnesses"] = updated_harnesses
+        changed = True
+    if updated_pane_ids and updated_pane_ids != (session.get("paneIds") or {}):
+        session["paneIds"] = updated_pane_ids
+        changed = True
+    if changed:
+        atomic_write_json(path, session, prefix=".his-session.")
+    return errors
+
+
+def wait_for_tuis(
+    pending_boot: Dict[str, Tuple[str, str]],
+    boot_wait: float,
+) -> Dict[str, Tuple[str, str]]:
+    """Wait up to `max(12.0, boot_wait)`s for launched TUI panes to render prompts. Returns timed-out panes."""
+    if not pending_boot:
+        return {}
+    eff_wait = max(12.0, float(boot_wait))
+    deadline = time.time() + eff_wait
+    remaining = dict(pending_boot)
+    while remaining and time.time() < deadline:
+        for role in list(remaining.keys()):
+            target, harness = remaining[role]
+            if is_tui_ready(target, harness):
+                del remaining[role]
+        if remaining:
+            time.sleep(0.6)
+    if len(remaining) < len(pending_boot):
+        time.sleep(1.5)
+    return remaining
+
+
+def _relaunch_cmd_for_harness(
+    harness: str,
+    role: str,
+    root_dir: str,
+    *,
+    agy_cmd: str = "agy",
+    codex_cmd: str = "codex",
+    claude_cmd: str = "claude --dangerously-skip-permissions",
+) -> Optional[str]:
     quoted_root = shlex.quote(root_dir)
     role_env = f"HIS_ROLE={shlex.quote(role)}"
     if harness == "codex":
-        return f"cd {quoted_root} && {role_env} {args.codex_cmd}"
+        return f"cd {quoted_root} && {role_env} {codex_cmd}"
     if harness == "agy":
-        return f"cd {quoted_root} && {role_env} {args.agy_cmd}"
+        return f"cd {quoted_root} && {role_env} {agy_cmd}"
     if harness == "claude":
-        return f"cd {quoted_root} && {role_env} {args.claude_cmd}"
+        return f"cd {quoted_root} && {role_env} {claude_cmd}"
     return None
 
 
 def _exit_codex_pane_safely(target: str) -> None:
     if get_pane_command(target).lower() in SHELL_COMMANDS:
         return
-    subprocess.run(["tmux", "send-keys", "-t", target, "C-u"], capture_output=True, text=True)
+    run_tmux("send-keys", "-t", target, "C-u")
     time.sleep(0.15)
     if get_pane_command(target).lower() in SHELL_COMMANDS:
         return
-    subprocess.run(["tmux", "send-keys", "-t", target, "C-c"], capture_output=True, text=True)
+    run_tmux("send-keys", "-t", target, "C-c")
     time.sleep(0.40)
     if get_pane_command(target).lower() in SHELL_COMMANDS:
         return
-    subprocess.run(["tmux", "send-keys", "-t", target, "C-c"], capture_output=True, text=True)
+    run_tmux("send-keys", "-t", target, "C-c")
     time.sleep(0.50)
 
 
@@ -438,6 +495,68 @@ def _build_power_brief(
     return f"{turn_label} brief: You play {role} ({human_clause}). {read_part}{extra} {tail}"
 
 
+def deliver_briefs(
+    path: str,
+    session: dict,
+    panes: Dict[str, str],
+    roles: List[str],
+    *,
+    turn: Optional[int],
+    mem_dir: str,
+    with_strategy: bool = False,
+    poll_ready: bool = False,
+    extra_note: str = "",
+    enter_delay: Optional[float] = None,
+    dry_run: bool = False,
+    barrier_label: Optional[str] = None,
+) -> List[str]:
+    """Build per-power briefs, optionally open a GM poll barrier, and deliver via tmux."""
+    if not roles:
+        return ["No panes were ready to receive a brief."]
+
+    raw_human = normalize_role(session.get("humanPower"))
+    human_clause = f"Human plays {raw_human}" if raw_human else "6-AI game — no human player"
+    brief_deliveries = [
+        (
+            role,
+            panes[role],
+            "[GM] "
+            + _build_power_brief(
+                role,
+                turn=turn,
+                human_clause=human_clause,
+                mem_dir=mem_dir,
+                with_strategy=with_strategy,
+                extra_note=extra_note,
+            ),
+        )
+        for role in roles
+    ]
+
+    if (poll_ready or with_strategy) and not dry_run:
+        if barrier_label:
+            lbl = barrier_label
+        elif with_strategy:
+            lbl = f"Turn {turn} strategy" if turn is not None else "Strategy update"
+        else:
+            lbl = f"Turn {turn} ready" if turn is not None else "Context reset ready"
+        with runtime_lock(path):
+            fresh_rt = load_runtime(path, session)
+            open_barrier(
+                fresh_rt,
+                kind="poll",
+                owner="GM",
+                label=lbl,
+                order=roles,
+                timeout_sec=DEFAULT_POLL_TIMEOUT_SEC,
+                mask_secret_passes=False,
+                interrupt_on_action=False,
+            )
+            save_runtime_atomic(path, fresh_rt)
+
+    return deliver_tmux(brief_deliveries, enter_delay_sec=enter_delay, dry_run=dry_run, session_path=path)
+
+
 def _evaluate_watch_exclusions(runtime: dict, actor: str) -> Dict[str, List[str]]:
     """
     Build `excludeCardsBySide` for `/api/reactions/eligible` from private `watchRules`.
@@ -468,14 +587,62 @@ def _evaluate_watch_exclusions(runtime: dict, actor: str) -> Dict[str, List[str]
     return out
 
 
-# ==================== Subcommand Handlers ====================
+def _parse_harness_spec(spec: str, powers: List[str]) -> Dict[str, str]:
+    raw = spec.strip()
+    if "=" not in raw:
+        h = raw.lower()
+        if h not in ("claude", "codex", "agy"):
+            raise ValueError(f"Unknown harness '{raw}'. Choose claude, codex, or agy (or Power=harness,...).")
+        return {p: h for p in powers}
+    mapping: Dict[str, str] = {}
+    default_h: Optional[str] = None
+    for part in split_csv_args([raw]):
+        if "=" in part:
+            rk, rv = part.split("=", 1)
+            h = rv.strip().lower()
+            if h not in ("claude", "codex", "agy"):
+                raise ValueError(f"Unknown harness '{rv}' in '{part}'.")
+            if rk.strip().lower() in ("default", "*", "all"):
+                default_h = h
+            else:
+                role = normalize_role(rk)
+                if not role or role == "GM":
+                    raise ValueError(f"Unknown power '{rk}' in '{part}'.")
+                mapping[role] = h
+        else:
+            h = part.lower()
+            if h not in ("claude", "codex", "agy"):
+                raise ValueError(f"Unknown harness '{part}'.")
+            default_h = h
+    for p in powers:
+        if p not in mapping:
+            if default_h:
+                mapping[p] = default_h
+            else:
+                raise ValueError(f"No harness specified for {p} (provide all powers or include default=<harness>).")
+    return mapping
 
-def cmd_init(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config, for_write=True)
-    url = (args.url or DEFAULT_URL).rstrip("/")
+
+# ==================== Core Reusable Orchestration Functions ====================
+
+def init_session(
+    ctx: CliContext,
+    *,
+    pane_specs: List[str],
+    human: Optional[str] = None,
+    human_name: Optional[str] = None,
+    saves_dir: str = "saves",
+    memory_dir: str = DEFAULT_MEMORY_DIR,
+    no_verify: bool = False,
+    no_tag: bool = False,
+    url: Optional[str] = None,
+) -> int:
+    """Create or overwrite `.his-session.json`, initialize clean `.his-runtime.json`, and tag panes."""
+    path = resolve_session_path(ctx.config_path, for_write=True)
+    eff_url = (url or ctx.base_url or DEFAULT_URL).rstrip("/")
 
     panes: Dict[str, str] = {}
-    for spec in args.pane:
+    for spec in pane_specs:
         role, target = parse_pane_spec(spec)
         panes[role] = target
 
@@ -483,7 +650,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         print("ERROR: Provide at least one --pane ROLE=TARGET.", file=sys.stderr)
         return 2
 
-    if not args.no_verify:
+    if not no_verify:
         missing = []
         for role, target in panes.items():
             err = verify_tmux_pane(role, target)
@@ -495,29 +662,28 @@ def cmd_init(args: argparse.Namespace) -> int:
                 print(f"  - {m}", file=sys.stderr)
             return 1
 
-    human_power: Optional[str] = None
-    if args.human:
-        human_power = normalize_role(args.human) or args.human
+    if human:
+        human_power: Optional[str] = normalize_role(human) or human
     else:
-        human_power = detect_human_power(url)
+        human_power = detect_human_power(eff_url)
         if not human_power:
-            unassigned = [p for p in ALL_POWERS if p not in panes]
+            unassigned = [p for p in MAJOR_POWERS if p not in panes]
             if len(unassigned) == 1:
                 human_power = unassigned[0]
 
-    saves_dir = args.saves_dir or "saves"
-    memory_dir = (args.memory_dir or DEFAULT_MEMORY_DIR).strip().rstrip("/")
+    eff_saves_dir = saves_dir or "saves"
+    eff_memory_dir = (memory_dir or DEFAULT_MEMORY_DIR).strip().rstrip("/")
     session: dict = {
-        "url": url,
+        "url": eff_url,
         "humanPower": human_power,
-        "savesDir": saves_dir,
-        "memoryDir": memory_dir,
+        "savesDir": eff_saves_dir,
+        "memoryDir": eff_memory_dir,
         "panes": panes,
-        "paneIds": {} if args.no_verify else collect_pane_ids(panes),
-        "harnesses": {} if args.no_verify else detect_panes_harnesses(panes),
+        "paneIds": {} if no_verify else collect_pane_ids(panes),
+        "harnesses": {} if no_verify else detect_panes_harnesses(panes),
     }
-    if args.human_name:
-        session["humanName"] = args.human_name.strip()
+    if human_name:
+        session["humanName"] = human_name.strip()
 
     atomic_write_json(path, session, prefix=".his-session.")
     with runtime_lock(path):
@@ -535,12 +701,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             },
         )
 
+    ctx.session = session
+    ctx.session_path = path
+
     base_dir = os.path.dirname(path)
-    os.makedirs(os.path.join(base_dir, saves_dir), exist_ok=True)
-    if memory_dir:
-        mem_abs = memory_dir if os.path.isabs(memory_dir) else os.path.join(base_dir, memory_dir)
+    os.makedirs(os.path.join(base_dir, eff_saves_dir), exist_ok=True)
+    if eff_memory_dir:
+        mem_abs = eff_memory_dir if os.path.isabs(eff_memory_dir) else os.path.join(base_dir, eff_memory_dir)
         os.makedirs(mem_abs, exist_ok=True)
-    if not args.no_tag and not args.no_verify:
+    if not no_tag and not no_verify:
         tag_errors = tag_tmux_panes(panes)
         for err in tag_errors:
             print(f"WARN: {err}", file=sys.stderr)
@@ -549,25 +718,584 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_tag(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
-    session = load_session(path)
+def reset_panes(
+    ctx: CliContext,
+    *,
+    turn: Optional[int] = None,
+    memory_dir: Optional[str] = None,
+    powers: Optional[List[str]] = None,
+    harness: Optional[str] = None,
+    agy_cmd: str = "agy",
+    codex_cmd: str = "codex",
+    claude_cmd: str = "claude --dangerously-skip-permissions",
+    wait: float = 5.0,
+    boot_wait: float = 25.0,
+    note: str = "",
+    no_brief: bool = False,
+    with_strategy: bool = False,
+    poll_ready: bool = False,
+    enter_delay: Optional[float] = None,
+    dry_run: bool = False,
+) -> int:
+    """Reset or relaunch AI panes per harness (with `HIS_ROLE`), re-tag, and re-brief."""
+    path, session = require_session(ctx)
+    runtime = load_runtime(path, session)
+    panes = normalize_panes(session)
+    raw_human = normalize_role(session.get("humanPower"))
+    mem_dir = effective_memory_dir(session, runtime, memory_dir)
+    root_dir = repo_root()
+
+    to_list = list(powers) if powers else ["all"]
+    recipients, err = expand_recipients(
+        to_list, panes, from_role="GM", human_power=raw_human, include_human_in_all=False
+    )
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 2
+
+    if not dry_run:
+        with runtime_lock(path):
+            fresh_rt = load_runtime(path, session)
+            if memory_dir:
+                fresh_rt["memoryDir"] = mem_dir
+            transition_runtime_phase(fresh_rt, "card_draw")
+            watch = dict(fresh_rt.get("watchRules") or {})
+            for r in recipients:
+                watch.pop(r, None)
+            fresh_rt["watchRules"] = watch
+            save_runtime_atomic(path, fresh_rt)
+
+    plan: List[Tuple[str, str, str, str, Optional[str]]] = []
+    for role in recipients:
+        target = panes[role]
+        raw_cmd = get_pane_command(target)
+        live_harness = infer_harness_name(raw_cmd)
+        if live_harness:
+            state = live_harness
+            target_harness: Optional[str] = harness.strip().lower() if harness else live_harness
+        elif raw_cmd.lower() in SHELL_COMMANDS:
+            state = "shell"
+            target_harness = resolve_saved_harness(role, target, session, harness)
+        else:
+            state = "unknown"
+            target_harness = resolve_saved_harness(role, target, session, harness)
+        plan.append((role, target, raw_cmd, state, target_harness))
+
+    print("Reset plan:")
+    for role, target, raw_cmd, state, target_harness in plan:
+        print(f"  {role:<11} ({target}) cmd={raw_cmd or '?'} -> state={state}, target={target_harness or '?'}")
+
+    clear_deliveries: List[Tuple[str, str, str]] = []
+    relaunch_panes: List[Tuple[str, str, str, str, bool]] = []
+    codex_exit_panes: List[Tuple[str, str]] = []
+    failed_roles: set[str] = set()
+
+    for role, target, raw_cmd, state, target_harness in plan:
+        if state == "claude" and target_harness == "claude":
+            clear_deliveries.append((role, target, "/clear"))
+        elif state in ("codex", "agy"):
+            launch_h = target_harness or state
+            cmd_str = _relaunch_cmd_for_harness(
+                launch_h, role, root_dir, agy_cmd=agy_cmd, codex_cmd=codex_cmd, claude_cmd=claude_cmd
+            )
+            if not cmd_str:
+                print(f"ERROR: Unsupported harness '{launch_h}' for {role} ({target}).", file=sys.stderr)
+                failed_roles.add(role)
+                continue
+            if state == "codex":
+                codex_exit_panes.append((role, target))
+            else:
+                clear_deliveries.append((role, target, "/exit"))
+            relaunch_panes.append((role, target, launch_h, cmd_str, True))
+        elif state == "shell":
+            if not target_harness:
+                print(
+                    f"ERROR: {role} ({target}) is at shell '{raw_cmd}' with unknown harness. "
+                    f"Pass --harness <claude|codex|agy> or record harnesses in {path}.",
+                    file=sys.stderr,
+                )
+                failed_roles.add(role)
+                continue
+            cmd_str = _relaunch_cmd_for_harness(
+                target_harness, role, root_dir, agy_cmd=agy_cmd, codex_cmd=codex_cmd, claude_cmd=claude_cmd
+            )
+            if not cmd_str:
+                print(f"ERROR: Unsupported harness '{target_harness}' for {role} ({target}).", file=sys.stderr)
+                failed_roles.add(role)
+                continue
+            relaunch_panes.append((role, target, target_harness, cmd_str, False))
+        else:
+            print(f"ERROR: Unrecognized pane command '{raw_cmd}' on {role} ({target}); skipping reset.", file=sys.stderr)
+            failed_roles.add(role)
+
+    if clear_deliveries:
+        errs = deliver_tmux(clear_deliveries, enter_delay_sec=enter_delay, dry_run=dry_run)
+        for e in errs:
+            print(f"WARN: {e}", file=sys.stderr)
+
+    if codex_exit_panes:
+        if dry_run:
+            for role, target in codex_exit_panes:
+                print(f"[DRY-RUN] exit codex safely (C-u, guarded C-c x2; never C-d) -> {role} ({target})")
+        else:
+            for _role, target in codex_exit_panes:
+                _exit_codex_pane_safely(target)
+
+    if relaunch_panes:
+        if dry_run:
+            for role, target, launch_h, cmd_str, needs_wait in relaunch_panes:
+                prefix = "wait-for-shell & " if needs_wait else ""
+                print(f"[DRY-RUN] {prefix}relaunch ({launch_h}) -> {role} ({target}): {cmd_str}")
+        else:
+            codex_targets = {role: target for role, target in codex_exit_panes}
+            pending_shell = {
+                role: target
+                for role, target, _h, _c, needs_wait in relaunch_panes
+                if needs_wait and get_pane_command(target).lower() not in SHELL_COMMANDS
+            }
+            start_wait = time.time()
+            deadline = start_wait + 15.0
+            retried_at: Dict[str, int] = {}
+            while pending_shell and time.time() < deadline:
+                elapsed = time.time() - start_wait
+                for role in list(pending_shell.keys()):
+                    target = pending_shell[role]
+                    cmd_now = get_pane_command(target).lower()
+                    if cmd_now in SHELL_COMMANDS:
+                        del pending_shell[role]
+                        continue
+                    if role in codex_targets and elapsed >= 4.0 and retried_at.get(role, 0) < 1:
+                        retried_at[role] = 1
+                        run_tmux("send-keys", "-t", target, "Escape")
+                        time.sleep(0.15)
+                        _exit_codex_pane_safely(target)
+                    elif role in codex_targets and elapsed >= 9.0 and retried_at.get(role, 0) < 2:
+                        retried_at[role] = 2
+                        _exit_codex_pane_safely(target)
+                if pending_shell:
+                    time.sleep(0.4)
+
+            ready_to_launch: List[Tuple[str, str, str, str]] = []
+            for role, target, launch_h, cmd_str, _needs_wait in relaunch_panes:
+                cmd_now = get_pane_command(target).lower()
+                if cmd_now not in SHELL_COMMANDS:
+                    print(
+                        f"ERROR: {role} ({target}) did not return to shell (still '{cmd_now}'); "
+                        "refusing to send shell command into running TUI.",
+                        file=sys.stderr,
+                    )
+                    failed_roles.add(role)
+                    continue
+                ready_to_launch.append((role, target, launch_h, cmd_str))
+
+            if ready_to_launch:
+                relaunch_deliveries = [(role, target, cmd_str) for role, target, _h, cmd_str in ready_to_launch]
+                errs = deliver_tmux(relaunch_deliveries, enter_delay_sec=0.15, dry_run=False)
+                for e in errs:
+                    print(f"WARN: {e}", file=sys.stderr)
+
+                eff_boot_wait = max(12.0, float(boot_wait))
+                pending_boot = {role: (target, launch_h) for role, target, launch_h, _c in ready_to_launch}
+                timed_out = wait_for_tuis(pending_boot, eff_boot_wait)
+                for role, (target, launch_h) in timed_out.items():
+                    cmd_now = get_pane_command(target)
+                    print(
+                        f"ERROR: {role} ({target}) did not finish booting {launch_h} TUI within "
+                        f"{eff_boot_wait:.0f}s (cmd='{cmd_now}'); skipping brief.",
+                        file=sys.stderr,
+                    )
+                    failed_roles.add(role)
+
+    if not dry_run:
+        if clear_deliveries and wait > 0:
+            time.sleep(wait)
+        tag_errs = refresh_session_pane_meta(path, session, panes)
+        for e in tag_errs:
+            print(f"WARN: {e}", file=sys.stderr)
+
+    if no_brief:
+        if failed_roles:
+            print(f"Reset finished with failures: {', '.join(sorted(failed_roles))}.", file=sys.stderr)
+            return 1
+        print("Reset complete (--no-brief set; skipped re-briefing).")
+        return 0
+
+    briefed_roles = [role for role, _target, _rc, _st, _th in plan if role not in failed_roles]
+    if not briefed_roles:
+        print("ERROR: No panes were ready to receive a brief.", file=sys.stderr)
+        return 1
+
+    errs = deliver_briefs(
+        path,
+        session,
+        panes,
+        briefed_roles,
+        turn=turn,
+        mem_dir=mem_dir,
+        with_strategy=bool(with_strategy),
+        poll_ready=bool(poll_ready),
+        extra_note=note or "",
+        enter_delay=enter_delay,
+        dry_run=dry_run,
+    )
+    if errs:
+        for e in errs:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    if failed_roles:
+        print(
+            f"Reset and re-briefed {len(briefed_roles)} power(s): {', '.join(briefed_roles)} "
+            f"(FAILED: {', '.join(sorted(failed_roles))}).",
+            file=sys.stderr,
+        )
+        return 1
+    mode_s = " (with strategy update poll)" if with_strategy else (" (with ready poll)" if poll_ready else "")
+    print(f"Reset and re-briefed {len(briefed_roles)} power(s): {', '.join(briefed_roles)}{mode_s}.")
+    return 0
+
+
+def check_reactions(
+    ctx: CliContext,
+    *,
+    sender: Optional[str] = None,
+    trigger: Optional[str] = None,
+    origin: Optional[str] = None,
+    dest: Optional[str] = None,
+    route: Optional[List[str]] = None,
+    to: Optional[List[str]] = None,
+    combat_sides: Optional[List[str]] = None,
+    leader: bool = False,
+    mandatory: bool = False,
+    non_papal_home: bool = False,
+    include_attacker: bool = False,
+    include_halleys: bool = False,
+    include_human: bool = False,
+    no_auto_targets: bool = False,
+    board_only: bool = False,
+    label: str = "",
+    announce: str = "",
+    interrupt_on_action: bool = False,
+    timeout: float = DEFAULT_POLL_TIMEOUT_SEC,
+    enter_delay: Optional[float] = None,
+    dry_run: bool = False,
+    message: Optional[List[str]] = None,
+) -> Tuple[int, str]:
+    """
+    Direct AI-to-AI baton reaction coordinator with fog-of-war-safe server-side Response/Combat
+    card gating, board-fact filters, `[PASS IMPULSE]` opt-out, and private `watch` filters.
+
+    Returns `(exit_code, outcome)` where outcome is one of:
+      "all_clear", "waiting", "escalated", "dry_run", "status", "error".
+    """
+    sub_tokens = [m.strip() for m in (message or []) if m.strip()]
+
+    if not sender and not trigger and len(sub_tokens) == 1 and sub_tokens[0].lower() in ("status", "cancel", "flush"):
+        return manage_barrier(sub_tokens[0].lower(), ctx, "react", enter_delay, dry_run), "status"
+
+    path, session = require_session(ctx)
+    from_role = resolve_sender_role(sender, ctx, allow_gm=True)
+    if not from_role:
+        print("ERROR: Provide --from <Power|GM> (or use `./his react status|cancel|flush`).", file=sys.stderr)
+        return 2, "error"
+
+    norm_trigger = (trigger or "").strip().lower()
+    if not norm_trigger:
+        print(f"ERROR: Provide --trigger <{'|'.join(REACT_TRIGGERS)}>.", file=sys.stderr)
+        return 2, "error"
+
+    panes = normalize_panes(session)
+    human_power = normalize_role(session.get("humanPower"))
+    base_url = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
+
+    prompt_note = sanitize_single_line(" ".join(message or [])) if message else ""
+    clean_announce = sanitize_single_line(announce or "")
+    clean_label = sanitize_single_line(label or "")
+    route_tokens = split_csv_args(route or [])
+    if not clean_label:
+        if route_tokens:
+            clean_label = f"{from_role} {norm_trigger} -> {'->'.join(route_tokens)}"
+        else:
+            clean_label = f"{from_role} {norm_trigger} -> {dest}" if dest else f"{from_role} {norm_trigger}"
+
+    if clean_announce and not dry_run:
+        chat_msg = (
+            clean_announce
+            if clean_announce.upper().startswith(("[ACT]", "[INFO]", "[LOG]"))
+            else f"[ACT] {clean_announce}"
+        )
+        try:
+            http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_msg})
+        except Exception as e:
+            print(f"WARN: Could not post [ACT] VASSAL chat announcement: {e}", file=sys.stderr)
+
+    explicit_targets: List[str] = []
+    for tok in split_csv_args(to or []):
+        r = normalize_role(tok)
+        if not r:
+            print(f"ERROR: Unknown --to role '{tok}'.", file=sys.stderr)
+            return 2, "error"
+        if r != from_role and r != "GM" and r not in explicit_targets:
+            explicit_targets.append(r)
+
+    board_context_bits: List[str] = []
+    defender_sides: List[str] = []
+    has_mercs: Optional[bool] = None
+    has_haps_reg3: Optional[bool] = None
+    live_map_checked = False
+
+    if (dest or route_tokens) and not no_auto_targets:
+        try:
+            map_json = load_map_json()
+            viewer = from_role if from_role in MAJOR_POWERS else "gm"
+            code, live_map = http_request_status(
+                "GET",
+                base_url,
+                "/api/map",
+                params={"name": "Map", "viewer": viewer},
+            )
+            if code == 200 and live_map.get("ok"):
+                live_map_checked = True
+                sp_idx, sea_idx = build_space_lookup(map_json)
+                land_triggers = ("move", "assault", "field_battle_step1", "field_battle_combat")
+                naval_triggers = ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid")
+
+                # Unify single-leg (origin, dest) as a 1-leg route with multi-leg `--route`
+                legs: List[Tuple[Optional[str], str, bool]] = []
+                sea_target: Optional[str] = None
+                if len(route_tokens) >= 2 and norm_trigger in land_triggers:
+                    for i in range(len(route_tokens) - 1):
+                        leg_orig, _ = resolve_space_name(route_tokens[i], sp_idx, sea_idx)
+                        leg_dest, _ = resolve_space_name(route_tokens[i + 1], sp_idx, sea_idx)
+                        if leg_dest:
+                            legs.append((leg_orig, leg_dest, True))
+                else:
+                    dest_arg = dest or (route_tokens[-1] if route_tokens else "")
+                    sp_name, sea_name = resolve_space_name(dest_arg, sp_idx, sea_idx)
+                    if sp_name and norm_trigger in land_triggers:
+                        legs.append((origin, sp_name, False))
+                    elif sea_name and norm_trigger in naval_triggers:
+                        sea_target = sea_name
+
+                if legs:
+                    mercs_any = False
+                    haps3_any = False
+                    for leg_orig, leg_dest, tag_leg in legs:
+                        info = compute_move_reactors(live_map, map_json, from_role, leg_dest, origin=leg_orig)
+                        for p in info.get("allTargetPowers") or []:
+                            if p != from_role and p not in explicit_targets:
+                                explicit_targets.append(p)
+                        for d in info.get("defenders") or []:
+                            if d["power"] != from_role and d["power"] not in defender_sides:
+                                defender_sides.append(d["power"])
+                        if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
+                            defender_sides.append(info["emptyEnemyFortController"])
+                        if info.get("interceptors"):
+                            int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
+                            prefix = f"[{leg_dest}] Interceptors" if tag_leg else "Legal interceptors"
+                            board_context_bits.append(f"{prefix}: {int_desc}")
+                        if info.get("defenders"):
+                            def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
+                            prefix = f"[{leg_dest}] Defenders" if tag_leg else f"Defenders in {leg_dest}"
+                            board_context_bits.append(f"{prefix}: {def_desc}")
+                        elif info.get("emptyEnemyFortController"):
+                            prefix = f"[{leg_dest}] Empty enemy fort" if tag_leg else "Empty enemy fort"
+                            board_context_bits.append(f"{prefix} ({info['emptyEnemyFortController']})")
+                        bfacts = compute_battle_react_facts(live_map, map_json, from_role, dest=leg_dest, origin=leg_orig)
+                        mercs_any = mercs_any or bool(bfacts["hasMercs"])
+                        haps3_any = haps3_any or bool(bfacts["hasHapsburgRegulars3"])
+                    has_mercs = mercs_any
+                    has_haps_reg3 = haps3_any
+                elif sea_target:
+                    target_arg = explicit_targets[0] if explicit_targets else None
+                    pinfo = compute_piracy_info(live_map, map_json, sea_target, target_power=target_arg)
+                    for p in pinfo.get("nearbyNavalPowers") or []:
+                        if p != from_role and p not in explicit_targets:
+                            explicit_targets.append(p)
+                    if norm_trigger == "piracy":
+                        board_context_bits.append(f"Anti-piracy={pinfo['antiPiracyDice']}d6")
+        except Exception as e:
+            print(f"WARN: Auto-target map check failed ({e}); continuing with explicit targets.", file=sys.stderr)
+
+    explicit_targets = [p for p in MAJOR_POWERS if p in explicit_targets]
+
+    if human_power and (human_power in explicit_targets or include_human):
+        if not dry_run:
+            try:
+                with runtime_lock(path):
+                    fresh_rt = load_runtime(path, session)
+                    if fresh_rt.get("activePower") == from_role:
+                        set_active_power(fresh_rt, None)
+                        save_runtime_atomic(path, fresh_rt)
+            except Exception:
+                pass
+        gm_target = panes.get("GM")
+        ctx_txt = " | ".join(board_context_bits)
+        summary_txt = clean_announce or prompt_note or clean_label
+        esc_msg = (
+            f"[REACT ESCALATION: {clean_label}] {from_role} triggers '{norm_trigger}': {summary_txt}"
+            + (f" ({ctx_txt})" if ctx_txt else "")
+            + f" — Human power {human_power} is directly involved (board targets: {', '.join(explicit_targets) or human_power})."
+        )
+        if gm_target:
+            deliver_tmux([("GM", gm_target, esc_msg)], enter_delay_sec=enter_delay, dry_run=dry_run, session_path=path)
+        print(f"[ESCALATED TO GM] Human power {human_power} is directly involved in '{clean_label}' — GM notified; hold for GM cue.")
+        return 0, ("dry_run" if dry_run else "escalated")
+
+    eff_combat_sides: List[str] = []
+    for tok in split_csv_args(combat_sides or []):
+        r = normalize_role(tok)
+        if r and r not in eff_combat_sides:
+            eff_combat_sides.append(r)
+    if not eff_combat_sides and norm_trigger in ("field_battle_combat", "field_battle_post", "naval_combat", "naval_combat_post", "assault"):
+        eff_combat_sides = list(explicit_targets)
+        if from_role in MAJOR_POWERS and from_role not in eff_combat_sides:
+            eff_combat_sides.append(from_role)
+
+    runtime = load_runtime(path, session)
+    exclude_cards_by_side = _evaluate_watch_exclusions(runtime, from_role)
+
+    gate_payload: Dict[str, object] = {
+        "trigger": norm_trigger,
+        "actor": from_role,
+        "hasLeader": bool(leader),
+        "isMandatory": bool(mandatory),
+        "isNonPapalHome": bool(non_papal_home),
+        "includeAttacker": bool(include_attacker),
+        "includeHalleys": bool(include_halleys),
+    }
+    if eff_combat_sides:
+        gate_payload["combatSides"] = eff_combat_sides
+    if defender_sides:
+        gate_payload["defenderSides"] = defender_sides
+    if explicit_targets:
+        gate_payload["threatenedSides"] = explicit_targets
+    if live_map_checked:
+        gate_payload["checkMercResponses"] = bool(explicit_targets)
+        if has_mercs is not None:
+            gate_payload["hasMercs"] = has_mercs
+        if has_haps_reg3 is not None:
+            gate_payload["hasHapsburgRegulars3"] = has_haps_reg3
+    if exclude_cards_by_side:
+        gate_payload["excludeCardsBySide"] = exclude_cards_by_side
+
+    impulse_passers = set(runtime.get("impulsePassers") or []) if norm_trigger in IMPULSE_OPT_OUT_TRIGGERS else set()
+
+    secret_targets: List[str] = []
+    if not board_only:
+        status_code, gate_resp = http_request_status("POST", base_url, "/api/reactions/eligible", payload=gate_payload)
+        if status_code == 200 and gate_resp.get("ok"):
+            for s in gate_resp.get("eligibleSides") or []:
+                r = normalize_role(str(s))
+                if (
+                    r
+                    and r in panes
+                    and r != from_role
+                    and r != "GM"
+                    and r not in explicit_targets
+                    and r not in secret_targets
+                    and r not in impulse_passers
+                ):
+                    secret_targets.append(r)
+        else:
+            print(
+                f"WARN: Bridge /api/reactions/eligible returned HTTP {status_code}: {gate_resp.get('error')}",
+                file=sys.stderr,
+            )
+
+    all_targets = [p for p in MAJOR_POWERS if (p in explicit_targets or p in secret_targets) and p in panes]
+    explicit_ai = [p for p in explicit_targets if p in panes]
+    secret_ai = [p for p in secret_targets if p in panes]
+
+    if not all_targets:
+        print(f"[ALL CLEAR] '{clean_label}' ({norm_trigger}): 0 board targets and 0 eligible AI responses — proceed immediately!")
+        return 0, ("dry_run" if dry_run else "all_clear")
+
+    reply_owner = from_role if from_role in panes else "GM"
+    ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
+    body_desc = clean_announce or prompt_note or clean_label
+    extra_q = f" {prompt_note}" if (clean_announce and prompt_note) else ""
+
+    deliveries: List[Tuple[str, str, str]] = []
+    for role in all_targets:
+        reply_cmd = f"./his send --to {reply_owner}"
+        if role in explicit_ai:
+            msg_txt = (
+                f"[REACT from {from_role} | {clean_label}] {body_desc}{ctx_str}.{extra_q} "
+                f"Reply directly via `{reply_cmd} \"[PASS]\"` or declare `[INTERCEPT]` / `[AVOID]` / `[WITHDRAW]` / `[RESPONSE]` / `[COMBAT CARD]`."
+            )
+        else:
+            pass_hint = (
+                "`\"[PASS]\"` (or `\"[PASS IMPULSE]\"` to skip further routine checks this impulse)"
+                if norm_trigger in IMPULSE_OPT_OUT_TRIGGERS
+                else "`\"[PASS]\"`"
+            )
+            msg_txt = (
+                f"[RESPONSE CHECK from {from_role} | {clean_label}] {body_desc}.{extra_q} "
+                f"Do you play an applicable Response/Combat card? Reply via `{reply_cmd}` with {pass_hint} or `\"[RESPONSE] ...\"`."
+            )
+        deliveries.append((role, panes[role], msg_txt))
+
+    if not dry_run:
+        with runtime_lock(path):
+            fresh_rt = load_runtime(path, session)
+            open_barrier(
+                fresh_rt,
+                kind="react",
+                owner=reply_owner,
+                label=clean_label,
+                trigger=norm_trigger,
+                explicit_targets=explicit_ai,
+                secret_targets=secret_ai,
+                mask_secret_passes=True,
+                order=all_targets,
+                timeout_sec=max(15.0, float(timeout)),
+                interrupt_on_action=bool(interrupt_on_action),
+            )
+            save_runtime_atomic(path, fresh_rt)
+
+    # CRITICAL FOG-OF-WAR MASK: never echo secret_ai target names to caller stdout!
+    errors = deliver_tmux(
+        deliveries,
+        enter_delay_sec=enter_delay,
+        dry_run=dry_run,
+        session_path=path,
+        quiet_roles=set(secret_ai),
+    )
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1, "error"
+
+    board_str = ", ".join(explicit_ai) if explicit_ai else "none"
+    print(
+        f"[WAITING] Reaction window '{clean_label}' opened (board targets: {board_str}; response gate active) — "
+        f"{reply_owner} will wake once replies complete."
+    )
+    return 0, ("dry_run" if dry_run else "waiting")
+
+
+# ==================== Subcommand Handlers ====================
+
+def cmd_init(args: argparse.Namespace, ctx: CliContext) -> int:
+    return init_session(
+        ctx,
+        pane_specs=args.pane,
+        human=args.human,
+        human_name=args.human_name,
+        saves_dir=args.saves_dir,
+        memory_dir=args.memory_dir,
+        no_verify=bool(args.no_verify),
+        no_tag=bool(args.no_tag),
+    )
+
+
+def cmd_tag(args: argparse.Namespace, ctx: CliContext) -> int:
+    path, session = require_session(ctx)
     panes = normalize_panes(session)
     if not panes:
         print(f"ERROR: No panes registered in {path}.", file=sys.stderr)
         return 2
-    errors = tag_tmux_panes(panes)
-    updated_harnesses = detect_panes_harnesses(panes, session.get("harnesses"))
-    updated_pane_ids = collect_pane_ids(panes)
-    changed = False
-    if updated_harnesses != (session.get("harnesses") or {}):
-        session["harnesses"] = updated_harnesses
-        changed = True
-    if updated_pane_ids and updated_pane_ids != (session.get("paneIds") or {}):
-        session["paneIds"] = updated_pane_ids
-        changed = True
-    if changed:
-        atomic_write_json(path, session, prefix=".his-session.")
+    errors = refresh_session_pane_meta(path, session, panes)
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -576,13 +1304,12 @@ def cmd_tag(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_session_status(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
-    session = load_session(path)
+def cmd_session_status(args: argparse.Namespace, ctx: CliContext) -> int:
+    path, session = require_session(ctx)
     runtime = load_runtime(path, session)
-    caller_role, caller_src = detect_caller_role(session)
+    caller_role, caller_src = ctx.caller_role, ctx.caller_source
 
-    if args.json:
+    if ctx.as_json:
         safe_barriers = {
             owner: redact_barrier_for_json(b)
             for owner, b in (runtime.get("barriers") or {}).items()
@@ -623,48 +1350,13 @@ def cmd_session_status(args: argparse.Namespace) -> int:
         print(f"Caller role:    {caller_role} (via {caller_src})")
     if session.get("humanName"):
         print(f"Human nickname: {session['humanName']}")
-    print(f"Phase:          {runtime.get('phase', 'action')} | Consecutive passes: {runtime.get('consecutivePasses', 0)}")
-    if runtime.get("activePower"):
-        el_s = ""
-        if runtime.get("activeSince"):
-            el_s = f" ({format_duration(time.time() - float(runtime['activeSince']))} elapsed)"
-        print(f"Active power:   {runtime['activePower']}{el_s}")
-    imp = runtime.get("impulse") or {}
-    if imp.get("card") or imp.get("cpSpent"):
-        bud = imp.get("cpBudget")
-        print(f"Impulse ledger: {imp.get('power') or '?'} | card={imp.get('card') or '?'} | CP={imp.get('cpSpent', 0)}/{bud if bud is not None else '?'}")
-    diplo_open = bool(runtime.get("diplomacyOpen", False))
-    rem = diplomacy_remaining_seconds(runtime) if diplo_open else None
-    if diplo_open and rem is not None:
-        if rem <= 0:
-            print("Diplomacy open: False (timer EXPIRED — run `./his diplomacy close`)")
-        else:
-            ddone = runtime.get("diplomacyDone") or []
-            done_s = f" | done={','.join(ddone)}" if ddone else ""
-            print(f"Diplomacy open: True ({format_duration(rem)} remaining{done_s})")
-    else:
-        print(f"Diplomacy open: {diplo_open}")
-    print(f"Saves dir:      {session.get('savesDir', 'saves')}")
+
+    middle_lines = [f"Saves dir:      {session.get('savesDir', 'saves')}"]
     mem_dir = effective_memory_dir(session, runtime)
     if mem_dir:
-        print(f"Memory dir:     {mem_dir}")
-
-    poll_found = find_live_barrier_by_kind(runtime, "poll")
-    if poll_found:
-        _, poll = poll_found
-        pending = poll.get("pending") or []
-        replies = poll.get("replies") or {}
-        label = poll.get("label") or "(unlabeled)"
-        print(f"Active poll:    {label} | received={list(replies.keys())} | pending={pending}")
-
-    react_found = find_live_barrier_by_kind(runtime, "react")
-    if react_found:
-        owner, react = react_found
-        label = react.get("label") or "(unlabeled)"
-        board_targets = ", ".join(react.get("explicitTargets") or []) or "none"
-        rem_r = float(react.get("expiresAt") or 0) - time.time()
-        exp_str = f" | expires in {format_duration(rem_r)}" if rem_r > 0 else ""
-        print(f"Active react:   {label} (owner={owner}) | board_targets={board_targets}{exp_str}")
+        middle_lines.append(f"Memory dir:     {mem_dir}")
+    for line in format_runtime_status_lines(runtime, compact=False, middle_lines=middle_lines):
+        print(line)
 
     qitems = peek_gm_queue(gm_queue_path_for(path))
     if qitems:
@@ -677,43 +1369,7 @@ def cmd_session_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _parse_harness_spec(spec: str, powers: List[str]) -> Dict[str, str]:
-    raw = spec.strip()
-    if "=" not in raw:
-        h = raw.lower()
-        if h not in ("claude", "codex", "agy"):
-            raise ValueError(f"Unknown harness '{raw}'. Choose claude, codex, or agy (or Power=harness,...).")
-        return {p: h for p in powers}
-    mapping: Dict[str, str] = {}
-    default_h: Optional[str] = None
-    for part in split_csv_args([raw]):
-        if "=" in part:
-            rk, rv = part.split("=", 1)
-            h = rv.strip().lower()
-            if h not in ("claude", "codex", "agy"):
-                raise ValueError(f"Unknown harness '{rv}' in '{part}'.")
-            if rk.strip().lower() in ("default", "*", "all"):
-                default_h = h
-            else:
-                role = normalize_role(rk)
-                if not role or role == "GM":
-                    raise ValueError(f"Unknown power '{rk}' in '{part}'.")
-                mapping[role] = h
-        else:
-            h = part.lower()
-            if h not in ("claude", "codex", "agy"):
-                raise ValueError(f"Unknown harness '{part}'.")
-            default_h = h
-    for p in powers:
-        if p not in mapping:
-            if default_h:
-                mapping[p] = default_h
-            else:
-                raise ValueError(f"No harness specified for {p} (provide all powers or include default=<harness>).")
-    return mapping
-
-
-def cmd_bootstrap(args: argparse.Namespace) -> int:
+def cmd_bootstrap(args: argparse.Namespace, ctx: CliContext) -> int:
     """
     One-command Turn 1 bootstrap:
       1. Detect human power from `/api/health` (or `--human`).
@@ -721,9 +1377,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
       3. Launch chosen harness(es) with `HIS_ROLE=<Power>` exported.
       4. Wait for TUI readiness, write `.his-session.json`, tag panes, and optionally brief AIs.
     """
-    url = (args.url or DEFAULT_URL).rstrip("/")
+    url = ctx.base_url
     human_power = normalize_role(args.human) if args.human else detect_human_power(url)
-    ai_powers = [p for p in ALL_POWERS if p != human_power]
+    ai_powers = [p for p in MAJOR_POWERS if p != human_power]
     if len(ai_powers) != 5:
         print(
             f"ERROR: Expected 5 AI powers (human={human_power or 'none'}). "
@@ -740,11 +1396,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
     gm_pane = args.gm_pane
     if not gm_pane and not args.dry_run:
-        proc = subprocess.run(
-            ["tmux", "display-message", "-p", "#{session_name}:#{window_index}.#{pane_index}"],
-            capture_output=True,
-            text=True,
-        )
+        proc = run_tmux("display-message", "-p", "#{session_name}:#{window_index}.#{pane_index}")
         if proc.returncode == 0 and proc.stdout.strip():
             gm_pane = proc.stdout.strip()
     if not gm_pane:
@@ -754,42 +1406,47 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(f"[DRY-RUN] Bootstrap window={args.window} | human={human_power} | GM={gm_pane}")
         for idx, p in enumerate(ai_powers, start=1):
-            cmd_s = _relaunch_cmd_for_harness(harness_map[p], p, root_dir, args)
+            cmd_s = _relaunch_cmd_for_harness(
+                harness_map[p],
+                p,
+                root_dir,
+                agy_cmd=args.agy_cmd,
+                codex_cmd=args.codex_cmd,
+                claude_cmd=args.claude_cmd,
+            )
             print(f"  Pane {idx} -> {p:<11} ({harness_map[p]}): {cmd_s}")
         print(f"[DRY-RUN] Would run `./his init`, `./his tag`, and brief={not args.no_brief} (with_strategy={args.with_strategy}).")
         return 0
 
-    # Ensure window has exactly 5 panes (split existing panes up to 5)
-    lp = subprocess.run(
-        ["tmux", "list-panes", "-t", args.window, "-F", "#{session_name}:#{window_index}.#{pane_index}"],
-        capture_output=True,
-        text=True,
-    )
+    lp = run_tmux("list-panes", "-t", args.window, "-F", "#{session_name}:#{window_index}.#{pane_index}")
     if lp.returncode != 0:
         print(f"ERROR: Could not inspect tmux window '{args.window}': {lp.stderr.strip()}", file=sys.stderr)
         return 1
     existing_panes = [ln.strip() for ln in lp.stdout.splitlines() if ln.strip()]
     while len(existing_panes) < 5:
-        sp = subprocess.run(["tmux", "split-window", "-t", args.window, "-c", root_dir], capture_output=True, text=True)
-        if sp.returncode != 0:
-            print(f"ERROR: tmux split-window failed: {sp.stderr.strip()}", file=sys.stderr)
+        sp_proc = run_tmux("split-window", "-t", args.window, "-c", root_dir)
+        if sp_proc.returncode != 0:
+            print(f"ERROR: tmux split-window failed: {sp_proc.stderr.strip()}", file=sys.stderr)
             return 1
-        subprocess.run(["tmux", "select-layout", "-t", args.window, "tiled"], capture_output=True, text=True)
-        lp = subprocess.run(
-            ["tmux", "list-panes", "-t", args.window, "-F", "#{session_name}:#{window_index}.#{pane_index}"],
-            capture_output=True,
-            text=True,
-        )
+        run_tmux("select-layout", "-t", args.window, "tiled")
+        lp = run_tmux("list-panes", "-t", args.window, "-F", "#{session_name}:#{window_index}.#{pane_index}")
         existing_panes = [ln.strip() for ln in lp.stdout.splitlines() if ln.strip()]
 
-    subprocess.run(["tmux", "select-layout", "-t", args.window, "tiled"], capture_output=True, text=True)
+    run_tmux("select-layout", "-t", args.window, "tiled")
     assigned_panes: Dict[str, str] = {"GM": gm_pane}
     launch_deliveries: List[Tuple[str, str, str]] = []
     for p, target in zip(ai_powers, existing_panes[:5]):
         assigned_panes[p] = target
         cmd_now = get_pane_command(target).lower()
         if cmd_now in SHELL_COMMANDS:
-            launch_cmd = _relaunch_cmd_for_harness(harness_map[p], p, root_dir, args)
+            launch_cmd = _relaunch_cmd_for_harness(
+                harness_map[p],
+                p,
+                root_dir,
+                agy_cmd=args.agy_cmd,
+                codex_cmd=args.codex_cmd,
+                claude_cmd=args.claude_cmd,
+            )
             if launch_cmd:
                 launch_deliveries.append((p, target, launch_cmd))
 
@@ -797,75 +1454,43 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         errs = deliver_tmux(launch_deliveries, enter_delay_sec=0.15, dry_run=False)
         for e in errs:
             print(f"WARN: {e}", file=sys.stderr)
-
-        boot_wait = max(12.0, float(args.boot_wait))
-        deadline = time.time() + boot_wait
         pending = {p: (assigned_panes[p], harness_map[p]) for p, _, _ in launch_deliveries}
-        while pending and time.time() < deadline:
-            for p in list(pending.keys()):
-                target, h = pending[p]
-                if is_tui_ready(target, h):
-                    del pending[p]
-            if pending:
-                time.sleep(0.6)
-        if pending:
-            print(f"WARN: Timed out waiting for TUI readiness on: {', '.join(pending.keys())}", file=sys.stderr)
-        else:
-            time.sleep(1.5)
+        timed_out = wait_for_tuis(pending, args.boot_wait)
+        if timed_out:
+            print(f"WARN: Timed out waiting for TUI readiness on: {', '.join(timed_out.keys())}", file=sys.stderr)
 
-    # Record session manifest + tag panes
-    init_ns = argparse.Namespace(
-        config=args.config,
-        url=url,
-        pane=[f"{r}={t}" for r, t in assigned_panes.items()],
+    rc = init_session(
+        ctx,
+        pane_specs=[f"{r}={t}" for r, t in assigned_panes.items()],
         human=human_power,
         human_name=args.human_name,
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
         no_verify=False,
         no_tag=False,
+        url=url,
     )
-    rc = cmd_init(init_ns)
     if rc != 0:
         return rc
 
     if not args.no_brief:
-        path = resolve_session_path(args.config)
-        session = load_session(path)
+        path, session = require_session(ctx)
         runtime = load_runtime(path, session)
         mem_dir = effective_memory_dir(session, runtime, args.memory_dir)
-        human_clause = f"Human plays {human_power}" if human_power else "6-AI game — no human player"
-        brief_deliveries = [
-            (
-                p,
-                assigned_panes[p],
-                "[GM] "
-                + _build_power_brief(
-                    p,
-                    turn=1,
-                    human_clause=human_clause,
-                    mem_dir=mem_dir,
-                    with_strategy=bool(args.with_strategy),
-                    extra_note=args.note or "",
-                ),
-            )
-            for p in ai_powers
-        ]
-        if args.poll_ready or args.with_strategy:
-            with runtime_lock(path):
-                fresh_rt = load_runtime(path, session)
-                open_barrier(
-                    fresh_rt,
-                    kind="poll",
-                    owner="GM",
-                    label="Turn 1 strategy" if args.with_strategy else "Turn 1 ready",
-                    order=ai_powers,
-                    timeout_sec=DEFAULT_POLL_TIMEOUT_SEC,
-                    mask_secret_passes=False,
-                    interrupt_on_action=False,
-                )
-                save_runtime_atomic(path, fresh_rt)
-        errs = deliver_tmux(brief_deliveries, enter_delay_sec=args.enter_delay, dry_run=False, session_path=path)
+        errs = deliver_briefs(
+            path,
+            session,
+            assigned_panes,
+            ai_powers,
+            turn=1,
+            mem_dir=mem_dir,
+            with_strategy=bool(args.with_strategy),
+            poll_ready=bool(args.poll_ready),
+            extra_note=args.note or "",
+            enter_delay=args.enter_delay,
+            dry_run=False,
+            barrier_label="Turn 1 strategy" if args.with_strategy else "Turn 1 ready",
+        )
         for e in errs:
             print(f"WARN: {e}", file=sys.stderr)
         print(f"Bootstrapped and briefed 5 Power AIs: {', '.join(ai_powers)}.")
@@ -873,18 +1498,14 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_diplomacy(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
-    session = load_session(path)
-    caller_role, _ = detect_caller_role(session)
+def cmd_diplomacy(args: argparse.Namespace, ctx: CliContext) -> int:
+    path, session = require_session(ctx)
 
     if args.state in ("open", "close"):
-        enforce_role_guardrails("diplomacy", caller_role)
-        if caller_role and caller_role != "GM":
+        if ctx.caller_role and ctx.caller_role != "GM":
             print(f"ERROR: Only GM can run `./his diplomacy {args.state}`.", file=sys.stderr)
             return 2
         with runtime_lock(path):
-            session = load_session(path)
             runtime = load_runtime(path, session)
             is_open = args.state == "open"
             runtime["diplomacyOpen"] = is_open
@@ -893,10 +1514,11 @@ def cmd_diplomacy(args: argparse.Namespace) -> int:
             if is_open:
                 runtime["phase"] = "diplomacy"
                 set_active_power(runtime, None)
-                if args.seconds is not None:
-                    duration = max(0.0, float(args.seconds))
-                else:
-                    duration = max(0.0, float(args.minutes) * 60.0)
+                duration = (
+                    max(0.0, float(args.seconds))
+                    if args.seconds is not None
+                    else max(0.0, float(args.minutes) * 60.0)
+                )
                 if duration > 0:
                     deadline = time.time() + duration
                     runtime["diplomacyDeadline"] = deadline
@@ -916,27 +1538,24 @@ def cmd_diplomacy(args: argparse.Namespace) -> int:
                 status = "CLOSED (public VASSAL chat only)"
             save_runtime_atomic(path, runtime)
         if not is_open and not getattr(args, "no_checkpoint", False):
-            base_url = str(session.get("url") or DEFAULT_URL).rstrip("/")
+            base_url = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
             auto_checkpoint_save(base_url, "post-diplomacy", path)
         print(f"Diplomacy Negotiation Segment is now {status} [{runtime_path_for(path)}]")
         return 0
 
-    # `done`: Power AI reports negotiations complete (early-exit check)
-    from_role = resolve_sender_role(args.sender, session, allow_gm=False)
+    from_role = resolve_sender_role(args.sender, ctx, allow_gm=False)
     if not from_role:
         print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
         return 2
-    enforce_role_guardrails("diplomacy", caller_role, sender=from_role)
 
     notify_gm: Optional[Tuple[str, str]] = None
     with runtime_lock(path):
-        session = load_session(path)
         runtime = load_runtime(path, session)
         panes = normalize_panes(session)
         if not runtime.get("diplomacyOpen"):
             print("Diplomacy Negotiation Segment is already closed.")
             return 0
-        ai_powers = [p for p in ALL_POWERS if p in panes]
+        ai_powers = [p for p in MAJOR_POWERS if p in panes]
         done_list = list(runtime.get("diplomacyDone") or [])
         if from_role not in done_list:
             done_list.append(from_role)
@@ -961,12 +1580,11 @@ def cmd_diplomacy(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_poll(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
+def cmd_poll(args: argparse.Namespace, ctx: CliContext) -> int:
     sub_tokens = [m.strip() for m in args.message if m.strip()]
 
     if not args.to and len(sub_tokens) == 1 and sub_tokens[0].lower() in ("status", "cancel", "flush"):
-        return manage_barrier(sub_tokens[0].lower(), path, "poll", args.enter_delay, args.dry_run)
+        return manage_barrier(sub_tokens[0].lower(), ctx, "poll", args.enter_delay, args.dry_run)
 
     if args.stdin or (args.message == ["-"]):
         message = sys.stdin.read()
@@ -977,9 +1595,9 @@ def cmd_poll(args: argparse.Namespace) -> int:
         print("ERROR: Poll message cannot be empty (or use `./his poll status|cancel|flush`).", file=sys.stderr)
         return 2
 
+    path, session = require_session(ctx)
     replaced_label: Optional[str] = None
     with runtime_lock(path):
-        session = load_session(path)
         runtime = load_runtime(path, session)
         panes = normalize_panes(session)
         human_power = normalize_role(session.get("humanPower"))
@@ -1055,13 +1673,12 @@ def cmd_poll(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cue_turn_file_update(args: argparse.Namespace, *, mode: str) -> int:
+def _cue_turn_file_update(args: argparse.Namespace, ctx: CliContext, *, mode: str) -> int:
     if args.turn < 1:
         print("ERROR: --turn must be >= 1.", file=sys.stderr)
         return 2
-    path = resolve_session_path(args.config)
+    path, session = require_session(ctx)
     with runtime_lock(path):
-        session = load_session(path)
         runtime = load_runtime(path, session)
         panes = normalize_panes(session)
         human_power = normalize_role(session.get("humanPower"))
@@ -1133,296 +1750,44 @@ def _cue_turn_file_update(args: argparse.Namespace, *, mode: str) -> int:
     return 0
 
 
-def cmd_memory(args: argparse.Namespace) -> int:
-    return _cue_turn_file_update(args, mode="memory")
+def cmd_memory(args: argparse.Namespace, ctx: CliContext) -> int:
+    return _cue_turn_file_update(args, ctx, mode="memory")
 
 
-def cmd_strategy(args: argparse.Namespace) -> int:
-    return _cue_turn_file_update(args, mode="strategy")
+def cmd_strategy(args: argparse.Namespace, ctx: CliContext) -> int:
+    return _cue_turn_file_update(args, ctx, mode="strategy")
 
 
-def cmd_reset(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
-    session = load_session(path)
-    runtime = load_runtime(path, session)
-    panes = normalize_panes(session)
-    raw_human = normalize_role(session.get("humanPower"))
-    human_clause = f"Human plays {raw_human}" if raw_human else "6-AI game — no human player"
-    mem_dir = effective_memory_dir(session, runtime, args.memory_dir)
-    enter_delay = args.enter_delay
-    root_dir = repo_root()
-
-    to_list = args.powers if args.powers else ["all"]
-    recipients, err = expand_recipients(
-        to_list, panes, from_role="GM", human_power=raw_human, include_human_in_all=False
+def cmd_reset(args: argparse.Namespace, ctx: CliContext) -> int:
+    return reset_panes(
+        ctx,
+        turn=args.turn,
+        memory_dir=args.memory_dir,
+        powers=args.powers,
+        harness=args.harness,
+        agy_cmd=args.agy_cmd,
+        codex_cmd=args.codex_cmd,
+        claude_cmd=args.claude_cmd,
+        wait=float(args.wait),
+        boot_wait=float(args.boot_wait),
+        note=args.note or "",
+        no_brief=bool(args.no_brief),
+        with_strategy=bool(args.with_strategy),
+        poll_ready=bool(args.poll_ready),
+        enter_delay=args.enter_delay,
+        dry_run=bool(args.dry_run),
     )
-    if err:
-        print(f"ERROR: {err}", file=sys.stderr)
-        return 2
-
-    if not args.dry_run:
-        with runtime_lock(path):
-            fresh_rt = load_runtime(path, session)
-            if args.memory_dir:
-                fresh_rt["memoryDir"] = mem_dir
-            # Clear stale turn-scoped filters/passers/baton on reset
-            transition_runtime_phase(fresh_rt, "card_draw")
-            watch = dict(fresh_rt.get("watchRules") or {})
-            for r in recipients:
-                watch.pop(r, None)
-            fresh_rt["watchRules"] = watch
-            save_runtime_atomic(path, fresh_rt)
-
-    plan: List[Tuple[str, str, str, str, Optional[str]]] = []
-    for role in recipients:
-        target = panes[role]
-        raw_cmd = get_pane_command(target)
-        live_harness = infer_harness_name(raw_cmd)
-        if live_harness:
-            state = live_harness
-            target_harness: Optional[str] = args.harness.strip().lower() if args.harness else live_harness
-        elif raw_cmd.lower() in SHELL_COMMANDS:
-            state = "shell"
-            target_harness = resolve_saved_harness(role, target, session, args.harness)
-        else:
-            state = "unknown"
-            target_harness = resolve_saved_harness(role, target, session, args.harness)
-        plan.append((role, target, raw_cmd, state, target_harness))
-
-    print("Reset plan:")
-    for role, target, raw_cmd, state, target_harness in plan:
-        print(f"  {role:<11} ({target}) cmd={raw_cmd or '?'} -> state={state}, target={target_harness or '?'}")
-
-    clear_deliveries: List[Tuple[str, str, str]] = []
-    relaunch_panes: List[Tuple[str, str, str, str, bool]] = []
-    codex_exit_panes: List[Tuple[str, str]] = []
-    failed_roles: set[str] = set()
-
-    for role, target, raw_cmd, state, target_harness in plan:
-        if state == "claude" and target_harness == "claude":
-            clear_deliveries.append((role, target, "/clear"))
-        elif state == "codex":
-            launch_h = target_harness or "codex"
-            cmd_str = _relaunch_cmd_for_harness(launch_h, role, root_dir, args)
-            if not cmd_str:
-                print(f"ERROR: Unsupported harness '{launch_h}' for {role} ({target}).", file=sys.stderr)
-                failed_roles.add(role)
-                continue
-            codex_exit_panes.append((role, target))
-            relaunch_panes.append((role, target, launch_h, cmd_str, True))
-        elif state == "agy":
-            launch_h = target_harness or "agy"
-            cmd_str = _relaunch_cmd_for_harness(launch_h, role, root_dir, args)
-            if not cmd_str:
-                print(f"ERROR: Unsupported harness '{launch_h}' for {role} ({target}).", file=sys.stderr)
-                failed_roles.add(role)
-                continue
-            clear_deliveries.append((role, target, "/exit"))
-            relaunch_panes.append((role, target, launch_h, cmd_str, True))
-        elif state == "shell":
-            if not target_harness:
-                print(
-                    f"ERROR: {role} ({target}) is at shell '{raw_cmd}' with unknown harness. "
-                    f"Pass --harness <claude|codex|agy> or record harnesses in {path}.",
-                    file=sys.stderr,
-                )
-                failed_roles.add(role)
-                continue
-            cmd_str = _relaunch_cmd_for_harness(target_harness, role, root_dir, args)
-            if not cmd_str:
-                print(f"ERROR: Unsupported harness '{target_harness}' for {role} ({target}).", file=sys.stderr)
-                failed_roles.add(role)
-                continue
-            relaunch_panes.append((role, target, target_harness, cmd_str, False))
-        else:
-            print(f"ERROR: Unrecognized pane command '{raw_cmd}' on {role} ({target}); skipping reset.", file=sys.stderr)
-            failed_roles.add(role)
-
-    if clear_deliveries:
-        errs = deliver_tmux(clear_deliveries, enter_delay_sec=enter_delay, dry_run=args.dry_run)
-        for e in errs:
-            print(f"WARN: {e}", file=sys.stderr)
-
-    if codex_exit_panes:
-        if args.dry_run:
-            for role, target in codex_exit_panes:
-                print(f"[DRY-RUN] exit codex safely (C-u, guarded C-c x2; never C-d) -> {role} ({target})")
-        else:
-            for _role, target in codex_exit_panes:
-                _exit_codex_pane_safely(target)
-
-    if relaunch_panes:
-        if args.dry_run:
-            for role, target, launch_h, cmd_str, needs_wait in relaunch_panes:
-                prefix = "wait-for-shell & " if needs_wait else ""
-                print(f"[DRY-RUN] {prefix}relaunch ({launch_h}) -> {role} ({target}): {cmd_str}")
-        else:
-            codex_targets = {role: target for role, target in codex_exit_panes}
-            pending_shell = {
-                role: target
-                for role, target, _h, _c, needs_wait in relaunch_panes
-                if needs_wait and get_pane_command(target).lower() not in SHELL_COMMANDS
-            }
-            start_wait = time.time()
-            deadline = start_wait + 15.0
-            retried_at: Dict[str, int] = {}
-            while pending_shell and time.time() < deadline:
-                elapsed = time.time() - start_wait
-                for role in list(pending_shell.keys()):
-                    target = pending_shell[role]
-                    cmd_now = get_pane_command(target).lower()
-                    if cmd_now in SHELL_COMMANDS:
-                        del pending_shell[role]
-                        continue
-                    if role in codex_targets and elapsed >= 4.0 and retried_at.get(role, 0) < 1:
-                        retried_at[role] = 1
-                        subprocess.run(["tmux", "send-keys", "-t", target, "Escape"], capture_output=True, text=True)
-                        time.sleep(0.15)
-                        _exit_codex_pane_safely(target)
-                    elif role in codex_targets and elapsed >= 9.0 and retried_at.get(role, 0) < 2:
-                        retried_at[role] = 2
-                        _exit_codex_pane_safely(target)
-                if pending_shell:
-                    time.sleep(0.4)
-
-            ready_to_launch: List[Tuple[str, str, str, str]] = []
-            for role, target, launch_h, cmd_str, _needs_wait in relaunch_panes:
-                cmd_now = get_pane_command(target).lower()
-                if cmd_now not in SHELL_COMMANDS:
-                    print(
-                        f"ERROR: {role} ({target}) did not return to shell (still '{cmd_now}'); "
-                        "refusing to send shell command into running TUI.",
-                        file=sys.stderr,
-                    )
-                    failed_roles.add(role)
-                    continue
-                ready_to_launch.append((role, target, launch_h, cmd_str))
-
-            if ready_to_launch:
-                relaunch_deliveries = [(role, target, cmd_str) for role, target, _h, cmd_str in ready_to_launch]
-                errs = deliver_tmux(relaunch_deliveries, enter_delay_sec=0.15, dry_run=False)
-                for e in errs:
-                    print(f"WARN: {e}", file=sys.stderr)
-
-                boot_wait = max(12.0, float(args.boot_wait))
-                boot_deadline = time.time() + boot_wait
-                pending_boot = {role: (target, launch_h) for role, target, launch_h, _c in ready_to_launch}
-                while pending_boot and time.time() < boot_deadline:
-                    for role in list(pending_boot.keys()):
-                        target, launch_h = pending_boot[role]
-                        if is_tui_ready(target, launch_h):
-                            del pending_boot[role]
-                    if pending_boot:
-                        time.sleep(0.6)
-
-                for role, (target, launch_h) in pending_boot.items():
-                    cmd_now = get_pane_command(target)
-                    print(
-                        f"ERROR: {role} ({target}) did not finish booting {launch_h} TUI within "
-                        f"{boot_wait:.0f}s (cmd='{cmd_now}'); skipping brief.",
-                        file=sys.stderr,
-                    )
-                    failed_roles.add(role)
-
-                if len(pending_boot) < len(ready_to_launch):
-                    time.sleep(1.5)
-
-    if not args.dry_run:
-        if clear_deliveries and args.wait > 0:
-            time.sleep(args.wait)
-        tag_errs = tag_tmux_panes(panes)
-        for e in tag_errs:
-            print(f"WARN: {e}", file=sys.stderr)
-        updated_harnesses = detect_panes_harnesses(panes, session.get("harnesses"))
-        updated_pane_ids = collect_pane_ids(panes)
-        changed = False
-        if updated_harnesses != (session.get("harnesses") or {}):
-            session["harnesses"] = updated_harnesses
-            changed = True
-        if updated_pane_ids and updated_pane_ids != (session.get("paneIds") or {}):
-            session["paneIds"] = updated_pane_ids
-            changed = True
-        if changed:
-            atomic_write_json(path, session, prefix=".his-session.")
-
-    if args.no_brief:
-        if failed_roles:
-            print(f"Reset finished with failures: {', '.join(sorted(failed_roles))}.", file=sys.stderr)
-            return 1
-        print("Reset complete (--no-brief set; skipped re-briefing).")
-        return 0
-
-    brief_deliveries: List[Tuple[str, str, str]] = []
-    briefed_roles: List[str] = []
-    for role, target, _raw_cmd, _state, _target_h in plan:
-        if role in failed_roles:
-            continue
-        brief = _build_power_brief(
-            role,
-            turn=args.turn,
-            human_clause=human_clause,
-            mem_dir=mem_dir,
-            with_strategy=bool(args.with_strategy),
-            extra_note=args.note or "",
-        )
-        brief_deliveries.append((role, target, f"[GM] {brief}"))
-        briefed_roles.append(role)
-
-    if not brief_deliveries:
-        print("ERROR: No panes were ready to receive a brief.", file=sys.stderr)
-        return 1
-
-    if (args.poll_ready or args.with_strategy) and not args.dry_run:
-        with runtime_lock(path):
-            fresh_rt = load_runtime(path, session)
-            if args.with_strategy:
-                lbl = f"Turn {args.turn} strategy" if args.turn is not None else "Strategy update"
-            else:
-                lbl = f"Turn {args.turn} ready" if args.turn is not None else "Context reset ready"
-            open_barrier(
-                fresh_rt,
-                kind="poll",
-                owner="GM",
-                label=lbl,
-                order=briefed_roles,
-                timeout_sec=DEFAULT_POLL_TIMEOUT_SEC,
-                mask_secret_passes=False,
-                interrupt_on_action=False,
-            )
-            save_runtime_atomic(path, fresh_rt)
-
-    errs = deliver_tmux(brief_deliveries, enter_delay_sec=enter_delay, dry_run=args.dry_run, session_path=path)
-    if errs:
-        for e in errs:
-            print(f"ERROR: {e}", file=sys.stderr)
-        return 1
-    if failed_roles:
-        print(
-            f"Reset and re-briefed {len(briefed_roles)} power(s): {', '.join(briefed_roles)} "
-            f"(FAILED: {', '.join(sorted(failed_roles))}).",
-            file=sys.stderr,
-        )
-        return 1
-    mode_s = " (with strategy update poll)" if args.with_strategy else (" (with ready poll)" if args.poll_ready else "")
-    print(f"Reset and re-briefed {len(briefed_roles)} power(s): {', '.join(briefed_roles)}{mode_s}.")
-    return 0
 
 
-def cmd_watch(args: argparse.Namespace) -> int:
-    """
-    Manage private per-power standing Response card watch filters (zero fog-of-war leak).
-    """
-    path = resolve_session_path(args.config)
-    session = load_session(path)
-    caller_role, _ = detect_caller_role(session)
-    power = resolve_sender_role(args.sender, session, allow_gm=False)
+def cmd_watch(args: argparse.Namespace, ctx: CliContext) -> int:
+    """Manage private per-power standing Response card watch filters (zero fog-of-war leak)."""
+    path, session = require_session(ctx)
+    power = resolve_sender_role(args.sender, ctx, allow_gm=False)
     if not power:
         print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
         return 2
-    enforce_role_guardrails("watch", caller_role, sender=power)
 
     with runtime_lock(path):
-        session = load_session(path)
         runtime = load_runtime(path, session)
         all_watch = dict(runtime.get("watchRules") or {})
         my_rules = dict(all_watch.get(power) or {})
@@ -1476,7 +1841,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
             print(msg)
             return 0
 
-        # Default: list own watch rules
         if not my_rules:
             print(f"Watch rules for {power}: (none — all legal Response cards wake you normally)")
             return 0
@@ -1489,361 +1853,59 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_react_check(args: argparse.Namespace) -> Tuple[int, str]:
-    """
-    Direct AI-to-AI baton reaction coordinator with fog-of-war-safe server-side Response/Combat card gating,
-    tightened board-fact filters, `[PASS IMPULSE]` opt-out, and private `watch` filters.
-
-    Returns `(exit_code, outcome)` where outcome is one of:
-      "all_clear", "waiting", "escalated", "dry_run", "status", "error".
-    """
-    path = resolve_session_path(args.config)
-    sub_tokens = [m.strip() for m in args.message if m.strip()]
-
-    if not args.sender and not args.trigger and len(sub_tokens) == 1 and sub_tokens[0].lower() in ("status", "cancel", "flush"):
-        return manage_barrier(sub_tokens[0].lower(), path, "react", args.enter_delay, args.dry_run), "status"
-
-    session = load_session(path)
-    caller_role, _ = detect_caller_role(session)
-    from_role = resolve_sender_role(args.sender, session, allow_gm=True)
-    if not from_role:
-        print("ERROR: Provide --from <Power|GM> (or use `./his react status|cancel|flush`).", file=sys.stderr)
-        return 2, "error"
-    enforce_role_guardrails("react", caller_role, sender=from_role)
-
-    trigger = (args.trigger or "").strip().lower()
-    if not trigger:
-        print(f"ERROR: Provide --trigger <{'|'.join(REACT_TRIGGERS)}>.", file=sys.stderr)
-        return 2, "error"
-
-    panes = normalize_panes(session)
-    human_power = normalize_role(session.get("humanPower"))
-    base_url = str(session.get("url") or DEFAULT_URL).rstrip("/")
-
-    prompt_note = sanitize_single_line(" ".join(args.message)) if args.message else ""
-    announce = sanitize_single_line(args.announce or "")
-    label = sanitize_single_line(args.label or "")
-    route_tokens = split_csv_args(getattr(args, "route", None) or [])
-    if not label:
-        if route_tokens:
-            label = f"{from_role} {trigger} -> {'->'.join(route_tokens)}"
-        else:
-            label = f"{from_role} {trigger} -> {args.dest}" if args.dest else f"{from_role} {trigger}"
-
-    if announce and not args.dry_run:
-        chat_msg = announce if announce.upper().startswith(("[ACT]", "[INFO]", "[LOG]")) else f"[ACT] {announce}"
-        try:
-            http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_msg})
-        except Exception as e:
-            print(f"WARN: Could not post [ACT] VASSAL chat announcement: {e}", file=sys.stderr)
-
-    explicit_targets: List[str] = []
-    for tok in split_csv_args(args.to):
-        r = normalize_role(tok)
-        if not r:
-            print(f"ERROR: Unknown --to role '{tok}'.", file=sys.stderr)
-            return 2, "error"
-        if r != from_role and r != "GM" and r not in explicit_targets:
-            explicit_targets.append(r)
-
-    board_context_bits: List[str] = []
-    defender_sides: List[str] = []
-    has_mercs: Optional[bool] = None
-    has_haps_reg3: Optional[bool] = None
-    live_map_checked = False
-
-    if (args.dest or route_tokens) and not args.no_auto_targets:
-        try:
-            import board  # type: ignore
-
-            map_json = board.load_map_json()
-            viewer = from_role if from_role in ALL_POWERS else "gm"
-            code, live_map = http_request_status(
-                "GET",
-                base_url,
-                "/api/map",
-                params={"name": "Map", "viewer": viewer},
-            )
-            if code == 200 and live_map.get("ok"):
-                live_map_checked = True
-                sp_idx, sea_idx = board.build_space_lookup(map_json)
-                if route_tokens and len(route_tokens) >= 2 and trigger in ("move", "assault", "field_battle_step1", "field_battle_combat"):
-                    # Multi-step route check: aggregate interceptors, defenders & battle facts across all legs in ONE barrier
-                    mercs_any = False
-                    haps3_any = False
-                    for i in range(len(route_tokens) - 1):
-                        leg_orig, _ = board.resolve_space_name(route_tokens[i], sp_idx, sea_idx)
-                        leg_dest, _ = board.resolve_space_name(route_tokens[i + 1], sp_idx, sea_idx)
-                        if not leg_dest:
-                            continue
-                        info = board.compute_move_reactors(live_map, map_json, from_role, leg_dest, origin=leg_orig)
-                        for p in info.get("allTargetPowers") or []:
-                            if p != from_role and p not in explicit_targets:
-                                explicit_targets.append(p)
-                        for d in info.get("defenders") or []:
-                            if d["power"] != from_role and d["power"] not in defender_sides:
-                                defender_sides.append(d["power"])
-                        if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
-                            defender_sides.append(info["emptyEnemyFortController"])
-                        if info.get("interceptors"):
-                            int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
-                            board_context_bits.append(f"[{leg_dest}] Interceptors: {int_desc}")
-                        if info.get("defenders"):
-                            def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
-                            board_context_bits.append(f"[{leg_dest}] Defenders: {def_desc}")
-                        elif info.get("emptyEnemyFortController"):
-                            board_context_bits.append(f"[{leg_dest}] Empty enemy fort ({info['emptyEnemyFortController']})")
-                        bfacts = board.compute_battle_react_facts(live_map, map_json, from_role, dest=leg_dest, origin=leg_orig)
-                        mercs_any = mercs_any or bool(bfacts["hasMercs"])
-                        haps3_any = haps3_any or bool(bfacts["hasHapsburgRegulars3"])
-                    has_mercs = mercs_any
-                    has_haps_reg3 = haps3_any
-                else:
-                    dest_arg = args.dest or (route_tokens[-1] if route_tokens else "")
-                    sp_name, sea_name = board.resolve_space_name(dest_arg, sp_idx, sea_idx)
-                    if sp_name and trigger in ("move", "assault", "field_battle_step1", "field_battle_combat"):
-                        info = board.compute_move_reactors(live_map, map_json, from_role, sp_name, origin=args.origin)
-                        for p in info.get("allTargetPowers") or []:
-                            if p != from_role and p not in explicit_targets:
-                                explicit_targets.append(p)
-                        for d in info.get("defenders") or []:
-                            if d["power"] != from_role and d["power"] not in defender_sides:
-                                defender_sides.append(d["power"])
-                        if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
-                            defender_sides.append(info["emptyEnemyFortController"])
-                        if info.get("interceptors"):
-                            int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
-                            board_context_bits.append(f"Legal interceptors: {int_desc}")
-                        if info.get("defenders"):
-                            def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
-                            board_context_bits.append(f"Defenders in {sp_name}: {def_desc}")
-                        elif info.get("emptyEnemyFortController"):
-                            board_context_bits.append(f"Empty enemy fort ({info['emptyEnemyFortController']})")
-                        bfacts = board.compute_battle_react_facts(live_map, map_json, from_role, dest=sp_name, origin=args.origin)
-                        has_mercs = bfacts["hasMercs"]
-                        has_haps_reg3 = bfacts["hasHapsburgRegulars3"]
-                    elif sea_name and trigger in ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid"):
-                        target_arg = explicit_targets[0] if explicit_targets else None
-                        pinfo = board.compute_piracy_info(live_map, map_json, sea_name, target_power=target_arg)
-                        for p in pinfo.get("nearbyNavalPowers") or []:
-                            if p != from_role and p not in explicit_targets:
-                                explicit_targets.append(p)
-                        if trigger == "piracy":
-                            board_context_bits.append(f"Anti-piracy={pinfo['antiPiracyDice']}d6")
-        except Exception as e:
-            print(f"WARN: Auto-target map check failed ({e}); continuing with explicit targets.", file=sys.stderr)
-
-    explicit_targets = [p for p in ALL_POWERS if p in explicit_targets]
-
-    if human_power and (human_power in explicit_targets or args.include_human):
-        # Pause active-turn watchdog while GM & Human handle the escalation (preserve impulse ledger)
-        if not args.dry_run:
-            try:
-                with runtime_lock(path):
-                    fresh_rt = load_runtime(path, session)
-                    if fresh_rt.get("activePower") == from_role:
-                        set_active_power(fresh_rt, None)
-                        save_runtime_atomic(path, fresh_rt)
-            except Exception:
-                pass
-        gm_target = panes.get("GM")
-        ctx = " | ".join(board_context_bits)
-        summary_txt = announce or prompt_note or label
-        esc_msg = (
-            f"[REACT ESCALATION: {label}] {from_role} triggers '{trigger}': {summary_txt}"
-            + (f" ({ctx})" if ctx else "")
-            + f" — Human power {human_power} is directly involved (board targets: {', '.join(explicit_targets) or human_power})."
-        )
-        if gm_target:
-            deliver_tmux([("GM", gm_target, esc_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
-        print(f"[ESCALATED TO GM] Human power {human_power} is directly involved in '{label}' — GM notified; hold for GM cue.")
-        return 0, ("dry_run" if args.dry_run else "escalated")
-
-    combat_sides: List[str] = []
-    for tok in split_csv_args(args.combat_sides):
-        r = normalize_role(tok)
-        if r and r not in combat_sides:
-            combat_sides.append(r)
-    if not combat_sides and trigger in ("field_battle_combat", "field_battle_post", "naval_combat", "naval_combat_post", "assault"):
-        combat_sides = list(explicit_targets)
-        if from_role in ALL_POWERS and from_role not in combat_sides:
-            combat_sides.append(from_role)
-
-    runtime = load_runtime(path, session)
-    exclude_cards_by_side = _evaluate_watch_exclusions(runtime, from_role)
-
-    gate_payload: Dict[str, Any] = {
-        "trigger": trigger,
-        "actor": from_role,
-        "hasLeader": bool(args.leader),
-        "isMandatory": bool(args.mandatory),
-        "isNonPapalHome": bool(args.non_papal_home),
-        "includeAttacker": bool(args.include_attacker),
-        "includeHalleys": bool(args.include_halleys),
-    }
-    if combat_sides:
-        gate_payload["combatSides"] = combat_sides
-    if defender_sides:
-        gate_payload["defenderSides"] = defender_sides
-    if explicit_targets:
-        gate_payload["threatenedSides"] = explicit_targets
-    if live_map_checked:
-        gate_payload["checkMercResponses"] = bool(explicit_targets)
-        if has_mercs is not None:
-            gate_payload["hasMercs"] = has_mercs
-        if has_haps_reg3 is not None:
-            gate_payload["hasHapsburgRegulars3"] = has_haps_reg3
-    if exclude_cards_by_side:
-        gate_payload["excludeCardsBySide"] = exclude_cards_by_side
-
-    impulse_passers = set(runtime.get("impulsePassers") or []) if trigger in IMPULSE_OPT_OUT_TRIGGERS else set()
-
-    secret_targets: List[str] = []
-    if not args.board_only:
-        status_code, gate_resp = http_request_status("POST", base_url, "/api/reactions/eligible", payload=gate_payload)
-        if status_code == 200 and gate_resp.get("ok"):
-            for s in gate_resp.get("eligibleSides") or []:
-                r = normalize_role(str(s))
-                if (
-                    r
-                    and r in panes
-                    and r != from_role
-                    and r != "GM"
-                    and r not in explicit_targets
-                    and r not in secret_targets
-                    and r not in impulse_passers
-                ):
-                    secret_targets.append(r)
-        else:
-            print(
-                f"WARN: Bridge /api/reactions/eligible returned HTTP {status_code}: {gate_resp.get('error')}",
-                file=sys.stderr,
-            )
-
-    all_targets = [p for p in ALL_POWERS if (p in explicit_targets or p in secret_targets) and p in panes]
-    explicit_ai = [p for p in explicit_targets if p in panes]
-    secret_ai = [p for p in secret_targets if p in panes]
-
-    if not all_targets:
-        print(f"[ALL CLEAR] '{label}' ({trigger}): 0 board targets and 0 eligible AI responses — proceed immediately!")
-        return 0, ("dry_run" if args.dry_run else "all_clear")
-
-    reply_owner = from_role if from_role in panes else "GM"
-    ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
-    body_desc = announce or prompt_note or label
-    extra_q = f" {prompt_note}" if (announce and prompt_note) else ""
-
-    deliveries: List[Tuple[str, str, str]] = []
-    for role in all_targets:
-        reply_cmd = f"./his send --to {reply_owner}"
-        if role in explicit_ai:
-            msg_txt = (
-                f"[REACT from {from_role} | {label}] {body_desc}{ctx_str}.{extra_q} "
-                f"Reply directly via `{reply_cmd} \"[PASS]\"` or declare `[INTERCEPT]` / `[AVOID]` / `[WITHDRAW]` / `[RESPONSE]` / `[COMBAT CARD]`."
-            )
-        else:
-            pass_hint = "`\"[PASS]\"` (or `\"[PASS IMPULSE]\"` to skip further routine checks this impulse)" if trigger in IMPULSE_OPT_OUT_TRIGGERS else "`\"[PASS]\"`"
-            msg_txt = (
-                f"[RESPONSE CHECK from {from_role} | {label}] {body_desc}.{extra_q} "
-                f"Do you play an applicable Response/Combat card? Reply via `{reply_cmd}` with {pass_hint} or `\"[RESPONSE] ...\"`."
-            )
-        deliveries.append((role, panes[role], msg_txt))
-
-    if not args.dry_run:
-        with runtime_lock(path):
-            fresh_rt = load_runtime(path, session)
-            open_barrier(
-                fresh_rt,
-                kind="react",
-                owner=reply_owner,
-                label=label,
-                trigger=trigger,
-                explicit_targets=explicit_ai,
-                secret_targets=secret_ai,
-                mask_secret_passes=True,
-                order=all_targets,
-                timeout_sec=max(15.0, float(args.timeout)),
-                interrupt_on_action=bool(args.interrupt_on_action),
-            )
-            save_runtime_atomic(path, fresh_rt)
-
-    # CRITICAL FOG-OF-WAR MASK: never echo secret_ai target names to caller stdout!
-    errors = deliver_tmux(
-        deliveries,
-        enter_delay_sec=args.enter_delay,
-        dry_run=args.dry_run,
-        session_path=path,
-        quiet_roles=set(secret_ai),
+def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
+    rc, _outcome = check_reactions(
+        ctx,
+        sender=args.sender,
+        trigger=args.trigger,
+        origin=args.origin,
+        dest=args.dest,
+        route=args.route,
+        to=args.to,
+        combat_sides=args.combat_sides,
+        leader=bool(args.leader),
+        mandatory=bool(args.mandatory),
+        non_papal_home=bool(args.non_papal_home),
+        include_attacker=bool(args.include_attacker),
+        include_halleys=bool(args.include_halleys),
+        include_human=bool(args.include_human),
+        no_auto_targets=bool(args.no_auto_targets),
+        board_only=bool(args.board_only),
+        label=args.label,
+        announce=args.announce,
+        interrupt_on_action=bool(args.interrupt_on_action),
+        timeout=float(args.timeout),
+        enter_delay=args.enter_delay,
+        dry_run=bool(args.dry_run),
+        message=args.message,
     )
-    if errors:
-        for e in errors:
-            print(f"ERROR: {e}", file=sys.stderr)
-        return 1, "error"
-
-    board_str = ", ".join(explicit_ai) if explicit_ai else "none"
-    print(
-        f"[WAITING] Reaction window '{label}' opened (board targets: {board_str}; response gate active) — "
-        f"{reply_owner} will wake once replies complete."
-    )
-    return 0, ("dry_run" if args.dry_run else "waiting")
-
-
-def cmd_react(args: argparse.Namespace) -> int:
-    rc, _outcome = run_react_check(args)
     return rc
 
 
-def _fetch_hand_counts(base_url: str, viewer: str) -> Dict[str, int]:
-    hand_counts: Dict[str, int] = {}
-    code, health = http_request_status("GET", base_url, "/api/health")
-    raw_counts = health.get("handCounts") if (code == 200 and health.get("ok")) else None
-    if isinstance(raw_counts, dict) and raw_counts:
-        for p in ALL_POWERS:
-            cnt = raw_counts.get(p)
-            if isinstance(cnt, int):
-                hand_counts[p] = cnt
-    if len(hand_counts) < len(ALL_POWERS):
-        code, state = http_request_status("GET", base_url, "/api/state", params={"viewer": viewer, "maps": "none"})
-        if code == 200 and state.get("ok"):
-            hands = state.get("hands") or {}
-            for p in ALL_POWERS:
-                cnt = (hands.get(p) or {}).get("count")
-                if isinstance(cnt, int):
-                    hand_counts[p] = cnt
-    return hand_counts
-
-
-def cmd_next(args: argparse.Namespace) -> int:
+def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     """
-    Baton handoff to the next power in Impulse Order:
-      - `--phase action` (default): tracks 6 consecutive passes & auto-skips 0-card AI powers.
-      - `--phase spring`: Spring Deployment order (skips Protestant; stops at end of phase or Human).
-      - `--phase dow`: Declarations of War order (stops at end of phase or Human).
-    Always clears per-impulse `[PASS IMPULSE]` opt-outs.
+    Baton handoff to the next power in Impulse Order (`action`, `spring`, `dow`).
+    Delegates baton advancement to `his_cli.infra.advance_baton` and uses a unified
+    delivery tail for phase end, Human turn handoff, or VASSAL `@NextPower` chat.
     """
-    path = resolve_session_path(args.config)
-    session = load_session(path)
-    caller_role, _ = detect_caller_role(session)
-    from_role = resolve_sender_role(args.sender, session, allow_gm=False)
-    if not from_role or from_role not in ALL_POWERS:
+    path, session = require_session(ctx)
+    from_role = resolve_sender_role(args.sender, ctx, allow_gm=False)
+    if not from_role or from_role not in MAJOR_POWERS:
         print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
         return 2
-    enforce_role_guardrails("next", caller_role, sender=from_role)
 
     phase = (args.phase or "action").strip().lower()
     summary = sanitize_single_line(" ".join(args.summary)) if args.summary else ""
+    base_url = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
 
     # Rule 11 illegal-pass guardrail on Action Phase `--passed` (unless `--force`)
     if phase == "action" and args.passed and not getattr(args, "force", False):
-        base_url_chk = str(session.get("url") or DEFAULT_URL).rstrip("/")
         try:
-            import board  # type: ignore
-
-            hcode, hdata = http_request_status("GET", base_url_chk, "/api/hand", params={"side": from_role, "viewer": from_role})
+            hcode, hdata = http_request_status("GET", base_url, "/api/hand", params={"side": from_role, "viewer": from_role})
             if hcode == 200 and hdata.get("ok") and isinstance(hdata.get("pieces"), list):
-                scode, sdata = http_request_status("GET", base_url_chk, "/api/state", params={"viewer": from_role, "maps": "Power Cards"})
-                rulers = board.extract_rulers(((sdata.get("maps") or {}).get("Power Cards") or {})) if (scode == 200 and sdata.get("ok")) else {}
-                chk = board.check_pass_legality(from_role, hdata["pieces"], rulers)
+                scode, sdata = http_request_status("GET", base_url, "/api/state", params={"viewer": from_role, "maps": "Power Cards"})
+                rulers = extract_rulers(((sdata.get("maps") or {}).get("Power Cards") or {})) if (scode == 200 and sdata.get("ok")) else {}
+                chk = check_pass_legality(from_role, hdata["pieces"], rulers)
                 if not chk["legal"]:
                     print(
                         f"BLOCKED (Rule 11 Illegal Pass): {from_role} cannot pass yet — "
@@ -1855,106 +1917,66 @@ def cmd_next(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
+    panes = normalize_panes(session)
+    human_power = normalize_role(session.get("humanPower"))
+
     with runtime_lock(path):
-        session = load_session(path)
         runtime = load_runtime(path, session)
-        panes = normalize_panes(session)
-        human_power = normalize_role(session.get("humanPower"))
-        base_url = str(session.get("url") or DEFAULT_URL).rstrip("/")
-
-        # Always clear impulse-scoped response passers & impulse ledger on baton handoff
-        runtime["impulsePassers"] = []
-        runtime["phase"] = phase
-        reset_impulse_ledger(runtime)
-
-        if phase in ("spring", "dow"):
-            order = [p for p in ALL_POWERS if not (phase == "spring" and p == "Protestant")]
-            idx = order.index(from_role) if from_role in order else -1
-            phase_ended = (idx == -1) or (idx + 1 >= len(order))
-            next_power = None if phase_ended else order[idx + 1]
-            skipped: List[str] = []
-            if not args.dry_run:
-                set_active_power(runtime, None if phase_ended else next_power, phase=phase)
-                save_runtime_atomic(path, runtime)
-            if phase_ended:
-                gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'} — {phase.upper()} round complete."
-                if "GM" in panes:
-                    deliver_tmux([("GM", panes["GM"], gm_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
-                print(f"{phase.upper()} complete — GM notified.")
-                return 0
-            if next_power == human_power or not next_power or next_power not in panes:
-                gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'}. Next ({phase}): {human_power or next_power} (Human)."
-                if "GM" in panes:
-                    deliver_tmux([("GM", panes["GM"], gm_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
-                print(f"Handed back to GM for {human_power or next_power} ({phase}).")
-                return 0
-            phase_cue = "Your Spring Deployment!" if phase == "spring" else "Your Declarations of War!"
-            chat_line = f"@{next_power} {summary or (from_role + ' done.')} {phase_cue}"
-            if args.dry_run:
-                print(f"[DRY-RUN] VASSAL chat ({from_role}): {chat_line}")
-                return 0
-            code, resp = http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_line})
-            if code != 200 or not resp.get("ok"):
-                print(f"ERROR: Failed posting VASSAL baton chat: {resp}", file=sys.stderr)
-                return 1
-            print(f"Baton passed ({phase}) -> @{next_power} (logSeq=#{resp.get('logSeq', '?')})")
-            return 0
-
-        # Action Phase
-        consec_passes = int(runtime.get("consecutivePasses", 0) or 0)
-        consec_passes = (consec_passes + 1) if args.passed else 0
-        hand_counts = _fetch_hand_counts(base_url, from_role)
-
-        start_idx = ALL_POWERS.index(from_role)
-        skipped = []
-        next_power = None
-        action_phase_ended = consec_passes >= 6
-
-        if not action_phase_ended:
-            for offset in range(1, 7):
-                cand = ALL_POWERS[(start_idx + offset) % 6]
-                if cand == human_power:
-                    next_power = cand
-                    break
-                if (not args.no_skip_empty) and (hand_counts.get(cand, 1) == 0):
-                    skipped.append(cand)
-                    consec_passes += 1
-                    if consec_passes >= 6:
-                        action_phase_ended = True
-                        break
-                    continue
-                next_power = cand
-                break
-
+        hand_counts = fetch_hand_counts(base_url, viewer=from_role) if phase == "action" else None
+        baton = advance_baton(
+            runtime,
+            from_power=from_role,
+            phase=phase,
+            passed=bool(args.passed),
+            human_power=human_power,
+            hand_counts=hand_counts,
+            skip_empty=not bool(args.no_skip_empty),
+        )
         if not args.dry_run:
-            runtime["consecutivePasses"] = 0 if action_phase_ended else consec_passes
-            set_active_power(runtime, None if action_phase_ended else next_power, phase="action")
             save_runtime_atomic(path, runtime)
 
+    next_power = baton["nextPower"]
+    phase_ended = baton["phaseEnded"]
+    skipped = baton["skipped"]
     skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
-    if skipped and not args.dry_run:
-        http_request_status(
-            "POST",
-            base_url,
-            "/api/chat",
-            payload={"actor": "GM", "message": f"[ACT] Auto-passed 0-card power(s): {', '.join(skipped)}."},
-        )
 
-    if action_phase_ended:
-        gm_msg = f"[DONE] {from_role}: {summary or 'PASS'}{skip_note} — 6 consecutive passes! Action Phase ends."
+    if skipped and not args.dry_run:
+        post_act_silent(base_url, "GM", f"[ACT] Auto-passed 0-card power(s): {', '.join(skipped)}.")
+
+    if phase_ended:
+        if phase == "action":
+            gm_msg = f"[DONE] {from_role}: {summary or 'PASS'}{skip_note} — 6 consecutive passes! Action Phase ends."
+            done_print = f"Action Phase ended (6 consecutive passes){skip_note} — GM notified."
+        else:
+            gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'} — {phase.upper()} round complete."
+            done_print = f"{phase.upper()} complete — GM notified."
         if "GM" in panes:
             deliver_tmux([("GM", panes["GM"], gm_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
-        print(f"Action Phase ended (6 consecutive passes){skip_note} — GM notified.")
+        print(done_print)
         return 0
 
     if next_power == human_power or not next_power or next_power not in panes:
-        gm_msg = f"[DONE] {from_role}: {summary or 'impulse complete'}{skip_note}. Next: {human_power or next_power} (Human)."
+        if phase == "action":
+            gm_msg = f"[DONE] {from_role}: {summary or 'impulse complete'}{skip_note}. Next: {human_power or next_power} (Human)."
+            human_print = f"Handed back to GM for {human_power or next_power}{skip_note}."
+        else:
+            gm_msg = f"[DONE] {from_role}: {summary or phase + ' complete'}. Next ({phase}): {human_power or next_power} (Human)."
+            human_print = f"Handed back to GM for {human_power or next_power} ({phase})."
         if "GM" in panes:
             deliver_tmux([("GM", panes["GM"], gm_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
-        print(f"Handed back to GM for {human_power or next_power}{skip_note}.")
+        print(human_print)
         return 0
 
-    chat_line = f"@{next_power} {summary or (from_role + ' impulse complete.')}{skip_note} Your impulse!"
+    if phase == "spring":
+        chat_line = f"@{next_power} {summary or (from_role + ' done.')} Your Spring Deployment!"
+        ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
+    elif phase == "dow":
+        chat_line = f"@{next_power} {summary or (from_role + ' done.')} Your Declarations of War!"
+        ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
+    else:
+        chat_line = f"@{next_power} {summary or (from_role + ' impulse complete.')}{skip_note} Your impulse!"
+        ok_prefix = f"Baton passed -> @{next_power}{skip_note}"
+
     if args.dry_run:
         print(f"[DRY-RUN] VASSAL chat ({from_role}): {chat_line}")
         return 0
@@ -1962,13 +1984,12 @@ def cmd_next(args: argparse.Namespace) -> int:
     if code != 200 or not resp.get("ok"):
         print(f"ERROR: Failed posting VASSAL baton chat: {resp}", file=sys.stderr)
         return 1
-    print(f"Baton passed -> @{next_power}{skip_note} (logSeq=#{resp.get('logSeq', '?')})")
+    print(f"{ok_prefix} (logSeq=#{resp.get('logSeq', '?')})")
     return 0
 
 
-def cmd_flush_gm(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
-    session = load_session(path)
+def cmd_flush_gm(args: argparse.Namespace, ctx: CliContext) -> int:
+    path, session = require_session(ctx)
     panes = normalize_panes(session)
     if "GM" not in panes:
         print("ERROR: No GM pane registered.", file=sys.stderr)
@@ -1994,23 +2015,18 @@ def cmd_flush_gm(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_send(args: argparse.Namespace) -> int:
-    path = resolve_session_path(args.config)
-    session = load_session(path)
-    runtime = load_runtime(path, session)
+def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
+    path, session = require_session(ctx)
     panes = normalize_panes(session)
     human_power = normalize_role(session.get("humanPower"))
-    diplomacy_open = bool(runtime.get("diplomacyOpen", False))
-    caller_role, _ = detect_caller_role(session)
 
-    from_role = resolve_sender_role(args.sender, session, allow_gm=True)
+    from_role = resolve_sender_role(args.sender, ctx, allow_gm=True)
     if not from_role:
         print(
             "ERROR: Unknown or missing --from role (set HIS_ROLE or pass --from GM|Ottoman|Hapsburgs|England|France|Papacy|Protestant).",
             file=sys.stderr,
         )
         return 2
-    enforce_role_guardrails("send", caller_role, sender=from_role)
 
     if args.stdin or (args.message == ["-"]):
         message = sys.stdin.read()
@@ -2067,6 +2083,8 @@ def cmd_send(args: argparse.Namespace) -> int:
             return 0
 
     # 2. Enforce secret diplomacy rule
+    runtime = load_runtime(path, session)
+    diplomacy_open = bool(runtime.get("diplomacyOpen", False))
     is_power_to_power = (from_role != "GM") and any(r != "GM" for r in recipient_roles)
     rem_sec = diplomacy_remaining_seconds(runtime) if diplomacy_open else None
     if is_power_to_power and not diplomacy_open:
@@ -2138,7 +2156,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger)
     if (
         not args.dry_run
-        and from_role in ALL_POWERS
+        and from_role in MAJOR_POWERS
         and recipient_roles == ["GM"]
         and re.search(r"\[pause\b", message, re.IGNORECASE)
     ):
@@ -2152,11 +2170,15 @@ def cmd_send(args: argparse.Namespace) -> int:
             pass
 
     # Track active power when GM cues a single AI power to start or resume its impulse / phase turn
-    if not args.dry_run and from_role == "GM" and len(recipient_roles) == 1 and recipient_roles[0] in ALL_POWERS:
+    if not args.dry_run and from_role == "GM" and len(recipient_roles) == 1 and recipient_roles[0] in MAJOR_POWERS:
         mlow = message.lower()
         target_p = recipient_roles[0]
         if any(k in mlow for k in ("your impulse", "your spring deployment", "your declarations of war", "action phase")):
-            cue_phase = "spring" if "spring deployment" in mlow else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
+            cue_phase = (
+                "spring"
+                if "spring deployment" in mlow
+                else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
+            )
             try:
                 with runtime_lock(path):
                     fresh_rt = load_runtime(path, session)
@@ -2195,21 +2217,13 @@ def cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
-# ==================== Subparser Registration for Unified `./his` ====================
+# ==================== Subparser Registration ====================
 
-def _wrap_orch(fn):
-    """Adapt orchestrator handler(args) -> his.py handler(args, base_url, viewer, session, sp)."""
-    def _adapter(args: argparse.Namespace, _base_url: str, _viewer: str, _session: dict, _sp: Optional[str]) -> int:
-        return fn(args)
-    return _adapter
-
-
-def register_orchestrator_subcommands(add_sub) -> None:
-    # session
+def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
+    """Register multi-agent tmux orchestration, barrier, and baton subcommands."""
     p_sess = add_sub("session", help="Show tmux pane map, harnesses, diplomacy state/timer, and active barriers.")
-    p_sess.set_defaults(func=_wrap_orch(cmd_session_status))
+    p_sess.set_defaults(func=cmd_session_status)
 
-    # init
     p_init = add_sub("init", help="[GM] Create/overwrite .his-session.json with tmux pane map & tag panes.")
     p_init.add_argument("--pane", action="append", default=[], metavar="ROLE=TARGET", help="Map role to tmux pane (repeatable)")
     p_init.add_argument("--human", default=None, help="Human-controlled power (auto-detected if omitted)")
@@ -2218,13 +2232,11 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_init.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Per-power memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
     p_init.add_argument("--no-verify", action="store_true", help="Skip checking tmux pane existence")
     p_init.add_argument("--no-tag", action="store_true", help="Skip applying color-coded tmux pane border badges")
-    p_init.set_defaults(func=_wrap_orch(cmd_init))
+    p_init.set_defaults(func=cmd_init)
 
-    # tag
     p_tag = add_sub("tag", help="[GM] (Re-)apply color-coded tmux pane border badges & refresh paneIds/harnesses.")
-    p_tag.set_defaults(func=_wrap_orch(cmd_tag))
+    p_tag.set_defaults(func=cmd_tag)
 
-    # bootstrap
     p_boot = add_sub("bootstrap", help="[GM] Split 5 panes, export HIS_ROLE, launch harness(es), init, tag, and brief AIs.")
     p_boot.add_argument("--window", required=True, help="Target tmux window for the 5 Power AI panes (e.g. his:2)")
     p_boot.add_argument("--harness", required=True, help="Single harness (claude|codex|agy) or per-power map (Ottoman=claude,England=agy,...)")
@@ -2243,9 +2255,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_boot.add_argument("--note", default="", help="Optional extra note appended to briefs")
     p_boot.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_boot.add_argument("--dry-run", action="store_true", help="Preview bootstrap plan without touching tmux")
-    p_boot.set_defaults(func=_wrap_orch(cmd_bootstrap))
+    p_boot.set_defaults(func=cmd_bootstrap)
 
-    # send
     p_send = add_sub("send", help="Send a safe tmux message to GM or (during Diplomacy / react) another power.")
     p_send.add_argument("--from", dest="sender", default=None, help="Sender role (auto-detected via HIS_ROLE / TMUX_PANE)")
     p_send.add_argument("--to", action="append", default=[], required=True, help="Recipient role(s), comma-separated or repeatable, or 'all'")
@@ -2254,18 +2265,16 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_send.add_argument("--bypass-poll", action="store_true", help="Deliver straight to target even if an active barrier waits on sender")
     p_send.add_argument("--dry-run", action="store_true", help="Print what would be sent without calling tmux")
     p_send.add_argument("message", nargs="*", help="Message text (or '-' to read from stdin)")
-    p_send.set_defaults(func=_wrap_orch(cmd_send))
+    p_send.set_defaults(func=cmd_send)
 
-    # diplomacy
     p_diplo = add_sub("diplomacy", help="[GM] open/close secret Diplomacy, or [Power] mark `done` for early close.")
     p_diplo.add_argument("state", choices=["open", "close", "done"], help="open, close (GM), or done (Power AI)")
     p_diplo.add_argument("--from", dest="sender", default=None, help="Power reporting `done` (auto-detected via HIS_ROLE)")
     p_diplo.add_argument("--minutes", type=float, default=DEFAULT_DIPLOMACY_MINUTES, help="Hard time limit in minutes (default: 5; 0 = untimed)")
     p_diplo.add_argument("--seconds", type=float, default=None, help="Override hard time limit in seconds")
     p_diplo.add_argument("--no-checkpoint", action="store_true", help="Skip rolling auto-checkpoint on `diplomacy close`")
-    p_diplo.set_defaults(func=_wrap_orch(cmd_diplomacy))
+    p_diplo.set_defaults(func=cmd_diplomacy)
 
-    # poll
     p_poll = add_sub("poll", help="[GM] Fan-out/fan-in barrier for multi-AI checks (or `status|cancel|flush`).")
     p_poll.add_argument("--to", action="append", default=[], help="AI power(s) to poll, comma-separated or 'all'")
     p_poll.add_argument("--label", default="", help="Short label shown in [POLL COMPLETE: <label>]")
@@ -2275,9 +2284,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_poll.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_poll.add_argument("--dry-run", action="store_true", help="Preview without touching runtime or tmux")
     p_poll.add_argument("message", nargs="*", help="Prompt text, or status|cancel|flush")
-    p_poll.set_defaults(func=_wrap_orch(cmd_poll))
+    p_poll.set_defaults(func=cmd_poll)
 
-    # react
     p_react = add_sub("react", help="Direct AI-to-AI reaction check w/ auto-interceptors & zero-leak Response gate.")
     p_react.add_argument("--from", dest="sender", default=None, help="Active power (auto-detected via HIS_ROLE)")
     p_react.add_argument("--trigger", default=None, help=f"Trigger: {', '.join(REACT_TRIGGERS)}")
@@ -2301,9 +2309,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_react.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_react.add_argument("--dry-run", action="store_true", help="Preview without posting chat or messaging panes")
     p_react.add_argument("message", nargs="*", help="Extra prompt note, or status|cancel|flush")
-    p_react.set_defaults(func=_wrap_orch(cmd_react))
+    p_react.set_defaults(func=cmd_react)
 
-    # watch
     p_watch = add_sub("watch", help="Set private standing Response card filters (avoid needless reaction wakeups).")
     p_watch.add_argument("--from", dest="sender", default=None, help="Own power (auto-detected via HIS_ROLE)")
     p_watch.add_argument("--card", default=None, help="Response card title or number (e.g. 'Foul Weather')")
@@ -2311,9 +2318,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_watch.add_argument("--off", action="store_true", help="Mute wakeups for --card completely")
     p_watch.add_argument("--off-all", action="store_true", help="Mute all secret Response card wakeups until cleared")
     p_watch.add_argument("--clear", action="store_true", help="Clear --card rule (or all watch rules if --card omitted)")
-    p_watch.set_defaults(func=_wrap_orch(cmd_watch))
+    p_watch.set_defaults(func=cmd_watch)
 
-    # next
     p_next = add_sub("next", help="Pass the baton to the next power in Impulse Order (action/spring/dow).")
     p_next.add_argument("--from", dest="sender", default=None, help="Power finishing its turn (auto-detected via HIS_ROLE)")
     p_next.add_argument("--phase", default="action", choices=["action", "spring", "dow"], help="Phase baton mode (default: action)")
@@ -2323,15 +2329,13 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_next.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_next.add_argument("--dry-run", action="store_true", help="Preview next target without posting chat or messaging GM")
     p_next.add_argument("summary", nargs="*", help="1-line summary of the impulse just completed")
-    p_next.set_defaults(func=_wrap_orch(cmd_next))
+    p_next.set_defaults(func=cmd_next)
 
-    # flush-gm (alias: flush-queues)
     p_fgm = add_sub("flush-gm", aliases=["flush-queues"], help="[GM] Deliver any GM or Diplomacy AI messages deferred while typing.")
     p_fgm.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_fgm.add_argument("--dry-run", action="store_true", help="Preview queued GM messages without sending")
-    p_fgm.set_defaults(func=_wrap_orch(cmd_flush_gm))
+    p_fgm.set_defaults(func=cmd_flush_gm)
 
-    # memory
     p_mem = add_sub("memory", help="[GM] Cue all AIs to save immutable end-of-turn turn-<N>.md memory.")
     p_mem.add_argument("--turn", type=int, required=True, help="Turn number just completed (>= 1)")
     p_mem.add_argument("--memory-dir", default=None, help=f"Memory directory (default: manifest or {DEFAULT_MEMORY_DIR})")
@@ -2340,9 +2344,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_mem.add_argument("--timeout", type=float, default=DEFAULT_POLL_TIMEOUT_SEC, help="Poll timeout seconds (default: 600)")
     p_mem.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_mem.add_argument("--dry-run", action="store_true", help="Preview without calling tmux")
-    p_mem.set_defaults(func=_wrap_orch(cmd_memory))
+    p_mem.set_defaults(func=cmd_memory)
 
-    # strategy
     p_strat = add_sub("strategy", help="[GM] Cue all AIs at turn start to carefully update strategy.md.")
     p_strat.add_argument("--turn", type=int, required=True, help="Upcoming turn number (>= 1)")
     p_strat.add_argument("--memory-dir", default=None, help=f"Memory directory (default: manifest or {DEFAULT_MEMORY_DIR})")
@@ -2351,9 +2354,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_strat.add_argument("--timeout", type=float, default=DEFAULT_POLL_TIMEOUT_SEC, help="Poll timeout seconds (default: 600)")
     p_strat.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_strat.add_argument("--dry-run", action="store_true", help="Preview without calling tmux")
-    p_strat.set_defaults(func=_wrap_orch(cmd_strategy))
+    p_strat.set_defaults(func=cmd_strategy)
 
-    # reset
     p_reset = add_sub("reset", help="[GM] Reset/relaunch AI panes per harness (with HIS_ROLE), re-tag, and re-brief.")
     p_reset.add_argument("--turn", type=int, default=None, help="Upcoming turn number for the fresh context brief")
     p_reset.add_argument("--memory-dir", default=None, help=f"Memory/strategy directory (default: manifest or {DEFAULT_MEMORY_DIR})")
@@ -2370,4 +2372,4 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_reset.add_argument("--poll-ready", action="store_true", help="Open a poll to collect [READY] replies into one GM wakeup")
     p_reset.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_reset.add_argument("--dry-run", action="store_true", help="Preview reset plan without touching tmux")
-    p_reset.set_defaults(func=_wrap_orch(cmd_reset))
+    p_reset.set_defaults(func=cmd_reset)

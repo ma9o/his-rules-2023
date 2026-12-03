@@ -1,0 +1,324 @@
+"""Shared CLI context, actor/checkpoint resolution, electorate deployment, and formatters."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+import re
+import time
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+from his_cli.domain import card_meta_index, plan_electorate_deploy
+from his_cli.infra import (
+    MAJOR_POWERS,
+    diplomacy_remaining_seconds,
+    find_live_barrier_by_kind,
+    format_duration,
+    http_post_json,
+    load_session,
+    norm_key,
+    normalize_power,
+    normalize_role,
+    repo_root,
+    resolve_session_path,
+)
+
+
+SubparserAdder = Callable[..., argparse.ArgumentParser]
+
+
+@dataclass
+class CliContext:
+    """Resolved per-invocation CLI runtime context passed to all command handlers."""
+
+    base_url: str
+    viewer: str
+    caller_role: Optional[str]
+    actor: str
+    session: dict
+    session_path: Optional[str]
+    as_json: bool
+    config_path: Optional[str]
+    caller_source: Optional[str] = None
+
+
+def resolve_base_url(args: argparse.Namespace, session: dict, default_url: str) -> str:
+    """Resolve bridge base URL from `--url`, session manifest, or default."""
+    if getattr(args, "url", None):
+        return str(args.url).rstrip("/")
+    if session.get("url"):
+        return str(session["url"]).rstrip("/")
+    return default_url
+
+
+def resolve_viewer(args: argparse.Namespace, caller_role: Optional[str]) -> str:
+    """Resolve visibility viewer, blocking `omni` to respect fog-of-war."""
+    explicit = getattr(args, "viewer", None)
+    if explicit:
+        if norm_key(explicit) == "omni":
+            raise PermissionError("Refusing to use viewer=omni from ./his (respect fog-of-war).")
+        norm = normalize_role(explicit)
+        return norm or explicit
+    if caller_role and caller_role in MAJOR_POWERS:
+        return caller_role
+    return "gm"
+
+
+def resolve_default_actor(caller_role: Optional[str], viewer: str) -> str:
+    """Resolve default actor when neither `--actor` nor explicit override is provided."""
+    if caller_role:
+        return caller_role
+    if viewer and norm_key(viewer) not in ("gm", "omni"):
+        return normalize_role(viewer) or normalize_power(viewer) or viewer
+    return "GM"
+
+
+def resolve_actor(args: argparse.Namespace, ctx: CliContext) -> str:
+    """Resolve the acting power/GM from explicit `--actor` or `CliContext`."""
+    explicit = getattr(args, "actor", None)
+    if explicit:
+        return normalize_role(explicit) or normalize_power(explicit) or str(explicit)
+    if ctx.actor:
+        return normalize_role(ctx.actor) or normalize_power(ctx.actor) or ctx.actor
+    return resolve_default_actor(ctx.caller_role, ctx.viewer)
+
+
+def require_session(ctx: CliContext) -> Tuple[str, dict]:
+    """Return `(session_path, session)` from `ctx`, raising `FileNotFoundError` if uninitialized."""
+    if ctx.session_path and ctx.session:
+        return ctx.session_path, ctx.session
+    path = ctx.session_path or resolve_session_path(ctx.config_path)
+    return path, load_session(path)
+
+
+def resolve_checkpoint_path(raw_name: str, ctx: CliContext) -> str:
+    """Resolve a `.vsav` checkpoint name or path relative to `savesDir` and `session_path`."""
+    raw = raw_name.strip()
+    if os.path.isabs(raw) or os.sep in raw:
+        return os.path.abspath(raw)
+    saves_dir = ctx.session.get("savesDir") or "saves"
+    base_dir = os.path.dirname(ctx.session_path) if ctx.session_path else repo_root()
+    fname = raw if raw.endswith(".vsav") else f"{raw}.vsav"
+    return os.path.abspath(os.path.join(base_dir, saves_dir, fname))
+
+
+def deploy_electorate_if_needed(
+    base_url: str,
+    live_map: dict,
+    sp_obj: dict,
+    sl_active: bool,
+) -> Tuple[List[str], Optional[str]]:
+    """
+    Deploy waiting Protestant Electorate regulars from `Electorate Display` when allowed
+    by Rules 18.2 / 21.6. Returns `(deployed_piece_names, note)`.
+    """
+    plan = plan_electorate_deploy(live_map, sp_obj, sl_active)
+    if plan["pieceIds"]:
+        http_post_json(
+            base_url,
+            "/api/pieces/move",
+            {
+                "pieceIds": plan["pieceIds"],
+                "map": "Map",
+                "region": plan["region"],
+                "actor": "Protestant",
+            },
+        )
+        return list(plan["pieceNames"]), None
+    return [], plan.get("note")
+
+
+def format_runtime_status_lines(
+    rt: dict,
+    *,
+    compact: bool = False,
+    middle_lines: Iterable[str] = (),
+    now: Optional[float] = None,
+) -> List[str]:
+    """
+    Format mutable runtime state (phase, active baton, impulse ledger, diplomacy timer,
+    and active poll/react barriers) either as a 1-line compact `Session:` line or
+    as multi-line `session` status output.
+    """
+    cur_now = time.time() if now is None else now
+    phase = rt.get("phase", "action")
+    consec = int(rt.get("consecutivePasses", 0) or 0)
+    active_power = rt.get("activePower")
+    active_since = rt.get("activeSince")
+    active_elapsed = (cur_now - float(active_since)) if active_since else None
+
+    imp = rt.get("impulse") or {}
+    has_imp = bool(imp.get("card") or imp.get("cpSpent"))
+    bud = imp.get("cpBudget")
+    bud_s = bud if bud is not None else "?"
+
+    diplo_open = bool(rt.get("diplomacyOpen", False))
+    rem = diplomacy_remaining_seconds(rt, now=cur_now) if diplo_open else None
+    ddone = rt.get("diplomacyDone") or []
+
+    poll_found = find_live_barrier_by_kind(rt, "poll", now=cur_now)
+    react_found = find_live_barrier_by_kind(rt, "react", now=cur_now)
+
+    if compact:
+        sb: List[str] = [f"phase={phase}"]
+        if active_power:
+            el = f"({format_duration(active_elapsed)})" if active_elapsed is not None else ""
+            sb.append(f"Active={active_power}{el}")
+        if has_imp:
+            sb.append(f"CP={imp.get('cpSpent', 0)}/{bud_s}")
+        if diplo_open:
+            sb.append(f"Diplo=OPEN({format_duration(rem)} left)" if (rem is not None and rem > 0) else "Diplo=OPEN")
+        else:
+            sb.append("Diplo=closed")
+        if consec:
+            sb.append(f"Passes={consec}/6")
+        if poll_found:
+            sb.append(f"Poll='{poll_found[1].get('label') or 'active'}'(pending={len(poll_found[1].get('pending') or [])})")
+        if react_found:
+            sb.append(f"React='{react_found[1].get('label') or 'active'}'(owner={react_found[0]})")
+        return ["Session:   " + " | ".join(sb)]
+
+    lines: List[str] = [f"Phase:          {phase} | Consecutive passes: {consec}"]
+    if active_power:
+        el_s = f" ({format_duration(active_elapsed)} elapsed)" if active_elapsed is not None else ""
+        lines.append(f"Active power:   {active_power}{el_s}")
+    if has_imp:
+        lines.append(
+            f"Impulse ledger: {imp.get('power') or '?'} | card={imp.get('card') or '?'} | CP={imp.get('cpSpent', 0)}/{bud_s}"
+        )
+    if diplo_open and rem is not None:
+        if rem <= 0:
+            lines.append("Diplomacy open: False (timer EXPIRED — run `./his diplomacy close`)")
+        else:
+            done_s = f" | done={','.join(ddone)}" if ddone else ""
+            lines.append(f"Diplomacy open: True ({format_duration(rem)} remaining{done_s})")
+    else:
+        lines.append(f"Diplomacy open: {diplo_open}")
+
+    lines.extend(middle_lines)
+
+    if poll_found:
+        _, poll = poll_found
+        pending = poll.get("pending") or []
+        replies = poll.get("replies") or {}
+        label = poll.get("label") or "(unlabeled)"
+        lines.append(f"Active poll:    {label} | received={list(replies.keys())} | pending={pending}")
+    if react_found:
+        owner, react = react_found
+        label = react.get("label") or "(unlabeled)"
+        board_targets = ", ".join(react.get("explicitTargets") or []) or "none"
+        rem_r = float(react.get("expiresAt") or 0) - cur_now
+        exp_str = f" | expires in {format_duration(rem_r)}" if rem_r > 0 else ""
+        lines.append(f"Active react:   {label} (owner={owner}) | board_targets={board_targets}{exp_str}")
+
+    return lines
+
+
+def extract_hand_card_info(piece: dict, by_num: Dict[int, dict], by_title: Dict[str, dict]) -> dict:
+    """Enrich a VASSAL PlayerHand card piece with card #, CP, category, commands, and verbatim text."""
+    props = piece.get("properties") or {}
+    img = str(piece.get("image") or "")
+    m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
+    num = int(m.group(1)) if m else None
+    raw_name = str(piece.get("name") or piece.get("basicName") or "(unnamed)").strip()
+    meta = (by_num.get(num) if num is not None else None) or by_title.get(norm_key(raw_name)) or {}
+
+    title = meta.get("title") or raw_name
+    if num is None and isinstance(meta.get("number"), int):
+        num = meta["number"]
+    cp = props.get("CP")
+    if cp is None or cp == "":
+        cp = meta.get("cp")
+    category = meta.get("category")
+    if not category:
+        if str(props.get("Home")) == "1":
+            category = "Home"
+        else:
+            cmds_low = " ".join(str(c.get("name") or "").lower() for c in (piece.get("commands") or []))
+            if "mandatory" in cmds_low:
+                category = "Mandatory"
+            elif "combat" in cmds_low:
+                category = "Combat"
+            elif "response" in cmds_low:
+                category = "Response"
+            else:
+                category = "Event"
+    cmds = [
+        str(c.get("name") or "")
+        for c in (piece.get("commands") or [])
+        if str(c.get("name") or "") and str(c.get("name") or "") != "Flip"
+    ]
+    text = meta.get("text") or str(piece.get("cardText") or "")
+    return {
+        "id": piece.get("id"),
+        "number": num,
+        "title": title,
+        "cp": cp,
+        "category": category,
+        "removeAfterPlay": bool(meta.get("removeAfterPlay", False)),
+        "commands": cmds,
+        "text": text,
+    }
+
+
+def print_hand_cards(side: str, pieces: List[dict], *, brief: bool = False) -> None:
+    """Pretty-print a power's PlayerHand cards sorted by Home -> Mandatory -> CP."""
+    by_num, by_title = card_meta_index()
+    infos = [extract_hand_card_info(p, by_num, by_title) for p in pieces]
+    infos.sort(
+        key=lambda x: (
+            0 if x["category"] == "Home" else (1 if x["category"] == "Mandatory" else 2),
+            -(int(x["cp"]) if str(x["cp"]).isdigit() else 0),
+            x["title"],
+        )
+    )
+    print(f"=== {side} Hand ({len(infos)} card(s)) ===")
+    if not infos:
+        print("  (empty hand)")
+        return
+    for c in infos:
+        num_s = f"#{c['number']:>3}" if c["number"] is not None else "  #?"
+        cp_s = f"{c['cp']} CP" if c["cp"] is not None else "no CP"
+        rem_s = " [REM]" if c["removeAfterPlay"] else ""
+        cmd_s = ", ".join(c["commands"]) if c["commands"] else "(none)"
+        print(f"  {num_s} {c['title']:<26} ({cp_s}, {c['category']}{rem_s}) id={c['id']} | {cmd_s}")
+        if not brief and c["text"]:
+            print(f"       {c['text']}")
+
+
+def match_hand_card(query: str, pieces: List[dict]) -> dict:
+    """Resolve a card query (number, piece ID, exact title, prefix, or unique substring) in hand."""
+    by_num, by_title = card_meta_index()
+    enriched = [(extract_hand_card_info(p, by_num, by_title), p) for p in pieces]
+    q = query.strip()
+    q_norm = norm_key(q)
+    if not q_norm:
+        raise ValueError("Provide a card title, substring, or card number.")
+
+    if q_norm.isdigit():
+        num = int(q_norm)
+        for info, pc in enriched:
+            if info["number"] == num:
+                return {"info": info, "piece": pc}
+        raise ValueError(f"Card #{num} not found in hand.")
+
+    for info, pc in enriched:
+        if str(pc.get("id")) == q:
+            return {"info": info, "piece": pc}
+
+    exact = [(info, pc) for info, pc in enriched if norm_key(info["title"]) == q_norm]
+    if len(exact) == 1:
+        return {"info": exact[0][0], "piece": exact[0][1]}
+
+    pref = [(info, pc) for info, pc in enriched if norm_key(info["title"]).startswith(q_norm)]
+    if len(pref) == 1:
+        return {"info": pref[0][0], "piece": pref[0][1]}
+
+    sub = [(info, pc) for info, pc in enriched if q_norm in norm_key(info["title"])]
+    if len(sub) == 1:
+        return {"info": sub[0][0], "piece": sub[0][1]}
+    if len(sub) > 1:
+        names = ", ".join(info["title"] for info, _ in sub)
+        raise ValueError(f"Ambiguous card query '{query}' — matches: {names}")
+    raise ValueError(f"Card '{query}' not found in hand.")

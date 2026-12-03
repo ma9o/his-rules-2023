@@ -78,9 +78,10 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.map_json = load_map_json()
         self.tables_json = load_tables_json()
 
-    def test_pep420_namespace_and_board_facade_reexports(self) -> None:
-        # py-infra owns his_cli/__init__.py; it must NOT exist in py-domain
-        self.assertFalse(os.path.exists(os.path.join(_SCRIPT_DIR, "his_cli", "__init__.py")))
+    def test_integrated_package_structure_and_board_facade_reexports(self) -> None:
+        # After merging py-infra, py-domain, and py-cli, his_cli packages and commands exist.
+        self.assertTrue(os.path.exists(os.path.join(_SCRIPT_DIR, "his_cli", "__init__.py")))
+        self.assertTrue(os.path.exists(os.path.join(_SCRIPT_DIR, "his_cli", "commands", "__init__.py")))
         self.assertIs(board.plan_march, domain.plan_march)
         self.assertIs(board._collect_side_forces, domain._collect_side_forces)
         self.assertIs(board.infer_piece_owner, domain.infer_piece_owner)

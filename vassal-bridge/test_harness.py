@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Offline unit & integration test suite for the unified `./his` CLI, `board.py`,
-`orchestrator.py`, `bridge_common.py`, and `chat_watcher.py`.
+Offline unit & integration test suite for the unified `./his` CLI, `his_cli/`
+(`commands/`, `domain/`, `infra/`), `board.py` / `bridge_common.py` facades, and `chat_watcher.py`.
 
 Runs entirely against an in-process mock HTTP VASSAL bridge and temp directories
 (never touches live VASSAL or live tmux).
@@ -573,7 +573,7 @@ class TestUnifiedCliE2E(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("only wake on actions by Ottoman", out)
 
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc, out, err = _run_his(
                 ["--config", self.cfg_path, "react", "--trigger", "move", "--dest", "Paris", "--announce", "Moving to Paris"],
                 {"HIS_ROLE": "France"},
@@ -589,7 +589,7 @@ class TestUnifiedCliE2E(unittest.TestCase):
             delivered.extend(items)
             return []
 
-        with mock.patch("orchestrator.deliver_tmux", side_effect=fake_deliver):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=fake_deliver):
             rc, out, err = _run_his(
                 ["--config", self.cfg_path, "react", "--trigger", "move", "--dest", "Paris", "--announce", "Step 1"],
                 {"HIS_ROLE": "France"},
@@ -628,7 +628,7 @@ class TestUnifiedCliE2E(unittest.TestCase):
 
     def test_diplomacy_early_done_and_reset_with_strategy(self):
         delivered = []
-        with mock.patch("orchestrator.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
             rc, _, err = _run_his(["--config", self.cfg_path, "diplomacy", "open", "--minutes", "5"], {"HIS_ROLE": "GM"})
             self.assertEqual(rc, 0, err)
             for p in ("Ottoman", "England", "France", "Papacy", "Protestant"):
@@ -637,7 +637,7 @@ class TestUnifiedCliE2E(unittest.TestCase):
             self.assertTrue(any("[DIPLOMACY READY]" in msg for _, _, msg in delivered))
 
         # Verify reset --turn 4 --with-strategy produces lean brief with zero curl/msg.py references
-        with mock.patch("orchestrator.get_pane_command", return_value="claude"):
+        with mock.patch("his_cli.commands.orchestration.get_pane_command", return_value="claude"):
             rc, out, err = _run_his(
                 ["--config", self.cfg_path, "reset", "--turn", "4", "--with-strategy", "--dry-run"],
                 {"HIS_ROLE": "GM"},
@@ -1340,7 +1340,7 @@ class TestOrthogonalFixes(unittest.TestCase):
 
         # 1. Eligible Wartburg holder -> HOLD (must NOT execute Play as Event in VASSAL!)
         self.bridge.eligible_sides = ["Protestant"]
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc1, out1, err1 = _run_his(
                 ["--config", self.cfg_path, "play", "John Zapolya", "--as", "event", "--react", "--announce", "Playing John Zapolya!"],
                 {"HIS_ROLE": "France"},
@@ -1644,7 +1644,7 @@ class TestLiveGameBugFixes(unittest.TestCase):
         })
 
         # 1. React escalation to Human clears activePower while preserving impulse ledger
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc, out, err = _run_his(
                 ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--no-auto-targets", "--label", "France -> Genoa"],
                 {"HIS_ROLE": "France"},
@@ -1671,7 +1671,7 @@ class TestLiveGameBugFixes(unittest.TestCase):
         self.assertEqual(sent, [])
 
         # 2. GM clears France to proceed -> re-arms activePower without wiping impulse ledger
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc2, _, err2 = _run_his(
                 ["--config", self.cfg_path, "send", "--to", "France", "Hapsburgs declines to intercept — proceed."],
                 {"HIS_ROLE": "GM"},
@@ -1682,7 +1682,7 @@ class TestLiveGameBugFixes(unittest.TestCase):
         self.assertEqual((rt2.get("impulse") or {}).get("cpSpent"), 1)
 
         # 3. AI sending [PAUSE] to GM also pauses activePower
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc3, _, err3 = _run_his(
                 ["--config", self.cfg_path, "send", "--to", "GM", "[PAUSE] Need rules check on Genoa"],
                 {"HIS_ROLE": "France"},
@@ -1925,7 +1925,7 @@ class TestLiveGameBugFixes(unittest.TestCase):
 
         # 1. Winter poll clears activePower, passes & phase
         _seed_stale()
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc, _, err = _run_his(["--config", self.cfg_path, "poll", "--to", "all", "--label", "Winter 19.3", "Return troops"], {"HIS_ROLE": "GM"})
         self.assertEqual(rc, 0, err)
         rt = bridge_common.load_runtime(self.cfg_path, self.session)
@@ -1954,13 +1954,268 @@ class TestLiveGameBugFixes(unittest.TestCase):
 
         # 4. memory resets to end_of_turn
         _seed_stale()
-        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc4, _, err4 = _run_his(["--config", self.cfg_path, "memory", "--turn", "1"], {"HIS_ROLE": "GM"})
         self.assertEqual(rc4, 0, err4)
         rt4 = bridge_common.load_runtime(self.cfg_path, self.session)
         self.assertEqual(rt4["phase"], "end_of_turn")
         self.assertEqual(rt4["consecutivePasses"], 0)
         self.assertIsNone(rt4["activePower"])
+
+
+class TestPyCliRefactorRegression(unittest.TestCase):
+    """Regression suite for the `refactor/py-cli` bug fixes and zero-Namespace-forgery contract."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "savesDir": "saves",
+            "memoryDir": os.path.join(self.tmpdir.name, "memories"),
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "agy", "Ottoman": "claude", "England": "agy", "France": "claude", "Papacy": "claude", "Protestant": "agy"},
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "consecutivePasses": 0,
+            "impulsePassers": [],
+            "watchRules": {},
+            "barriers": {},
+        })
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_dice_roll_parsing_in_battle_assault_piracy_and_new_world(self):
+        # Configure Milan (battle) and Besancon (assault with road LOC Paris -> Dijon -> Besancon)
+        for p in self.bridge.map_pieces:
+            if p.get("id") == "milan_key":
+                p["properties"] = {"Power": "Hapsburg", "Religion": "1", "Control": "Catholic", "Unrest": "N"}
+            elif p.get("id") == "milan_hex":
+                p["properties"]["Status"] = "2"
+                p["properties"]["Unrest"] = "N"
+        self.bridge.map_pieces.extend([
+            {"id": "turin_hex", "basicName": "Turin", "name": "N", "location": "Turin", "zone": "", "properties": {"Status": "1", "Unrest": "N"}},
+            {"id": "hap_milan_1", "basicName": "Hapsburg 1", "name": "1 Hapsburg regular", "location": "Milan", "zone": "", "properties": {"Type": "1 Hapsburg regular"}},
+            {"id": "fr_bes_4", "basicName": "France 4", "name": "4 French regulars", "location": "Besançon", "zone": "", "properties": {"Type": "4 French regulars"}},
+            {"id": "hap_bes_1", "basicName": "Hapsburg 1", "name": "1 Hapsburg regular", "location": "Besançon", "zone": "", "properties": {"Type": "1 Hapsburg regular"}},
+            # Add Ottoman corsairs in Ionian Sea and a Hapsburg-controlled Ionian port (Messina) for piracy dice
+            {"id": "ot_cor_1", "basicName": "Ottoman corsair", "name": "None", "location": "Ionian Sea", "zone": "Ionian Sea", "properties": {"ShipType": "Ottoman corsair"}},
+            {"id": "ot_cor_2", "basicName": "Ottoman corsair", "name": "None", "location": "Ionian Sea", "zone": "Ionian Sea", "properties": {"ShipType": "Ottoman corsair"}},
+            {"id": "messina_hex", "basicName": "Messina", "name": "N", "location": "Messina", "zone": "", "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "war_oh", "basicName": "At War", "name": "At War", "location": "Ottoman and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100, "properties": {}},
+            {"id": "nw_exp", "name": "Hapsburg Exploration", "basicName": "Hapsburg Exploration", "location": "Crossing Atlantic", "zone": "Crossing Atlantic", "properties": {}},
+        ])
+
+        # 1. Field battle `--roll` parses `** France rolls 2 d6: 6, 4` -> [6, 4], 1 hit
+        rc_b, out_b, err_b = _run_his(
+            ["--config", self.cfg_path, "--json", "battle", "Milan", "--origin", "Turin", "--roll"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_b, 0, err_b)
+        data_b = json.loads(out_b)
+        self.assertEqual(data_b["roll"]["attRolls"], [6, 4])
+        self.assertEqual(data_b["roll"]["attHits"], 1)
+        self.assertEqual(data_b["roll"]["defRolls"], [6, 4])
+        self.assertEqual(data_b["roll"]["defHits"], 1)
+
+        # 2. Siege assault `--roll` parses `** France rolls 2 d6: 6, 4` -> [6, 4], 1 hit
+        rc_a, out_a, err_a = _run_his(
+            ["--config", self.cfg_path, "--json", "assault", "Besancon", "--roll"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_a, 0, err_a)
+        data_a = json.loads(out_a)
+        self.assertEqual(data_a["roll"]["attRolls"], [6, 4])
+        self.assertEqual(data_a["roll"]["attHits"], 1)
+        self.assertEqual(data_a["roll"]["defRolls"], [6, 4])
+        self.assertEqual(data_a["roll"]["defHits"], 1)
+
+        # 3. Ottoman piracy `--roll` parses real VASSAL dice log -> [6, 4], 1 hit
+        rc_p, out_p, err_p = _run_his(
+            ["--config", self.cfg_path, "--json", "piracy", "Ionian Sea", "--target", "Hapsburgs", "--roll"],
+            env_extra={"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_p, 0, err_p)
+        data_p = json.loads(out_p)
+        self.assertEqual(data_p["roll"]["piracyRolls"], [6, 4])
+        self.assertEqual(data_p["roll"]["piracyHits"], 1)
+
+        # 4. New World `--roll` parses real VASSAL dice log -> [6, 4], total = 10 + 4 = 14
+        rc_n, out_n, err_n = _run_his(
+            ["--config", self.cfg_path, "--json", "new-world", "--roll", "--explorer", "Magellan"],
+            env_extra={"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_n, 0, err_n)
+        data_n = json.loads(out_n)
+        self.assertEqual(data_n["rolls"][0]["dice"], [6, 4])
+        self.assertEqual(data_n["rolls"][0]["total"], 14)
+
+    def test_march_2merc_and_structured_blockers(self):
+        # Clear unrest on Milan and give Turin to France so 2 French mercs can march cleanly
+        for p in self.bridge.map_pieces:
+            if p.get("id") in ("milan_hex", "milan_key"):
+                p["properties"]["Unrest"] = "N"
+        self.bridge.map_pieces.append(
+            {"id": "turin_hex", "basicName": "Turin", "name": "N", "location": "Turin", "zone": "", "properties": {"Status": "1", "Unrest": "N"}}
+        )
+
+        # `2merc` must succeed as land unit movement (not rejected as naval)
+        rc, out, err = _run_his(
+            ["--config", self.cfg_path, "--json", "march", "Milan", "Turin", "--units", "2merc"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["blockers"], [])
+        self.assertEqual(data["movingTotal"], 2)
+        batch_reqs = [b for m, p, b in self.bridge.requests if m == "POST" and p == "/api/batch"]
+        self.assertTrue(any(
+            any(a.get("op") == "move" and a.get("pieceId") == "fr_2merc" and a.get("region") == "Turin" for a in (req.get("actions") or []))
+            for req in batch_reqs
+        ))
+
+        # Structured `plan["blockers"]`: marching 6 units without a leader exceeds cap 4 -> rc=2
+        rc_blk, _, err_blk = _run_his(
+            ["--config", self.cfg_path, "march", "Milan", "Turin", "--units", "4reg,2merc"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_blk, 2)
+        self.assertIn("command cap", err_blk.lower())
+
+    def test_track_uses_batch_property_op(self):
+        self.bridge.pc_pieces.append(
+            {"id": "tr_ger_nt", "basicName": "German New Testament", "name": "German New Testament", "zone": "New Testament", "location": "0", "properties": {}}
+        )
+        rc, out, err = _run_his(
+            ["--config", self.cfg_path, "--json", "track", "german-nt", "+2"],
+            env_extra={"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["newValue"], 2)
+        batch_reqs = [b for m, p, b in self.bridge.requests if m == "POST" and p == "/api/batch"]
+        self.assertTrue(batch_reqs)
+        actions = batch_reqs[-1]["actions"]
+        self.assertIn({"op": "property", "name": "GermanNTCP", "value": 2, "actor": "Protestant"}, actions)
+
+    def test_no_namespace_forgery_across_cli_play_turn_advance_and_bootstrap(self):
+        # Static hygiene assertions: 0 forged argparse.Namespace calls, 0 raw tmux subprocess calls in commands/
+        py_files = [os.path.join(_SCRIPT_DIR, "his.py")]
+        for root, _, names in os.walk(os.path.join(_SCRIPT_DIR, "his_cli")):
+            for nm in names:
+                if nm.endswith(".py"):
+                    py_files.append(os.path.join(root, nm))
+        for fp in py_files:
+            with open(fp, encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn("argparse.Namespace(", src, f"Unexpected argparse.Namespace forgery in {fp}")
+            if os.path.sep + "commands" + os.path.sep in fp:
+                self.assertNotIn('subprocess.run(["tmux"', src, f"Raw tmux subprocess in {fp}")
+
+        # 1. `play --react` direct call (HOLD then ALL CLEAR execution)
+        self.bridge.france_hand.append({
+            "id": "card_zapolya",
+            "name": "John Zapolya",
+            "basicName": "John Zapolya",
+            "properties": {"CP": "3", "Home": "0", "Card": "1"},
+            "cardText": "Add 4 Ottoman regulars in Buda.",
+            "commands": [{"name": "Play for CP", "enabled": True}, {"name": "Play as Event", "enabled": True}],
+        })
+        self.bridge.eligible_sides = ["Protestant"]
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+            rc_hold, out_hold, err_hold = _run_his(
+                ["--config", self.cfg_path, "play", "John Zapolya", "--as", "event", "--react", "--announce", "Zapolya!"],
+                env_extra={"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc_hold, 0, err_hold)
+        self.assertIn("[HOLD]", out_hold)
+
+        self.bridge.eligible_sides = []
+        rc_go, out_go, err_go = _run_his(
+            ["--config", self.cfg_path, "play", "Patron of the Arts", "--as", "event", "--react", "--announce", "Patron!"],
+            env_extra={"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_go, 0, err_go)
+        self.assertIn("[ALL CLEAR]", out_go)
+        self.assertIn("France executed 'Play as Event'", out_go)
+
+        # 2. `turn-advance --execute` calls `reset_panes` directly without Namespace forgery
+        with mock.patch("his_cli.commands.orchestration.get_pane_command", return_value="claude"), \
+             mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]), \
+             mock.patch("his_cli.commands.orchestration.tag_tmux_panes", return_value=[]), \
+             mock.patch("his_cli.commands.orchestration.time.sleep"):
+            rc_ta, out_ta, err_ta = _run_his(
+                ["--config", self.cfg_path, "turn-advance", "--to", "2", "--execute", "--no-checkpoint", "--summary", "Turn 2 start"],
+                env_extra={"HIS_ROLE": "GM"},
+            )
+        self.assertEqual(rc_ta, 0, err_ta)
+        self.assertIn("Pane reset + Turn 2 strategy update launched", out_ta)
+        rt_ta = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_ta["phase"], "card_draw")
+        self.assertEqual((rt_ta.get("barriers") or {}).get("GM", {}).get("label"), "Turn 2 strategy")
+
+        # 3. `bootstrap` calls `init_session` directly without Namespace forgery
+        boot_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(boot_dir.cleanup)
+        boot_cfg = os.path.join(boot_dir.name, ".his-session.json")
+        cmd_calls = {"count": 0}
+
+        def fake_run_tmux(*t_args, **kwargs):
+            if t_args[:1] == ("list-panes",):
+                return subprocess.CompletedProcess(["tmux", *t_args], 0, "his:2.1\nhis:2.2\nhis:2.3\nhis:2.4\nhis:2.5\n", "")
+            if t_args[:1] == ("display-message",):
+                fmt = t_args[-1]
+                if "pane_id" in fmt:
+                    return subprocess.CompletedProcess(["tmux", *t_args], 0, "%9", "")
+                if "pane_current_command" in fmt:
+                    cmd_calls["count"] += 1
+                    return subprocess.CompletedProcess(["tmux", *t_args], 0, "zsh" if cmd_calls["count"] <= 5 else "claude", "")
+                return subprocess.CompletedProcess(["tmux", *t_args], 0, "his:1.1", "")
+            return subprocess.CompletedProcess(["tmux", *t_args], 0, "", "")
+
+        with mock.patch("his_cli.infra.tmux.run_tmux", side_effect=fake_run_tmux), \
+             mock.patch("his_cli.commands.orchestration.run_tmux", side_effect=fake_run_tmux), \
+             mock.patch("his_cli.commands.orchestration.get_pane_command", return_value="zsh"), \
+             mock.patch("his_cli.commands.orchestration.is_tui_ready", return_value=True), \
+             mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]), \
+             mock.patch("his_cli.commands.orchestration.time.sleep"):
+            rc_boot, out_boot, err_boot = _run_his(
+                [
+                    "--config", boot_cfg,
+                    "--url", self.bridge.url,
+                    "bootstrap",
+                    "--window", "his:2",
+                    "--harness", "Ottoman=claude,England=agy,France=codex,Papacy=claude,Protestant=agy",
+                    "--gm-pane", "his:1.1",
+                    "--human", "Hapsburgs",
+                    "--poll-ready",
+                ],
+                env_extra={"HIS_ROLE": "GM"},
+            )
+        self.assertEqual(rc_boot, 0, err_boot)
+        self.assertIn("Bootstrapped and briefed 5 Power AIs", out_boot)
+        with open(boot_cfg, encoding="utf-8") as f:
+            boot_sess = json.load(f)
+        self.assertEqual(boot_sess["humanPower"], "Hapsburgs")
+        self.assertEqual(set(boot_sess["panes"].keys()), {"GM", "Ottoman", "England", "France", "Papacy", "Protestant"})
+        boot_rt = bridge_common.load_runtime(boot_cfg, boot_sess)
+        self.assertEqual((boot_rt.get("barriers") or {}).get("GM", {}).get("label"), "Turn 1 ready")
 
 
 if __name__ == "__main__":
