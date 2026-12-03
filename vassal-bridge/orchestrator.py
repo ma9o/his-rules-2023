@@ -1469,29 +1469,32 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_react(args: argparse.Namespace) -> int:
+def run_react_check(args: argparse.Namespace) -> Tuple[int, str]:
     """
     Direct AI-to-AI baton reaction coordinator with fog-of-war-safe server-side Response/Combat card gating,
     tightened board-fact filters, `[PASS IMPULSE]` opt-out, and private `watch` filters.
+
+    Returns `(exit_code, outcome)` where outcome is one of:
+      "all_clear", "waiting", "escalated", "dry_run", "status", "error".
     """
     path = resolve_session_path(args.config)
     sub_tokens = [m.strip() for m in args.message if m.strip()]
 
     if not args.sender and not args.trigger and len(sub_tokens) == 1 and sub_tokens[0].lower() in ("status", "cancel", "flush"):
-        return manage_barrier(sub_tokens[0].lower(), path, "react", args.enter_delay, args.dry_run)
+        return manage_barrier(sub_tokens[0].lower(), path, "react", args.enter_delay, args.dry_run), "status"
 
     session = load_session(path)
     caller_role, _ = detect_caller_role(session)
     from_role = resolve_sender_role(args.sender, session, allow_gm=True)
     if not from_role:
         print("ERROR: Provide --from <Power|GM> (or use `./his react status|cancel|flush`).", file=sys.stderr)
-        return 2
+        return 2, "error"
     enforce_role_guardrails("react", caller_role, sender=from_role)
 
     trigger = (args.trigger or "").strip().lower()
     if not trigger:
         print(f"ERROR: Provide --trigger <{'|'.join(REACT_TRIGGERS)}>.", file=sys.stderr)
-        return 2
+        return 2, "error"
 
     panes = normalize_panes(session)
     human_power = normalize_role(session.get("humanPower"))
@@ -1519,7 +1522,7 @@ def cmd_react(args: argparse.Namespace) -> int:
         r = normalize_role(tok)
         if not r:
             print(f"ERROR: Unknown --to role '{tok}'.", file=sys.stderr)
-            return 2
+            return 2, "error"
         if r != from_role and r != "GM" and r not in explicit_targets:
             explicit_targets.append(r)
 
@@ -1624,7 +1627,7 @@ def cmd_react(args: argparse.Namespace) -> int:
         if gm_target:
             deliver_tmux([("GM", gm_target, esc_msg)], enter_delay_sec=args.enter_delay, dry_run=args.dry_run, session_path=path)
         print(f"[ESCALATED TO GM] Human power {human_power} is directly involved in '{label}' — GM notified; hold for GM cue.")
-        return 0
+        return 0, ("dry_run" if args.dry_run else "escalated")
 
     combat_sides: List[str] = []
     for tok in split_csv_args(args.combat_sides):
@@ -1693,7 +1696,7 @@ def cmd_react(args: argparse.Namespace) -> int:
 
     if not all_targets:
         print(f"[ALL CLEAR] '{label}' ({trigger}): 0 board targets and 0 eligible AI responses — proceed immediately!")
-        return 0
+        return 0, ("dry_run" if args.dry_run else "all_clear")
 
     reply_owner = from_role if from_role in panes else "GM"
     ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
@@ -1745,14 +1748,19 @@ def cmd_react(args: argparse.Namespace) -> int:
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
-        return 1
+        return 1, "error"
 
     board_str = ", ".join(explicit_ai) if explicit_ai else "none"
     print(
         f"[WAITING] Reaction window '{label}' opened (board targets: {board_str}; response gate active) — "
         f"{reply_owner} will wake once replies complete."
     )
-    return 0
+    return 0, ("dry_run" if args.dry_run else "waiting")
+
+
+def cmd_react(args: argparse.Namespace) -> int:
+    rc, _outcome = run_react_check(args)
+    return rc
 
 
 def _fetch_hand_counts(base_url: str, viewer: str) -> Dict[str, int]:

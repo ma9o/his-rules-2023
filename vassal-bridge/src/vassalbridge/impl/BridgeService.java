@@ -1504,7 +1504,7 @@ public final class BridgeService {
     String label = str(body, "label");
     String actor = str(body, "actor");
 
-    return withActorSide(actor, () -> {
+    return withActorSide(actor, true, () -> {
       GameModule gm = GameModule.getGameModule();
       if (!PieceSerializer.isBlank(label)) {
         String prefix = !PieceSerializer.isBlank(actor) ? "[" + actor + "] " : "";
@@ -2491,9 +2491,16 @@ public final class BridgeService {
 
   // ==================== Actor Side Impersonation (EDT only) ====================
 
-  @SuppressWarnings("unchecked")
   private <T> T withActorSide(String rawActor, Callable<T> action) throws RuntimeException {
+    return withActorSide(rawActor, false, action);
+  }
+
+  @SuppressWarnings("unchecked")
+  private <T> T withActorSide(String rawActor, boolean allowCustomLabel, Callable<T> action) throws RuntimeException {
     String side = resolveSideName(rawActor);
+    if (side == null && allowCustomLabel && !PieceSerializer.isBlank(rawActor)) {
+      side = rawActor.trim();
+    }
     PlayerRoster roster = GameModule.getGameModule().getPlayerRoster();
     if (side == null || roster == null) {
       try {

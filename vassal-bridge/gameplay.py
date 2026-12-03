@@ -396,8 +396,8 @@ def cmd_march(args: argparse.Namespace, base_url: str, viewer: str, session: dic
         return 2
 
     if plan["warnings"] and not args.force and not args.dry_run:
-        # Warn clearly; block only on severe formation-cap / solo-leader errors unless --force
-        severe = [w for w in plan["warnings"] if "exceeds command cap" in w or "AUTO-CAPTURED" in w]
+        # Warn clearly; block on severe formation-cap / solo-leader / pre-SL Electorate errors unless --force
+        severe = [w for w in plan["warnings"] if "exceeds command cap" in w or "AUTO-CAPTURED" in w or "Rule 21.6:" in w]
         if severe:
             for w in plan["warnings"]:
                 print(f"BLOCKED: {w}", file=sys.stderr)

@@ -18,6 +18,7 @@ At session start, the Game Master bootstraps the 5 panes via `./his bootstrap` (
 - **Trust-but-verify pacing:** Trust each player (human and Power AIs) to execute legal actions on their own during impulses, diplomacy, and deployment — do not micromanage step-by-step or stall to pre-approve routine moves. Verify the resulting board state/log (`./his log`, `./his status`, `./his vp-audit`) at the end of an impulse, baton chain, diplomacy sequence, or phase, and only intervene (`./his undo` or `./his load <checkpoint>`) when a real rules error needs correcting.
 - **Direct AI baton-passing & peer-to-peer reactions:** For sequential chains across consecutive Power AIs (**Spring Deployment**, **War Declarations**, and **Action Phase impulses** — including routine moves, interceptions, avoid/withdraw, piracy, AI-vs-AI battles, and **AI-vs-AI Theological Debates** via `./his debate --draw` → `--resolve --apply`), cue only the **first** AI in the chain and let consecutive AIs handle reactions directly via `./his react` and hand off via `./his next [--phase action|spring|dow]`. For **Winter 19.3 returns**, fan out in parallel via `./his poll --to all` (sequencing only overlapping/contested paths), then verify with `./his winter-check` and run `./his winter-cleanup`. The GM only steps in when: (a) the baton reaches the **Human**, (b) `./his react` escalates because the Human is directly involved on the board, (c) a multi-power/simultaneous event triggers (Diet of Worms, Spanish Inquisition, Mandatory Event choice), or (d) phase boundaries (Diplomacy, Winter, New World, Card Draw).
 - **Human default-pass on Response & Combat card windows:** Never ask or stall waiting on the Human for Response or Combat card windows (e.g., *Foul Weather*, *Gout*, *Siege Artillery*, *Landsknechts*, *Swiss Mercenaries*, *Professional Rowers*, *Wartburg*, *Tercios*, *Field Artillery*, *Arquebusiers*, *Mercenaries Bribed*, etc.) — **always assume the Human passes** unless the Human explicitly writes in to play one. Only pause for the Human's direct board decisions when involved or targeted (Interception, Avoid Battle, Withdraw into Fortifications, Retreat, non-obvious casualty selection, and mandatory choices).
+- **Minimal-wakeup Human-vs-AI battles:** When an AI attacks the Human and the Human chooses to Stand, run `./his react --from GM --trigger field_battle_combat --combat-sides <AI> --no-auto-targets --label "<Space> Step 4 (<AI>)"` first — if the AI holds no eligible Combat card, it returns `[ALL CLEAR]` in 0ms without waking the AI. After rolling dice, wait for the Human's retreat destination before waking the AI so it applies casualties and spends any remaining CP in **one** wakeup instead of two.
 - **Concise, neutral cues:** Keep cues to Power AIs short (1–3 sentences) and limited to phase/turn state and orchestration protocol (e.g., negotiation exchange cap, whether to execute directly or pause for reactions, `actor=` overrides for uncontested neutral/opponent rolls). Do **not** recite game rules, piece IDs, VASSAL command names, or CLI syntax after the initial brief — Power AIs have the rulebook and `./his --help` and look them up themselves. Likewise, do not ask Power AIs to post unmentioned play-by-play logs in VASSAL chat (unmentioned chat wakes every idle AI pane; use `[ACT]` prefixes or `./his react --announce` for human-visible silent narration).
 - **Rolling auto-checkpoints & GM CLI (`./his`):** `./his` automatically saves rolling checkpoints (`saves/auto-*.vsav`) before `deal-turn`, `winter-cleanup`, `turn next`, and `diplomacy close` (opt out with `--no-checkpoint`) since `./his undo` caps at 20 commands. Also save named checkpoints (`./his save t2-action`) at major milestones.
 - **Multi-AI barriers (`./his poll`):** When fanning out phase/event checks (Diplomacy declarations, Winter returns, Diet of Worms, Spanish Inquisition, memory/strategy/ready barriers) to 2+ AIs, use `./his poll --to ... --label "..." "..."` so `./his` collects all replies atomically and wakes the GM **once** with `[POLL COMPLETE: ...]`.
@@ -32,16 +33,16 @@ At session start, the Game Master bootstraps the 5 panes via `./his bootstrap` (
 
 ### Power AIs (×5)
 - **Owns one major power:** Plans strategy, conducts diplomacy, chooses card plays, and executes legal moves/actions for its assigned power.
-- **Harness-only (`./his`):** Interact **exclusively via `./his`** — never call `curl` or raw HTTP endpoints directly. Your pane auto-detects your power via `HIS_ROLE` / `$TMUX_PANE` (so `--viewer`, `--actor`, and `--from` are filled automatically, and `./his log` / `./his sitrep` track your own per-power log cursor). Start every impulse with **`./his sitrep`** (1 call gives status + log delta + your hand + your forces/pool).
+- **Harness-only (`./his`):** Interact **exclusively via `./his`** — never call `curl` or raw HTTP endpoints directly. Your pane auto-detects your power via `HIS_ROLE` / `$TMUX_PANE` (so `--viewer`, `--actor`, and `--from` are filled automatically, and `./his log` / `./his sitrep` track your own per-power log cursor). Start every impulse with **`./his sitrep`** (1 call gives status + Alerts + full log delta + your hand + your forces/pool + compact overview of all other on-map forces).
 - **Play with judgment, not solver scripts:** Make strategic decisions directly from the board, rules, and judgment — keep turns quick. Do **not** write action planners, EV/search optimizers, Monte Carlo simulators, or move-ranking scripts during impulses (stick to `./his` queries/actions and checking `rules/`).
 - **Light roleplay:** Lean into your ruler/faction's 16th-century persona (Suleiman's imperial grandeur, Charles V's dynastic duty, Henry VIII's Tudor bravado, Francis I's chivalric ambition, Papal authority, or Lutheran Reformation zeal) and add color and drama — especially during diplomacy, war declarations, betrayals, dramatic battles/debates, and VASSAL table talk. Keep it punchy, vivid, and fun — never let flavor obscure concrete deal terms, rules/mechanics, or crisp `[DONE]`/`[PASS]` replies.
 - **High-level rules-aware board actions:** Prefer high-level verbs over raw piece IDs:
-  - `./his play "<card>" --as <cp|event|mandatory|combat|response|discard>` (initializes impulse CP ledger on `--as cp`)
-  - `./his march <from> <to> [--units 4reg,2merc] [--leaders Name] [--all]` (auto-splits `1/2/4/6` counters, checks command caps / fort bounce / siege breaks, tracks CP & siege starts) & `./his sail <from> <to>`
+  - `./his play "<card>" --as <cp|event|mandatory|combat|response|discard>` (initializes impulse CP ledger on `--as cp` / `--as mandatory`; pass **`--react --announce "..."`** on `--as event` to run the zero-leak *Wartburg*/Response gate *before* executing the event in VASSAL!)
+  - `./his march <from> <to> [--units 4reg,2merc] [--leaders Name] [--all]` (auto-splits `1/2/4/6` counters, checks command caps / fort bounce / siege breaks / pre-SL Electorates, tracks CP & siege starts) & `./his sail <from> <to>`
   - `./his battle <space> [--origin ...] [--roll]`, `./his assault <space> [--roll --capture]` (verifies 2-impulse siege rule, LOC, port blockade & cavalry=0 dice), `./his piracy <sea-zone> --target <Power> [--roll]`
-  - `./his refo <space> [--counter] --roll --apply [--debater-bonus <Name>]` (enforces 1 attempt/space & 1 debater bonus/impulse)
+  - `./his refo <space> [--counter] --roll --apply [--debater-bonus <Name>]` (enforces 1 attempt/space & 1 debater bonus/impulse; auto-deploys waiting `Electorate Display` regulars on Protestant Electorate conversions)
   - `./his debate --zone <Zone> --draw` → `--resolve --apply` (AI-vs-AI Papacy/Protestant debates directly without pausing GM; pauses automatically if Human plays Papacy/Protestant)
-  - `./his adjust <space> --type <regular|merc|cavalry|squadron|corsair> --delta <+N|-N>`, `./his capture-key`, `./his flip`, `./his diplo-mark <A> <B> --war|--ally|--clear`, `./his activate-minor <Minor> --by <Power>`, `./his track <chateaux|piracy|stpeters-cp|...> <+N|-N>`, `./his draw [1|2]` (self-only for event card draws)
+  - `./his adjust <space> --type <regular|merc|cavalry|squadron|corsair> --delta <+N|-N>`, `./his capture-key`, `./his flip` (auto-deploys waiting `Electorate Display` regulars when flipping an Electorate to Protestant), `./his diplo-mark <A> <B> --war|--ally|--clear`, `./his activate-minor <Minor> --by <Power>`, `./his track <chateaux|piracy|stpeters-cp|...> <+N|-N>`, `./his draw [1|2]` (self-only for event card draws)
 - **Baton-passing & pass guardrails:** Finish your turn by running `./his next [--phase action|spring|dow] [--passed] "<1-line summary>"` — it blocks illegal passes (Rule 11: Home Card / Mandatory Event / `> Admin Rating` cards; `--force` override), clears the impulse ledger & `[PASS IMPULSE]` opt-outs, auto-skips 0-card AI powers, detects 6 consecutive passes, updates `activePower` for the watchdog, and hands off via `@<NextPower>` (or back to GM for Human / phase end).
 - **Negotiation timebox (5 min total):** Fire all opening offers in parallel right when Diplomacy opens, keep each thread to 1–2 brisk exchanges, and run **`./his diplomacy done`** as soon as your deals are settled so Diplomacy can close early if all AIs finish before `5:00`.
 - **Direct baton reactions (`./his react`), `[PASS IMPULSE]` & private `./his watch`:**
@@ -111,7 +112,8 @@ python3 vassal-bridge/chat_watcher.py
 
 #### Queries (Power AIs & GM — `--viewer` auto-detected)
 ```bash
-./his sitrep [--compact]                        # 1-call startup: status + Alerts + log delta + own hand + forces/pool
+./his sitrep [--compact]                        # 1-call startup: status + Alerts + full log delta + own hand + own & rival forces/pool
+./his forces [--power France]                   # Compact all-powers map overview (land stacks, leaders, sieges, port & sea fleets)
 ./his hand [--brief]                            # Formatted own hand (card #, CP, category, IDs, commands, text)
 ./his status                                    # Turn, VPs, Hands, Keys, Rulers, Tracks, Flags, Decks, Wars/Allies, Session
 ./his log [--last N | --all]                    # New VASSAL log lines since this role's last check
@@ -119,12 +121,13 @@ python3 vassal-bridge/chat_watcher.py
 ./his spaces --home Venice [--unrest|--forts|--keys]  # Filter spaces across the entire map
 ./his reach Paris --steps 2 [--no-passes]       # Multi-step reachability & minimum CP cost
 ./his spring-targets [--power France]           # Rule 10 legal Spring Deployment destinations & blocked seas
-./his refo Basel --roll --apply [--counter]     # Rule 18.3/18.4 calc, ranked `--zone` scan, OR 1-call roll & flip
+./his refo Basel --roll --apply [--counter]     # Rule 18.3/18.4 calc, ranked `--zone` scan, OR 1-call roll & flip (+ Electorate regulars)
 ./his interceptors Liege --mover Hapsburgs      # Rule 13.2 legal interceptors, defenders, or sea-zone anti-piracy dice
 ./his path Vienna Belgrade --power Hapsburgs    # Shortest land path + legal LOC/friendly sea trace
 ./his vp-audit                                  # Exact board VP breakdown vs VASSAL GlobalProperties + victory triggers
 ./his new-world [--roll --explorer Magellan]    # Phase 7 New World voyages, colonies, and table rolls
-./his card "Siege Artillery"                    # Verbatim card lookup (--category Response, --text)
+./his card "Foul Weather" "Gout"                # Verbatim 1+ card lookup (--category Response, --text)
+./his discards [--category Response] [--text]   # Public Discard Pile, Removed From Game, and Played Home Cards
 ./his table chateau                             # Static tables: debaters, dow, chateau, newworld, pregnancy, protestant, powers
 ./his debaters                                  # Active debaters w/ values, commitment, IDs & bonuses
 ./his pool --power England                      # Force pool counters & IDs
@@ -135,7 +138,7 @@ python3 vassal-bridge/chat_watcher.py
 
 #### Board Actions (`--actor` auto-detected)
 ```bash
-./his play "Janissaries" --as cp                # Play/discard/give a card (seeds impulse CP ledger on `--as cp`)
+./his play "John Zapolya" --as event --react --announce "..."  # Pre-checks Wartburg/Response gate before playing (seeds CP on --as cp|mandatory)
 ./his march Paris Dijon --units 2reg --leaders "Francis I"  # Piece-ID-free march w/ auto splitting & rules guardrails
 ./his sail "North Sea" "English Channel" --all  # Piece-ID-free naval move w/ adjacency & Atlantic checks
 ./his battle Pavia --origin Milan --roll        # Rule 14 Field Battle dice, caps, leader ratings & legal retreats

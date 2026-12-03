@@ -343,6 +343,11 @@ def extract_rulers(power_cards_map: Optional[dict]) -> Dict[str, str]:
     return rulers
 
 
+# VASSAL permanent invisible SendToLocation anchor pieces on MajorPowerDiplomacy
+# (the actual Schmalkaldic League wars spawn separate "At War" markers onto these coordinates).
+DIPLO_ANCHOR_NAMES: Set[str] = {"hapsprotwar", "papacyprotwar"}
+
+
 def extract_diplomacy(live_map: dict) -> Tuple[List[str], List[str]]:
     wars: List[str] = []
     allies: List[str] = []
@@ -353,9 +358,13 @@ def extract_diplomacy(live_map: dict) -> Tuple[List[str], List[str]]:
         loc = str(p.get("location") or "")
         bn = str(p.get("basicName") or "")
         nm = str(p.get("name") or "")
-        if "War" in bn or "War" in nm:
+        if norm_key(bn) in DIPLO_ANCHOR_NAMES or norm_key(nm) in DIPLO_ANCHOR_NAMES:
+            continue
+        bn_low = bn.lower()
+        nm_low = nm.lower()
+        if "at war" in bn_low or "at war" in nm_low:
             wars.append(loc)
-        elif "Allied" in bn or "Allied" in nm:
+        elif "allied" in bn_low or "allied" in nm_low:
             allies.append(loc)
     return sorted(set(wars)), sorted(set(allies))
 
@@ -756,6 +765,8 @@ def compute_move_reactors(
         target_set.add(empty_enemy_fort_controller)
 
     ordered_targets = [p for p in MAJOR_POWERS if p in target_set]
+    sl_active = ("Hapsburgs" in diplo.enemies_of("Protestant")) or ("Papacy" in diplo.enemies_of("Protestant"))
+    pre_sl_electorate_blocked = bool(sp["electorate"] and not sl_active and mover_canon != "Protestant")
     return {
         "mover": mover_canon,
         "origin": origin_name,
@@ -763,6 +774,7 @@ def compute_move_reactors(
         "controller": ctrl,
         "fortified": fortified,
         "friendlyFortifiedBlocked": is_friendly_fortified_unbesieged,
+        "preSLElectorateBlocked": pre_sl_electorate_blocked,
         "emptyEnemyFortController": empty_enemy_fort_controller,
         "defenders": defenders_list,
         "interceptors": interceptors,
@@ -1147,6 +1159,7 @@ def compute_power_forces(
     """Summarize a major power's on-map forces, leaders, fleets, sieges, unrest, and pool counts."""
     p = normalize_power(power) or power
     allies = diplo.allies_of(p)
+    enemies = diplo.enemies_of(p)
     armies: List[dict] = []
     naval_ports: List[dict] = []
     naval_seas: List[dict] = []
@@ -1157,7 +1170,19 @@ def compute_power_forces(
         own_land = [u for u in sp["landUnits"] if u["owner"] == p or diplo.major_controller(u["owner"]) == p]
         own_ldrs = [l for l in sp["leaders"] if l.get("owner") == p]
         own_nav = [u for u in sp["navalUnits"] if u["owner"] == p or diplo.major_controller(u["owner"]) == p]
-        other_land = [u for u in sp["landUnits"] if u["owner"] not in allies and diplo.major_controller(u["owner"]) not in allies]
+        other_land = [
+            u for u in sp["landUnits"]
+            if (u["owner"] not in allies and diplo.major_controller(u["owner"]) not in allies)
+            and (u["owner"] in enemies or diplo.major_controller(u["owner"]) in enemies or (u["owner"] == "Independent" and p != "Independent"))
+        ]
+        ctrl_is_hostile = (
+            (sp["controller"] not in allies and diplo.major_controller(sp["controller"]) not in allies)
+            and (
+                sp["controller"] in enemies
+                or diplo.major_controller(sp["controller"]) in enemies
+                or (sp["controller"] == "Independent" and p != "Independent")
+            )
+        )
 
         if sp["controller"] == p and sp["unrest"]:
             unrest_spaces.append(sp_name)
@@ -1176,7 +1201,7 @@ def compute_power_forces(
                 "total": sum(int(u["count"]) for u in own_land),
                 "leaders": [l["name"] for l in own_ldrs],
             })
-            if other_land or (space_is_fortified(sp) and sp["controller"] not in allies):
+            if other_land or (space_is_fortified(sp) and ctrl_is_hostile and bool(own_land)):
                 sieges.append(f"{sp_name} (ctrl={sp['controller']})")
         elif sp["controller"] == p and other_land:
             sieges.append(f"{sp_name} (besieged by {', '.join(sorted({u['owner'] for u in other_land}))})")
@@ -1235,6 +1260,214 @@ def compute_power_forces(
         "sieges": sieges,
         "pool": pool_summary,
     }
+
+
+def compute_all_forces(
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    diplo: DiplomacyState,
+) -> Dict[str, dict]:
+    """
+    Compact global board overview of all on-map military & naval forces grouped by owner.
+    Covers Major Powers in Impulse Order plus active/inactive Minor Powers & Independent.
+    """
+    order: List[str] = list(MAJOR_POWERS) + ["Hungary", "Scotland", "Venice", "Genoa", "Independent"]
+    by_power: Dict[str, dict] = {
+        pw: {"power": pw, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+        for pw in order
+    }
+
+    for sp_name, sp in sorted(decoded.items()):
+        # Group land units by raw owner
+        land_by_owner: Dict[str, Dict[str, int]] = {}
+        for u in sp["landUnits"]:
+            ow = u["owner"]
+            if ow not in by_power:
+                by_power[ow] = {"power": ow, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+            k = "m" if "merc" in u["kind"] else ("c" if "cav" in u["kind"] else "r")
+            land_by_owner.setdefault(ow, {})
+            land_by_owner[ow][k] = land_by_owner[ow].get(k, 0) + int(u["count"])
+
+        leaders_by_owner: Dict[str, List[str]] = {}
+        for ldr in sp["leaders"]:
+            ow = ldr.get("owner") or _LEADER_OWNERS_NORM.get(norm_key(ldr["name"]))
+            if not ow:
+                continue
+            if ow not in by_power:
+                by_power[ow] = {"power": ow, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+            leaders_by_owner.setdefault(ow, []).append(ldr["name"])
+
+        owners_here = sorted(set(land_by_owner.keys()) | set(leaders_by_owner.keys()))
+        for ow in owners_here:
+            maj_ow = diplo.major_controller(ow)
+            allies = diplo.allies_of(ow) | diplo.allies_of(maj_ow)
+            enemies = diplo.enemies_of(ow) | diplo.enemies_of(maj_ow)
+            other_land = [
+                u for u in sp["landUnits"]
+                if (u["owner"] not in allies and diplo.major_controller(u["owner"]) not in allies)
+                and (
+                    u["owner"] in enemies
+                    or diplo.major_controller(u["owner"]) in enemies
+                    or ow == "Independent"
+                    or u["owner"] == "Independent"
+                )
+            ]
+            ctrl_hostile = (
+                (sp["controller"] not in allies and diplo.major_controller(sp["controller"]) not in allies)
+                and (
+                    sp["controller"] in enemies
+                    or diplo.major_controller(sp["controller"]) in enemies
+                    or (sp["controller"] == "Independent" and ow != "Independent")
+                )
+            )
+            is_besieging = (
+                space_is_fortified(sp)
+                and ctrl_hostile
+                and bool(land_by_owner.get(ow))
+            )
+            is_besieged = (
+                space_is_fortified(sp)
+                and (sp["controller"] in allies or diplo.major_controller(sp["controller"]) in allies)
+                and bool(other_land)
+            )
+            rec = {
+                "space": sp_name,
+                "controller": sp["controller"],
+                "units": land_by_owner.get(ow, {}),
+                "total": sum(land_by_owner.get(ow, {}).values()),
+                "leaders": leaders_by_owner.get(ow, []),
+                "besieging": is_besieging,
+                "besieged": is_besieged,
+            }
+            by_power[ow]["armies"].append(rec)
+            if is_besieging:
+                by_power[ow]["sieges"].append(f"besieging {sp_name}")
+            elif is_besieged:
+                by_power[ow]["sieges"].append(f"besieged@{sp_name}")
+
+        nav_by_owner: Dict[str, Dict[str, int]] = {}
+        for nu in sp["navalUnits"]:
+            ow = nu["owner"]
+            if ow not in by_power:
+                by_power[ow] = {"power": ow, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+            nk = "cors" if "corsair" in nu["label"].lower() else "sq"
+            nav_by_owner.setdefault(ow, {})
+            nav_by_owner[ow][nk] = nav_by_owner[ow].get(nk, 0) + 1
+        for ow, counts in sorted(nav_by_owner.items()):
+            by_power[ow]["navalPorts"].append({"space": sp_name, "counts": counts, "count": sum(counts.values())})
+
+    for sea_name, pieces in sorted(sea_pieces.items()):
+        sea_by_owner: Dict[str, Dict[str, int]] = {}
+        for pc in pieces:
+            if not is_naval_piece(pc):
+                continue
+            disp = piece_display_name(pc)
+            ow = normalize_power(disp.split()[0]) if disp.split() else None
+            if not ow:
+                continue
+            if ow not in by_power:
+                by_power[ow] = {"power": ow, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
+            nk = "cors" if "corsair" in disp.lower() else "sq"
+            sea_by_owner.setdefault(ow, {})
+            sea_by_owner[ow][nk] = sea_by_owner[ow].get(nk, 0) + 1
+        for ow, counts in sorted(sea_by_owner.items()):
+            by_power[ow]["navalSeas"].append({"seaZone": sea_name, "counts": counts, "count": sum(counts.values())})
+
+    return by_power
+
+
+def _fmt_unit_counts(counts: Dict[str, int]) -> str:
+    parts = []
+    for k in ("r", "m", "c"):
+        if counts.get(k):
+            parts.append(f"{counts[k]}{k}")
+    for k, v in counts.items():
+        if k not in ("r", "m", "c") and v:
+            parts.append(f"{v}{k}")
+    return "+".join(parts)
+
+
+def _fmt_naval_counts(counts: Dict[str, int]) -> str:
+    parts = []
+    if counts.get("sq"):
+        parts.append(f"{counts['sq']}s")
+    if counts.get("cors"):
+        parts.append(f"{counts['cors']}c")
+    return "+".join(parts) or str(sum(counts.values()))
+
+
+def format_all_forces_lines(
+    all_forces: Dict[str, dict],
+    exclude_power: Optional[str] = None,
+) -> List[str]:
+    """Render a compact 1-line-per-power summary of land stacks, leaders, sieges, and fleets."""
+    excl = normalize_power(exclude_power) if exclude_power else None
+    lines: List[str] = []
+    minor_bits: List[str] = []
+
+    ordered = list(MAJOR_POWERS) + [k for k in all_forces if k not in MAJOR_POWERS]
+    for pw in ordered:
+        if pw == excl:
+            continue
+        rec = all_forces.get(pw)
+        if not rec:
+            continue
+        army_strs: List[str] = []
+        for a in rec["armies"]:
+            u_s = _fmt_unit_counts(a["units"])
+            l_s = f"({','.join(a['leaders'])})" if a["leaders"] else ""
+            st = "[siege]" if a["besieging"] else ("[sieged]" if a["besieged"] else "")
+            army_strs.append(f"{a['space']}:{u_s}{l_s}{st}")
+        nav_strs: List[str] = []
+        for ns in rec["navalSeas"]:
+            nav_strs.append(f"[{ns['seaZone']}]:{_fmt_naval_counts(ns['counts'])}")
+        for np in rec["navalPorts"]:
+            nav_strs.append(f"{np['space']}:{_fmt_naval_counts(np['counts'])}")
+        if not army_strs and not nav_strs:
+            continue
+        segs: List[str] = []
+        if army_strs:
+            segs.append(", ".join(army_strs))
+        if nav_strs:
+            segs.append("Nav: " + ", ".join(nav_strs))
+        summary = " | ".join(segs)
+        if pw in MAJOR_POWERS:
+            lines.append(f"  {pw:<11} {summary}")
+        else:
+            minor_bits.append(f"{pw}({summary})")
+
+    if minor_bits:
+        lines.append("  Minors/Ind: " + " ; ".join(minor_bits))
+    return lines
+
+
+def find_electorate_display_pieces(live_map: dict, space_name: str) -> List[dict]:
+    """Return any Protestant Electorate regulars still waiting in VASSAL's Electorate Display for `space_name`."""
+    want_elec = norm_key(f"Elec{space_name}")
+    want_sp = norm_key(space_name)
+    found: List[dict] = []
+    for p in live_map.get("pieces") or []:
+        zone = norm_key(p.get("zone") or "")
+        loc = norm_key(p.get("location") or "")
+        if zone != "electoratedisplay" and not loc.startswith("elec"):
+            continue
+        if loc == want_elec or loc == want_sp:
+            found.append(p)
+    return found
+
+
+def can_deploy_electorate_regulars(sp: dict, sl_active: bool) -> Tuple[bool, Optional[str]]:
+    """Rule 18.2 / 21.6 check for deploying Electorate Display regulars upon Protestant conversion."""
+    if not sp.get("electorate"):
+        return False, None
+    if not sl_active:
+        return True, None
+    if sp.get("controller") != "Protestant":
+        return False, "post-SL Electorate regulars withheld until under Protestant political control (Rule 21.6)"
+    has_non_prot = any(u["owner"] != "Protestant" for u in sp.get("landUnits") or [])
+    if has_non_prot:
+        return False, "post-SL Electorate regulars withheld while Electorate is under siege (Rule 21.6)"
+    return True, None
 
 
 def _match_ruler_entry(rulers_list: List[dict], raw_name: str) -> Optional[dict]:
@@ -2502,6 +2735,13 @@ def plan_march(
         warnings.append(
             f"Solo leader(s) ({', '.join(leader_name_list)}) entering enemy-occupied {dst} would be AUTO-CAPTURED (Rule 13.1)!"
         )
+
+    sl_active = ("Hapsburgs" in diplo.enemies_of("Protestant")) or ("Papacy" in diplo.enemies_of("Protestant"))
+    if not sl_active:
+        if canon_p == "Protestant":
+            warnings.append("Rule 21.6: Protestant cannot move military units prior to Schmalkaldic League!")
+        elif dst_sp["electorate"]:
+            warnings.append(f"Rule 21.6: Units may not move into Electorate {dst} prior to Schmalkaldic League!")
 
     outcome = "friendly_move"
     starts_siege = False

@@ -301,7 +301,11 @@ class MockBridgeServer:
                         "logSeq": parent.log_entries[-1]["seq"],
                         "globalProperties": parent.global_props,
                         "hands": hands,
-                        "decks": [{"name": "Cards", "map": "Map", "count": 40}, {"name": "Discard Pile", "map": "Map", "count": 5}],
+                        "decks": [
+                            {"name": "Cards", "map": "Map", "count": 40, "faceDown": True, "contentsVisible": False},
+                            {"name": "Discard Pile", "map": "Map", "count": len(getattr(parent, "discard_pieces", [])) or 5, "faceDown": False, "contentsVisible": True, "pieces": getattr(parent, "discard_pieces", [])},
+                            {"name": "Removed From Game", "map": "Map", "count": len(getattr(parent, "removed_pieces", [])), "faceDown": False, "contentsVisible": True, "pieces": getattr(parent, "removed_pieces", [])},
+                        ],
                         "maps": {
                             "Map": {"pieces": parent.map_pieces},
                             "Power Cards": {"pieces": parent.pc_pieces},
@@ -1146,6 +1150,227 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         )
         self.assertEqual(targets2, [("GM", "test:1.1")])
         self.assertNotIn("FAST-PASSED", formatted2)
+
+
+class TestOrthogonalFixes(unittest.TestCase):
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "agy", "Ottoman": "agy", "England": "agy", "France": "agy", "Papacy": "agy", "Protestant": "agy"},
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        bridge_common.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "impulsePassers": [],
+            "watchRules": {},
+            "barriers": {},
+        })
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_pre_sl_diplo_anchors_ignored_and_electorate_guardrails(self):
+        # Add VASSAL's permanent invisible SendToLocation anchors + Protestant Electorate regulars
+        self.bridge.map_pieces.extend([
+            {"id": "anc_hp", "basicName": "HapsProtWar", "name": "HapsProtWar", "zone": "MajorPowerDiplomacy", "location": "Hapsburgs and the Protestants"},
+            {"id": "anc_pp", "basicName": "PapacyProtWar", "name": "PapacyProtWar", "zone": "MajorPowerDiplomacy", "location": "Papacy and the Protestants"},
+            {"id": "hex_mainz", "basicName": "", "name": "N", "location": "Mainz", "properties": {"Status": "12", "Unrest": "N"}},
+            {"id": "prot_mainz", "basicName": "Protestant 1/2", "name": "1 Protestant regular", "location": "Mainz", "properties": {}},
+            {"id": "hex_worms", "basicName": "", "name": "N", "location": "Worms", "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "hex_trier", "basicName": "", "name": "N", "location": "Trier", "properties": {"Status": "2", "Unrest": "N"}},
+        ])
+        live_map = {"pieces": self.bridge.map_pieces}
+        wars, _allies = board.extract_diplomacy(live_map)
+        self.assertNotIn("Hapsburgs and the Protestants", wars)
+        self.assertNotIn("Papacy and the Protestants", wars)
+
+        # Hapsburgs -> Worms must NOT flag Protestant in Mainz as a legal interceptor pre-SL
+        rc, out, err = _run_his(["--config", self.cfg_path, "interceptors", "Worms", "--mover", "Hapsburgs"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Legal Interceptors: (none)", out)
+        self.assertIn("Direct board target power(s): (none)", out)
+
+        # Hapsburgs -> Trier warns on Rule 21.6 pre-SL electorate entry
+        rc2, out2, err2 = _run_his(["--config", self.cfg_path, "interceptors", "Trier", "--mover", "Hapsburgs"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("Rule 21.6", out2)
+
+        # Once Schmalkaldic League places real "At War" markers, wars ARE detected!
+        self.bridge.map_pieces.append(
+            {"id": "real_hp_war", "basicName": "At War", "name": "At War", "zone": "MajorPowerDiplomacy", "location": "Hapsburgs and the Protestants"}
+        )
+        wars2, _ = board.extract_diplomacy({"pieces": self.bridge.map_pieces})
+        self.assertIn("Hapsburgs and the Protestants", wars2)
+
+    def test_sitrep_full_log_delta_compact_cursor_and_status_tracks(self):
+        # Populate 65 log entries (> old 40-line cap) and NTCP + religious Protestant electorate (Hapsburg-controlled Mainz)
+        self.bridge.log_entries = [{"seq": i, "text": f"* Log entry #{i}"} for i in range(1, 66)]
+        self.bridge.global_props["GermanNTCP"] = 6
+        for p in self.bridge.map_pieces:
+            if p.get("id") == "mai_hex":
+                p["properties"]["Status"] = "12"
+        # Seed France cursor at #5
+        cpath = bridge_common.cursor_path_for("France", self.cfg_path)
+        os.makedirs(os.path.dirname(cpath), exist_ok=True)
+        with open(cpath, "w", encoding="utf-8") as f:
+            f.write("5\n")
+
+        # 1. `--compact` shows <=12 lines with explicit omission hint AND does NOT advance cursor!
+        rc_c, out_c, err_c = _run_his(["--config", self.cfg_path, "sitrep", "--compact"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_c, 0, err_c)
+        self.assertIn("ProtElec 1pol/2rel", out_c)
+        self.assertIn("NT(G/E/F)=6/0/0", out_c)
+        self.assertIn("older omitted", out_c)
+        self.assertNotIn("=== Other Forces on Map ===", out_c)
+        with open(cpath, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "5")
+
+        # 2. Full `sitrep` returns ALL 60 entries (#6..#65) without dropping a single line + shows Other Forces!
+        rc, out, err = _run_his(["--config", self.cfg_path, "sitrep"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("#6: * Log entry #6", out)
+        self.assertIn("#65: * Log entry #65", out)
+        self.assertIn("=== Other Forces on Map ===", out)
+        with open(cpath, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "65")
+
+    def test_forces_multi_card_and_discards(self):
+        self.bridge.discard_pieces = [
+            {"id": "disc1", "basicName": "The Wartburg", "name": "The Wartburg", "properties": {"CP": "2", "Card": "1"}},
+            {"id": "disc2", "basicName": "Tercios", "name": "Tercios", "properties": {"CP": "2", "Card": "1"}},
+        ]
+        self.bridge.removed_pieces = [
+            {"id": "rem1", "basicName": "John Zapolya", "name": "John Zapolya", "properties": {"CP": "3", "Card": "1"}},
+        ]
+        self.bridge.pc_pieces.append(
+            {"id": "home1", "basicName": "Patron of the Arts", "name": "Patron of the Arts", "zone": "French Ruler", "location": "French Ruler", "properties": {"CP": "5", "Home": "1", "Card": "0"}}
+        )
+
+        # `./his forces` shows compact all-powers summary
+        rc_f, out_f, err_f = _run_his(["--config", self.cfg_path, "forces"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_f, 0, err_f)
+        self.assertIn("=== All Forces on Map ===", out_f)
+        self.assertIn("Milan:4r+2m", out_f)
+
+        # `./his card` multi-query (space-separated and comma-separated)
+        rc_c, out_c, err_c = _run_his(["--config", self.cfg_path, "card", "Foul Weather", "Gout", "The Wartburg"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_c, 0, err_c)
+        self.assertIn("Found 3 card(s):", out_c)
+        self.assertIn("Foul Weather", out_c)
+        self.assertIn("The Wartburg", out_c)
+
+        rc_c2, out_c2, err_c2 = _run_his(["--config", self.cfg_path, "card", "31,32"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_c2, 0, err_c2)
+        self.assertIn("Found 2 card(s):", out_c2)
+
+        # `./his discards` lists Discard Pile, Removed From Game, and Played Home Cards (and supports --category)
+        rc_d, out_d, err_d = _run_his(["--config", self.cfg_path, "discards"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_d, 0, err_d)
+        self.assertIn("The Wartburg", out_d)
+        self.assertIn("John Zapolya", out_d)
+        self.assertIn("Patron of the Arts", out_d)
+
+        rc_d2, out_d2, err_d2 = _run_his(["--config", self.cfg_path, "discards", "--category", "Response"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_d2, 0, err_d2)
+        self.assertIn("The Wartburg", out_d2)
+        self.assertNotIn("Tercios", out_d2)
+
+    def test_flip_auto_deploys_electorate_regulars_pre_and_post_sl(self):
+        self.bridge.global_props["SLeague"] = "no"
+        self.bridge.map_pieces.extend([
+            {"id": "hex_trier", "basicName": "", "name": "N", "location": "Trier", "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "elec_trier", "basicName": "Protestant 1/2", "name": "1 Protestant regular", "zone": "Electorate Display", "location": "ElecTrier", "properties": {}},
+        ])
+        rc, out, err = _run_his(["--config", self.cfg_path, "flip", "Trier", "--religion", "Protestant"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("deployed Electorate troops", out)
+        move_reqs = [b for m, p, b in self.bridge.requests if p == "/api/pieces/move"]
+        self.assertTrue(any(b.get("pieceIds") == ["elec_trier"] and b.get("region") == "Trier" for b in move_reqs))
+
+        # Post-SL: Hapsburg-controlled Electorate withholds regular until Protestant political control (Rule 21.6)
+        self.bridge.requests.clear()
+        self.bridge.global_props["SLeague"] = "yes"
+        rc2, out2, err2 = _run_his(["--config", self.cfg_path, "flip", "Trier", "--religion", "Protestant"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("withheld until under Protestant political control", out2)
+        self.assertFalse(any(p == "/api/pieces/move" for _, p, _ in self.bridge.requests))
+
+    def test_play_event_with_react_precheck_and_mandatory_cp_ledger(self):
+        # Add a removable Event card and a Mandatory Event card to France's mock hand
+        self.bridge.france_hand.extend([
+            {
+                "id": "card_zapolya",
+                "name": "John Zapolya",
+                "basicName": "John Zapolya",
+                "properties": {"CP": "3", "Home": "0", "Card": "1"},
+                "cardText": "Add 4 Ottoman regulars in Buda.",
+                "commands": [
+                    {"name": "Play for CP", "enabled": True},
+                    {"name": "Play as Event", "enabled": True},
+                    {"name": "Discard", "enabled": True},
+                ],
+            },
+            {
+                "id": "card_clement",
+                "name": "Clement VII",
+                "basicName": "Clement VII",
+                "properties": {"CP": "2", "Home": "0", "Card": "1"},
+                "cardText": "Clement VII becomes Pope.",
+                "commands": [
+                    {"name": "Play Mandatory Event", "enabled": True},
+                ],
+            },
+        ])
+
+        # 1. Eligible Wartburg holder -> HOLD (must NOT execute Play as Event in VASSAL!)
+        self.bridge.eligible_sides = ["Protestant"]
+        with mock.patch("orchestrator.deliver_tmux", return_value=[]):
+            rc1, out1, err1 = _run_his(
+                ["--config", self.cfg_path, "play", "John Zapolya", "--as", "event", "--react", "--announce", "Playing John Zapolya!"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn("[WAITING]", out1)
+        self.assertIn("[HOLD]", out1)
+        cmd_reqs = [b for m, p, b in self.bridge.requests if p == "/api/pieces/command"]
+        self.assertEqual(cmd_reqs, [])
+
+        # 2. All-clear (no Wartburg) -> auto-executes Play as Event!
+        self.bridge.requests.clear()
+        self.bridge.eligible_sides = []
+        rc2, out2, err2 = _run_his(
+            ["--config", self.cfg_path, "play", "Patron of the Arts", "--as", "event", "--react", "--announce", "Patron of the Arts!"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("[ALL CLEAR]", out2)
+        self.assertIn("France executed 'Play as Event'", out2)
+        # Verify isNonPapalHome=True was auto-derived for France's Home Card!
+        elig_reqs = [b for m, p, b in self.bridge.requests if p == "/api/reactions/eligible"]
+        self.assertTrue(elig_reqs and elig_reqs[0].get("isNonPapalHome") is True)
+
+        # 3. Mandatory Event seeds impulse CP ledger
+        rc3, out3, err3 = _run_his(["--config", self.cfg_path, "play", "Clement VII", "--as", "mandatory"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("Impulse CP budget initialized: 2 CP", out3)
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual((rt.get("impulse") or {}).get("cpBudget"), 2)
 
 
 if __name__ == "__main__":
