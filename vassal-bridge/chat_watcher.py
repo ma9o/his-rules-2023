@@ -22,27 +22,28 @@ from collections import deque
 import os
 import re
 import signal
-import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from bridge_common import (
-    ALL_POWERS,
+from his_cli.infra import (
     DEFAULT_URL,
+    MAJOR_POWERS,
     BridgeConnectionError,
+    _is_barrier_expired,
+    advance_baton,
     any_pane_queue_has_items,
     deliver_tmux,
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
+    fetch_hand_counts,
     flush_all_pane_queues,
     format_duration,
-    gm_queue_has_items,
     gm_queue_path_for,
     http_get_json,
     http_request_status,
@@ -51,14 +52,13 @@ from bridge_common import (
     load_session,
     load_session_optional,
     normalize_role,
+    pane_queue_has_items,
     parse_pane_spec,
-    reset_impulse_ledger,
+    run_tmux,
     runtime_lock,
     sanitize_single_line,
     save_runtime_atomic,
-    set_active_power,
     verify_tmux_pane,
-    _is_barrier_expired,
 )
 
 
@@ -216,15 +216,11 @@ def _fast_handoff_human_turn(
     if cmd_word not in ("done", "pass") or "--gm" in extra.lower():
         return None, None, False
     human_p = normalize_role(cfg.human_power)
-    if not human_p or human_p not in ALL_POWERS:
+    if not human_p or human_p not in MAJOR_POWERS:
         return None, None, False
 
     passed = (cmd_word == "pass")
     clean_extra = sanitize_single_line(extra)
-    next_power: Optional[str] = None
-    phase_ended = False
-    phase = "action"
-    skipped: List[str] = []
 
     try:
         with runtime_lock(config_path):
@@ -236,50 +232,25 @@ def _fast_handoff_human_turn(
             if phase not in ("action", "spring", "dow"):
                 return None, None, False
 
-            rt["impulsePassers"] = []
-            reset_impulse_ledger(rt)
-
-            if phase in ("spring", "dow"):
-                order = [p for p in ALL_POWERS if not (phase == "spring" and p == "Protestant")]
-                idx = order.index(human_p) if human_p in order else -1
-                phase_ended = (idx == -1) or (idx + 1 >= len(order))
-                next_power = None if phase_ended else order[idx + 1]
-                set_active_power(rt, None if phase_ended else next_power, phase=phase)
-                if not cfg.dry_run:
-                    save_runtime_atomic(config_path, rt)
-            else:
-                consec = int(rt.get("consecutivePasses", 0) or 0)
-                consec = (consec + 1) if passed else 0
-                hand_counts: Dict[str, int] = {}
-                code, health = http_request_status("GET", cfg.url, "/api/health", timeout=5.0)
-                if code == 200 and isinstance(health.get("handCounts"), dict):
-                    for p in ALL_POWERS:
-                        cnt = health["handCounts"].get(p)
-                        if isinstance(cnt, int):
-                            hand_counts[p] = cnt
-                start_idx = ALL_POWERS.index(human_p)
-                phase_ended = consec >= 6
-                if not phase_ended:
-                    for offset in range(1, 7):
-                        cand = ALL_POWERS[(start_idx + offset) % 6]
-                        if cand == human_p:
-                            next_power = cand
-                            break
-                        if hand_counts.get(cand, 1) == 0:
-                            skipped.append(cand)
-                            consec += 1
-                            if consec >= 6:
-                                phase_ended = True
-                                break
-                            continue
-                        next_power = cand
-                        break
-                rt["consecutivePasses"] = 0 if phase_ended else consec
-                set_active_power(rt, None if phase_ended else next_power, phase="action")
-                if not cfg.dry_run:
-                    save_runtime_atomic(config_path, rt)
+            hand_counts = fetch_hand_counts(cfg.url, viewer=human_p) if phase == "action" else None
+            outcome = advance_baton(
+                rt,
+                from_power=human_p,
+                phase=phase,
+                passed=passed,
+                human_power=human_p,
+                hand_counts=hand_counts,
+                skip_empty=True,
+            )
+            if not cfg.dry_run:
+                save_runtime_atomic(config_path, rt)
     except Exception:
         return None, None, False
+
+    phase = outcome["phase"]
+    next_power = outcome["nextPower"]
+    phase_ended = outcome["phaseEnded"]
+    skipped = outcome["skipped"]
 
     if phase_ended:
         note = f"{phase.upper()} ended" + (" (6 consecutive passes)" if phase == "action" else "")
@@ -411,67 +382,111 @@ class SessionSupervisor:
         self._seen_dialogs: Set[Tuple[str, Tuple[str, ...]]] = set()
         self._last_dialog_check: float = 0.0
 
-    def has_urgent_timers(self) -> bool:
+    def _load_state(
+        self,
+        session: Optional[dict] = None,
+        rt: Optional[dict] = None,
+    ) -> Optional[Tuple[dict, dict]]:
+        if session is not None and rt is not None:
+            return session, rt
         if not self.config_path or not os.path.isfile(self.config_path):
-            return False
+            return None
         try:
-            session = load_session(self.config_path)
-            rt = load_runtime(self.config_path, session)
+            sess = session if session is not None else load_session(self.config_path)
+            runtime = rt if rt is not None else load_runtime(self.config_path, sess)
+            return sess, runtime
         except Exception:
+            return None
+
+    def has_urgent_timers(
+        self,
+        session: Optional[dict] = None,
+        rt: Optional[dict] = None,
+    ) -> bool:
+        state = self._load_state(session, rt)
+        if state is None:
             return False
-        if rt.get("diplomacyOpen") and rt.get("diplomacyDeadline") is not None:
+        _, cur_rt = state
+        if cur_rt.get("diplomacyOpen") and cur_rt.get("diplomacyDeadline") is not None:
             return True
         now = time.time()
-        for b in (rt.get("barriers") or {}).values():
+        for b in (cur_rt.get("barriers") or {}).values():
             if not _is_barrier_expired(b, now):
                 return True
-        act_p = rt.get("activePower")
+        act_p = cur_rt.get("activePower")
         if act_p and act_p != "GM" and act_p in self.cfg.panes:
             return True
         return False
 
     def tick(self) -> None:
         if self.config_path and os.path.isfile(self.config_path):
-            self.check_diplomacy_timer()
-            if self.cfg.watchdog_enabled:
-                self.check_barrier_watchdog()
-                self.check_active_turn_watchdog()
+            state = self._load_state()
+            if state is not None:
+                session, rt = state
+                updated_rt = self.check_diplomacy_timer(session=session, rt=rt)
+                if updated_rt is not None:
+                    rt = updated_rt
+                if self.cfg.watchdog_enabled:
+                    self.check_barrier_watchdog(session=session, rt=rt)
+                    self.check_active_turn_watchdog(session=session, rt=rt)
         if self.cfg.dialog_watch_enabled:
             self.check_dialogs()
 
-    def check_diplomacy_timer(self) -> None:
-        assert self.config_path is not None
+    def check_diplomacy_timer(
+        self,
+        session: Optional[dict] = None,
+        rt: Optional[dict] = None,
+    ) -> Optional[dict]:
+        state = self._load_state(session, rt)
+        if state is None:
+            return rt
+        _session, cur_rt = state
+        if not cur_rt.get("diplomacyOpen"):
+            return cur_rt
+
         now = time.time()
+        rem = diplomacy_remaining_seconds(cur_rt, now=now)
+        if rem is None:
+            return cur_rt
+        needs_close = rem <= 0
+        needs_warn = (not needs_close) and (rem <= 60.0) and (not cur_rt.get("diplomacyWarned60"))
+        if not needs_close and not needs_warn:
+            return cur_rt
+        if not self.config_path:
+            return cur_rt
+
         warn_targets: List[Tuple[str, str]] = []
         closed_alert_gm: Optional[Tuple[str, str]] = None
         post_chat_msg: Optional[str] = None
+        updated_rt = cur_rt
 
         try:
             with runtime_lock(self.config_path):
-                session = load_session(self.config_path)
-                rt = load_runtime(self.config_path, session)
-                if not rt.get("diplomacyOpen"):
-                    return
-                rem = diplomacy_remaining_seconds(rt, now=now)
+                fresh_session = load_session(self.config_path)
+                fresh_rt = load_runtime(self.config_path, fresh_session)
+                updated_rt = fresh_rt
+                if not fresh_rt.get("diplomacyOpen"):
+                    return fresh_rt
+                rem = diplomacy_remaining_seconds(fresh_rt, now=now)
                 if rem is None:
-                    return
+                    return fresh_rt
 
                 if rem <= 0:
-                    rt["diplomacyOpen"] = False
-                    rt.pop("diplomacyDeadline", None)
-                    rt.pop("diplomacyDurationSec", None)
-                    rt["diplomacyDone"] = []
-                    rt["diplomacyWarned60"] = False
+                    fresh_rt["diplomacyOpen"] = False
+                    fresh_rt.pop("diplomacyDeadline", None)
+                    fresh_rt.pop("diplomacyDurationSec", None)
+                    fresh_rt["diplomacyDone"] = []
+                    fresh_rt["diplomacyWarned60"] = False
                     if not self.cfg.dry_run:
-                        save_runtime_atomic(self.config_path, rt)
+                        save_runtime_atomic(self.config_path, fresh_rt)
                     post_chat_msg = "[INFO] Diplomacy Negotiation Segment CLOSED (timer expired)."
                     if "GM" in self.cfg.panes:
                         closed_alert_gm = ("GM", self.cfg.panes["GM"])
-                elif rem <= 60.0 and not rt.get("diplomacyWarned60"):
-                    rt["diplomacyWarned60"] = True
+                elif rem <= 60.0 and not fresh_rt.get("diplomacyWarned60"):
+                    fresh_rt["diplomacyWarned60"] = True
                     if not self.cfg.dry_run:
-                        save_runtime_atomic(self.config_path, rt)
-                    done_set = set(rt.get("diplomacyDone") or [])
+                        save_runtime_atomic(self.config_path, fresh_rt)
+                    done_set = set(fresh_rt.get("diplomacyDone") or [])
                     for role, target in self.cfg.panes.items():
                         if role != "GM" and role not in done_set:
                             warn_targets.append((role, target))
@@ -479,7 +494,7 @@ class SessionSupervisor:
         except Exception as e:
             if self.cfg.verbose:
                 log_warn(f"Diplomacy timer check error: {e}")
-            return
+            return updated_rt
 
         if post_chat_msg and not self.cfg.dry_run:
             try:
@@ -501,16 +516,72 @@ class SessionSupervisor:
             )
             log_info("Diplomacy timer expired -> auto-closed and notified GM.")
 
-    def check_barrier_watchdog(self) -> None:
-        assert self.config_path is not None
-        now = time.time()
-        try:
-            session = load_session(self.config_path)
-            rt = load_runtime(self.config_path, session)
-        except Exception:
-            return
+        return updated_rt
 
-        barriers = rt.get("barriers") or {}
+    def _supervise_pane(
+        self,
+        *,
+        role: str,
+        target: str,
+        key: Any,
+        age: float,
+        now: float,
+        nudge_threshold: float,
+        enter_retried: Dict[Any, float],
+        nudged: Dict[Any, float],
+        escalated: Set[Any],
+        nudge_msg: str,
+        esc_msg: str,
+        enter_log: str,
+        nudge_log: str,
+        esc_log: str,
+        extra_draft_prefixes: Tuple[str, ...] = (),
+    ) -> bool:
+        """
+        Run the 3-step stall recovery for one pane:
+          1. Dropped-Enter auto-recovery after 12s (returns True when triggered).
+          2. Single polite nudge if pane is idle past `nudge_threshold`.
+          3. GM escalation if stalled past `nudge_threshold + escalate_after_sec`.
+        """
+        if age >= 12.0 and (now - enter_retried.get(key, 0.0)) >= 20.0:
+            draft = extract_pane_prompt_draft(target)
+            if draft:
+                dlow = draft.lower()
+                if any(dlow.startswith(pref) for pref in HARNESS_MSG_PREFIXES) or any(
+                    dlow.startswith(pref) for pref in extra_draft_prefixes
+                ):
+                    enter_retried[key] = now
+                    if not self.cfg.dry_run:
+                        run_tmux("send-keys", "-t", target, "Enter")
+                    log_info(enter_log)
+                    return True
+
+        if age >= nudge_threshold and key not in nudged:
+            if is_pane_idle(target):
+                nudged[key] = now
+                self.send_fn([(role, target)], nudge_msg)
+                log_info(nudge_log)
+
+        if age >= (nudge_threshold + self.cfg.escalate_after_sec) and key not in escalated:
+            escalated.add(key)
+            if "GM" in self.cfg.panes:
+                self.send_fn([("GM", self.cfg.panes["GM"])], esc_msg)
+                log_info(esc_log)
+
+        return False
+
+    def check_barrier_watchdog(
+        self,
+        session: Optional[dict] = None,
+        rt: Optional[dict] = None,
+    ) -> None:
+        state = self._load_state(session, rt)
+        if state is None:
+            return
+        _session, cur_rt = state
+        now = time.time()
+
+        barriers = cur_rt.get("barriers") or {}
         if not barriers:
             self._nudged.clear()
             self._escalated.clear()
@@ -533,45 +604,39 @@ class SessionSupervisor:
                     continue
                 target = self.cfg.panes[role]
                 key = (owner, created, role)
-
-                # 1. Dropped-Enter auto-recovery after 12s
-                if age >= 12.0 and (now - self._enter_retried.get(key, 0.0)) >= 20.0:
-                    draft = extract_pane_prompt_draft(target)
-                    if draft and any(draft.lower().startswith(pref) for pref in HARNESS_MSG_PREFIXES):
-                        self._enter_retried[key] = now
-                        if not self.cfg.dry_run:
-                            subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
-                        log_info(f"[WATCHDOG] Detected unsubmitted harness prompt on {role} ({target}); sent Enter.")
-                        continue
-
-                # 2. Single polite nudge if pane is idle past threshold
-                if age >= nudge_threshold and key not in self._nudged:
-                    if is_pane_idle(target):
-                        self._nudged[key] = now
-                        nudge_msg = (
-                            f"[WATCHDOG] Still waiting on your reply to '{label}' — "
-                            f"please reply via `./his send --to {owner} ...` now."
-                        )
-                        self.send_fn([(role, target)], nudge_msg)
-                        log_info(f"[WATCHDOG] Nudged idle pane {role} on {kind} '{label}' ({format_duration(age)} elapsed).")
-
-                # 3. Escalate to GM if still stalled past threshold + escalate_after_sec
-                if age >= (nudge_threshold + self.cfg.escalate_after_sec) and key not in self._escalated:
-                    self._escalated.add(key)
-                    if "GM" in self.cfg.panes:
-                        esc_msg = (
-                            f"[WATCHDOG] {role} has not replied to {kind} '{label}' (owner={owner}) "
-                            f"after {format_duration(age)}. Inspect pane or run `./his {kind} flush`."
-                        )
-                        self.send_fn([("GM", self.cfg.panes["GM"])], esc_msg)
-                        log_info(f"[WATCHDOG] Escalated stalled {role} on {kind} '{label}' to GM.")
+                self._supervise_pane(
+                    role=role,
+                    target=target,
+                    key=key,
+                    age=age,
+                    now=now,
+                    nudge_threshold=nudge_threshold,
+                    enter_retried=self._enter_retried,
+                    nudged=self._nudged,
+                    escalated=self._escalated,
+                    nudge_msg=(
+                        f"[WATCHDOG] Still waiting on your reply to '{label}' — "
+                        f"please reply via `./his send --to {owner} ...` now."
+                    ),
+                    esc_msg=(
+                        f"[WATCHDOG] {role} has not replied to {kind} '{label}' (owner={owner}) "
+                        f"after {format_duration(age)}. Inspect pane or run `./his {kind} flush`."
+                    ),
+                    enter_log=f"[WATCHDOG] Detected unsubmitted harness prompt on {role} ({target}); sent Enter.",
+                    nudge_log=f"[WATCHDOG] Nudged idle pane {role} on {kind} '{label}' ({format_duration(age)} elapsed).",
+                    esc_log=f"[WATCHDOG] Escalated stalled {role} on {kind} '{label}' to GM.",
+                )
 
         # Prune old tracking keys
         self._nudged = {k: v for k, v in self._nudged.items() if (k[0], k[1]) in active_keys}
         self._escalated = {k for k in self._escalated if (k[0], k[1]) in active_keys}
         self._enter_retried = {k: v for k, v in self._enter_retried.items() if (k[0], k[1]) in active_keys}
 
-    def check_active_turn_watchdog(self) -> None:
+    def check_active_turn_watchdog(
+        self,
+        session: Optional[dict] = None,
+        rt: Optional[dict] = None,
+    ) -> None:
         """
         Watch whoever currently holds the active baton (`runtime['activePower']`) when no
         barrier or Diplomacy timer is active:
@@ -579,23 +644,21 @@ class SessionSupervisor:
           2. Single polite nudge if pane goes idle past `turn_nudge_sec`
           3. Escalation to GM if still stalled past `turn_nudge_sec + escalate_after_sec`
         """
-        assert self.config_path is not None
-        now = time.time()
-        try:
-            session = load_session(self.config_path)
-            rt = load_runtime(self.config_path, session)
-        except Exception:
+        state = self._load_state(session, rt)
+        if state is None:
             return
+        _session, cur_rt = state
+        now = time.time()
 
-        if rt.get("diplomacyOpen"):
+        if cur_rt.get("diplomacyOpen"):
             return
         # Defer to barrier watchdog while a react/poll barrier is active
-        for b in (rt.get("barriers") or {}).values():
+        for b in (cur_rt.get("barriers") or {}).values():
             if not _is_barrier_expired(b, now):
                 return
 
-        role = rt.get("activePower")
-        since = rt.get("activeSince")
+        role = cur_rt.get("activePower")
+        since = cur_rt.get("activeSince")
         if not role or role == "GM" or role not in self.cfg.panes or not since:
             self._turn_nudged.clear()
             self._turn_escalated.clear()
@@ -606,41 +669,33 @@ class SessionSupervisor:
         age = now - since_f
         target = self.cfg.panes[role]
         key = (role, since_f)
-        phase = str(rt.get("phase") or "action")
+        phase = str(cur_rt.get("phase") or "action")
 
-        # 1. Dropped-Enter auto-recovery after 12s
-        if age >= 12.0 and (now - self._turn_enter_retried.get(key, 0.0)) >= 20.0:
-            draft = extract_pane_prompt_draft(target)
-            if draft:
-                dlow = draft.lower()
-                if any(dlow.startswith(pref) for pref in HARNESS_MSG_PREFIXES) or dlow.startswith(f"@{role.lower()}"):
-                    self._turn_enter_retried[key] = now
-                    if not self.cfg.dry_run:
-                        subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True)
-                    log_info(f"[WATCHDOG] Recovered dropped Enter on active-turn pane {role} ({target}).")
-                    return
-
-        # 2. Polite nudge if idle past turn_nudge_sec
-        if age >= self.cfg.turn_nudge_sec and key not in self._turn_nudged:
-            if is_pane_idle(target):
-                self._turn_nudged[key] = now
-                nudge_msg = (
-                    f"[WATCHDOG] You still hold the active {phase} baton ({format_duration(age)} elapsed) — "
-                    f"please finish your turn and run `./his next` (or `./his send --to GM \"[PAUSE] ...\"`)."
-                )
-                self.send_fn([(role, target)], nudge_msg)
-                log_info(f"[WATCHDOG] Nudged idle active-turn pane {role} ({format_duration(age)} elapsed).")
-
-        # 3. Escalate to GM if still stalled past turn_nudge_sec + escalate_after_sec
-        if age >= (self.cfg.turn_nudge_sec + self.cfg.escalate_after_sec) and key not in self._turn_escalated:
-            self._turn_escalated.add(key)
-            if "GM" in self.cfg.panes:
-                esc_msg = (
-                    f"[WATCHDOG] {role} has held the active {phase} baton for {format_duration(age)} without calling `./his next`. "
-                    f"Inspect pane {target} or intervene."
-                )
-                self.send_fn([("GM", self.cfg.panes["GM"])], esc_msg)
-                log_info(f"[WATCHDOG] Escalated stalled active-turn {role} to GM.")
+        recovered = self._supervise_pane(
+            role=role,
+            target=target,
+            key=key,
+            age=age,
+            now=now,
+            nudge_threshold=self.cfg.turn_nudge_sec,
+            enter_retried=self._turn_enter_retried,
+            nudged=self._turn_nudged,
+            escalated=self._turn_escalated,
+            nudge_msg=(
+                f"[WATCHDOG] You still hold the active {phase} baton ({format_duration(age)} elapsed) — "
+                f"please finish your turn and run `./his next` (or `./his send --to GM \"[PAUSE] ...\"`)."
+            ),
+            esc_msg=(
+                f"[WATCHDOG] {role} has held the active {phase} baton for {format_duration(age)} without calling `./his next`. "
+                f"Inspect pane {target} or intervene."
+            ),
+            enter_log=f"[WATCHDOG] Recovered dropped Enter on active-turn pane {role} ({target}).",
+            nudge_log=f"[WATCHDOG] Nudged idle active-turn pane {role} ({format_duration(age)} elapsed).",
+            esc_log=f"[WATCHDOG] Escalated stalled active-turn {role} to GM.",
+            extra_draft_prefixes=(f"@{role.lower()}",),
+        )
+        if recovered:
+            return
 
         # Prune stale keys
         self._turn_nudged = {k: v for k, v in self._turn_nudged.items() if k == key}
@@ -876,7 +931,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         supervisor.tick()
 
         wait_ms = cfg.wait_timeout_ms
-        if gm_queue_has_items(qpath) or any_pane_queue_has_items(config_path, list(cfg.panes.keys())):
+        if pane_queue_has_items(qpath) or any_pane_queue_has_items(config_path, list(cfg.panes.keys())):
             wait_ms = min(wait_ms, 800)
         if supervisor.has_urgent_timers():
             wait_ms = min(wait_ms, 5_000)

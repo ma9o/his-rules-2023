@@ -31,6 +31,7 @@ import board
 import bridge_common
 import chat_watcher
 import his
+import his_cli.infra as his_infra
 
 
 def _make_mock_state():
@@ -800,10 +801,9 @@ class TestChatWatcherSupervisor(unittest.TestCase):
             },
         })
         with mock.patch("chat_watcher.extract_pane_prompt_draft", return_value="[REACT from Ottoman | ...]"), \
-             mock.patch("chat_watcher.subprocess.run") as mock_run:
+             mock.patch("chat_watcher.run_tmux") as mock_run:
             sup.check_barrier_watchdog()
-            mock_run.assert_called_once()
-            self.assertEqual(mock_run.call_args[0][0], ["tmux", "send-keys", "-t", "test:2.2", "Enter"])
+            mock_run.assert_called_once_with("send-keys", "-t", "test:2.2", "Enter")
 
     def test_root_his_executable_smoke(self):
         root_his = os.path.join(os.path.dirname(_SCRIPT_DIR), "his")
@@ -897,8 +897,8 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
 
     def test_ai_pane_typing_guard_during_diplomacy(self):
         bridge_common.save_runtime_atomic(self.cfg_path, {"diplomacyOpen": True, "barriers": {}})
-        with mock.patch("bridge_common.extract_pane_prompt_draft", return_value="partial human text"), \
-             mock.patch("bridge_common._send_locked_deliveries") as mock_send:
+        with mock.patch("his_cli.infra.tmux.extract_pane_prompt_draft", return_value="partial human text"), \
+             mock.patch("his_cli.infra.tmux._send_locked_deliveries") as mock_send:
             errs = bridge_common.deliver_tmux(
                 [("England", "test:2.2", "[SECRET DIPLO: France -> England] Deal?")],
                 session_path=self.cfg_path,
@@ -909,8 +909,8 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
             self.assertTrue(bridge_common.any_pane_queue_has_items(self.cfg_path, ["GM", "England"]))
 
         # Once prompt clears, flush_all_pane_queues delivers the deferred message
-        with mock.patch("bridge_common.extract_pane_prompt_draft", return_value=None), \
-             mock.patch("bridge_common._send_locked_deliveries", return_value=[]) as mock_send:
+        with mock.patch("his_cli.infra.tmux.extract_pane_prompt_draft", return_value=None), \
+             mock.patch("his_cli.infra.tmux._send_locked_deliveries", return_value=[]) as mock_send:
             flushed, errs = bridge_common.flush_all_pane_queues(self.session["panes"], self.cfg_path, log_fn=None)
             self.assertEqual(errs, [])
             self.assertEqual(flushed, 1)
@@ -1371,6 +1371,219 @@ class TestOrthogonalFixes(unittest.TestCase):
         self.assertIn("Impulse CP budget initialized: 2 CP", out3)
         rt = bridge_common.load_runtime(self.cfg_path, self.session)
         self.assertEqual((rt.get("impulse") or {}).get("cpBudget"), 2)
+
+
+class TestPyInfraAndSupervisor(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": "http://127.0.0.1:1",
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+        }
+        his_infra.atomic_write_json(self.cfg_path, self.session)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_parse_dice_results_primary_and_fallback(self):
+        self.assertEqual(his_infra.parse_dice_results(["** France rolls 2 d6: 6, 4"]), [6, 4])
+        # Primary match must NOT also run the `=...` fallback on the same line
+        self.assertEqual(
+            his_infra.parse_dice_results(["** France rolls 2 d6: 6, 4 (total = 10)"]),
+            [6, 4],
+        )
+        # Fallback applies only when primary pattern does not match
+        self.assertEqual(
+            his_infra.parse_dice_results(["Battle roll = 5, 2", "* Unrelated line", "Bonus = 6"]),
+            [5, 2, 6],
+        )
+        self.assertEqual(his_infra.parse_dice_results([]), [])
+
+    def test_fetch_hand_counts_and_post_act_silent(self):
+        bridge = MockBridgeServer()
+        try:
+            # Complete health handCounts skips /api/state fallback
+            counts = his_infra.fetch_hand_counts(bridge.url, viewer="gm")
+            self.assertEqual(counts["France"], 2)
+            self.assertFalse(any(p == "/api/state" for _, p, _ in bridge.requests))
+
+            # Incomplete health handCounts triggers /api/state?maps=none fallback
+            bridge.requests.clear()
+            orig_fn = his_infra.http.http_request_status
+
+            def fake_incomplete(method, base_url, path, **kw):
+                if path == "/api/health":
+                    return 200, {"ok": True, "handCounts": {"Ottoman": 4}}
+                return orig_fn(method, base_url, path, **kw)
+
+            with mock.patch("his_cli.infra.http.http_request_status", side_effect=fake_incomplete):
+                counts2 = his_infra.fetch_hand_counts(bridge.url, viewer="France")
+            self.assertEqual(counts2["France"], 2)
+            self.assertEqual(counts2["Protestant"], 4)
+            self.assertTrue(any(p == "/api/state" and q.get("maps") == "none" for _, p, q in bridge.requests))
+
+            # post_act_silent adds [ACT] prefix when absent and swallows connection failures
+            bridge.requests.clear()
+            his_infra.post_act_silent(bridge.url, "France", "Moves to Dijon.")
+            his_infra.post_act_silent(bridge.url, "France", "[ACT] Already prefixed.")
+            chat_msgs = [b["message"] for _, p, b in bridge.requests if p == "/api/chat"]
+            self.assertEqual(chat_msgs, ["[ACT] Moves to Dijon.", "[ACT] Already prefixed."])
+            his_infra.post_act_silent("http://127.0.0.1:1", "France", "Unreachable bridge")
+        finally:
+            bridge.close()
+
+    def test_advance_baton_phases_skips_and_six_passes(self):
+        # Spring Deployment skips Protestant and ends on Papacy
+        rt = his_infra.load_runtime(self.cfg_path, self.session)
+        rt["impulsePassers"] = ["England"]
+        res_pap = his_infra.advance_baton(
+            rt, from_power="France", phase="spring", passed=False, human_power="Hapsburgs", now=100.0
+        )
+        self.assertEqual(res_pap["nextPower"], "Papacy")
+        self.assertFalse(res_pap["phaseEnded"])
+        self.assertEqual(rt["impulsePassers"], [])
+        self.assertEqual(rt["activePower"], "Papacy")
+        self.assertEqual(rt["activeSince"], 100.0)
+
+        res_end = his_infra.advance_baton(
+            rt, from_power="Papacy", phase="spring", passed=False, human_power="Hapsburgs", now=101.0
+        )
+        self.assertTrue(res_end["phaseEnded"])
+        self.assertIsNone(res_end["nextPower"])
+        self.assertIsNone(rt["activePower"])
+
+        # DoW includes Protestant after Papacy
+        res_dow = his_infra.advance_baton(
+            rt, from_power="Papacy", phase="dow", passed=False, human_power="Hapsburgs", now=102.0
+        )
+        self.assertEqual(res_dow["nextPower"], "Protestant")
+        self.assertFalse(res_dow["phaseEnded"])
+
+        # Action Phase: 0-card non-human AI auto-skipped, human NEVER auto-skipped even with 0 cards
+        rt["consecutivePasses"] = 0
+        counts = {"Ottoman": 2, "Hapsburgs": 0, "England": 0, "France": 2, "Papacy": 0, "Protestant": 1}
+        res_act = his_infra.advance_baton(
+            rt,
+            from_power="Ottoman",
+            phase="action",
+            passed=True,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            skip_empty=True,
+            now=200.0,
+        )
+        self.assertEqual(res_act["nextPower"], "Hapsburgs")
+        self.assertEqual(res_act["skipped"], [])
+        self.assertEqual(res_act["consecutivePasses"], 1)
+
+        # Action Phase: Hapsburgs passes with England & Papacy empty -> skips England, lands on France
+        res_act2 = his_infra.advance_baton(
+            rt,
+            from_power="Hapsburgs",
+            phase="action",
+            passed=True,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            skip_empty=True,
+            now=201.0,
+        )
+        self.assertEqual(res_act2["nextPower"], "France")
+        self.assertEqual(res_act2["skipped"], ["England"])
+        self.assertEqual(res_act2["consecutivePasses"], 3)
+        self.assertEqual(rt["consecutivePasses"], 3)
+
+        # skip_empty=False stops on 0-card England
+        rt["consecutivePasses"] = 1
+        res_noskip = his_infra.advance_baton(
+            rt,
+            from_power="Hapsburgs",
+            phase="action",
+            passed=True,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            skip_empty=False,
+            now=202.0,
+        )
+        self.assertEqual(res_noskip["nextPower"], "England")
+        self.assertEqual(res_noskip["skipped"], [])
+
+        # 6 consecutive passes ends Action Phase and resets runtime["consecutivePasses"] to 0
+        rt["consecutivePasses"] = 4
+        res_6 = his_infra.advance_baton(
+            rt,
+            from_power="France",
+            phase="action",
+            passed=True,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            skip_empty=True,
+            now=203.0,
+        )
+        self.assertTrue(res_6["phaseEnded"])
+        self.assertIsNone(res_6["nextPower"])
+        self.assertEqual(res_6["skipped"], ["Papacy"])
+        self.assertEqual(res_6["consecutivePasses"], 6)
+        self.assertEqual(rt["consecutivePasses"], 0)
+        self.assertIsNone(rt["activePower"])
+
+    def test_supervisor_single_load_tick_and_unified_watchdog(self):
+        sent = []
+        cfg = chat_watcher.WatcherConfig(
+            url="http://127.0.0.1:1",
+            panes=dict(self.session["panes"]),
+            human_power="Hapsburgs",
+            dialog_watch_enabled=False,
+            turn_nudge_sec=60.0,
+            escalate_after_sec=60.0,
+        )
+        sup = chat_watcher.SessionSupervisor(cfg, self.cfg_path, lambda t, p: sent.append((t, p)))
+        his_infra.save_runtime_atomic(self.cfg_path, {
+            "diplomacyOpen": False,
+            "phase": "action",
+            "activePower": "France",
+            "activeSince": time.time() - 25.0,
+            "barriers": {},
+        })
+
+        with mock.patch("chat_watcher.load_session", wraps=chat_watcher.load_session) as m_sess, \
+             mock.patch("chat_watcher.load_runtime", wraps=chat_watcher.load_runtime) as m_rt, \
+             mock.patch("chat_watcher.extract_pane_prompt_draft", return_value="@France Your impulse!"), \
+             mock.patch("chat_watcher.run_tmux") as m_tmux:
+            sup.tick()
+            self.assertEqual(m_sess.call_count, 1)
+            self.assertEqual(m_rt.call_count, 1)
+            m_tmux.assert_called_once_with("send-keys", "-t", "test:2.3", "Enter")
+
+    def test_run_tmux_queues_and_bridge_common_facade(self):
+        with mock.patch("his_cli.infra.tmux.subprocess.run") as mock_sub:
+            mock_sub.return_value = subprocess.CompletedProcess(["tmux", "list-panes"], 0, "ok\n", "")
+            proc = his_infra.run_tmux("list-panes", input_text="hello")
+            self.assertEqual(proc.returncode, 0)
+            mock_sub.assert_called_once_with(
+                ["tmux", "list-panes"], input="hello", capture_output=True, text=True
+            )
+
+        qpath = his_infra.pane_queue_path_for(self.cfg_path, "France")
+        self.assertFalse(his_infra.pane_queue_has_items(qpath))
+        his_infra.enqueue_pane_message(qpath, "msg 1")
+        self.assertTrue(his_infra.gm_queue_has_items(qpath))
+        self.assertEqual(his_infra.peek_gm_queue(qpath), ["msg 1"])
+        self.assertEqual(his_infra.drain_gm_queue(qpath), ["msg 1"])
+        self.assertFalse(his_infra.pane_queue_has_items(qpath))
+
+        # Backwards-compatible facade invariants
+        self.assertEqual(bridge_common.ALL_POWERS, his_infra.MAJOR_POWERS)
+        self.assertTrue(os.path.isfile(os.path.join(bridge_common.repo_root(), "rules", "map.json")))
+        self.assertTrue(bridge_common._is_barrier_expired({"expiresAt": 10.0}, 20.0))
 
 
 if __name__ == "__main__":
