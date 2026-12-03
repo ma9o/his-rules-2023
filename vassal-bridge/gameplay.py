@@ -24,11 +24,9 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from bridge_common import (
-    ALL_POWERS,
     MAJOR_POWERS,
     auto_checkpoint_save,
     detect_caller_role,
-    enforce_role_guardrails,
     http_get_json,
     http_post_json,
     http_request_status,
@@ -37,7 +35,6 @@ from bridge_common import (
     normalize_power,
     normalize_role,
     record_impulse_cp,
-    resolve_session_path,
     split_csv_args,
     update_impulse_runtime,
 )
@@ -57,7 +54,6 @@ from board import (
     compute_vp_audit,
     decode_spaces,
     diplomacy_region_name,
-    filter_spaces,
     load_map_json,
     load_tables_json,
     lookup_dow_cost,
@@ -302,53 +298,7 @@ def cmd_draw(args: argparse.Namespace, base_url: str, viewer: str, session: dict
     return 0
 
 
-# ==================== Map Query Filters, Reach & Spring Targets ====================
-
-def cmd_spaces(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
-    map_json = load_map_json()
-    live_map = http_get_json(base_url, "/api/map", {"name": "Map", "viewer": viewer})
-    decoded, _ = decode_spaces(live_map, map_json)
-    rows = filter_spaces(
-        decoded,
-        home=args.home,
-        controller=args.controller,
-        religion=args.religion,
-        unrest=True if args.unrest else None,
-        fortified=True if args.forts else None,
-        key=True if args.keys else None,
-        electorate=True if args.electorates else None,
-        language=args.language,
-        has_units=args.units,
-        port=True if args.ports else None,
-    )
-    if args.json:
-        print(json.dumps(rows, indent=2))
-        return 0
-    print(f"=== Spaces ({len(rows)} matched) ===")
-    for sp in rows:
-        tags = []
-        if sp["capital"]:
-            tags.append("Cap")
-        if sp["key"]:
-            tags.append("Key")
-        if sp["electorate"]:
-            tags.append("Elec")
-        if sp["fortified"] and not sp["key"]:
-            tags.append("Fort")
-        if sp["ports"]:
-            tags.append("Port")
-        if sp["unrest"]:
-            tags.append("UNREST")
-        u_by_owner: Dict[str, int] = {}
-        for u in sp["landUnits"]:
-            u_by_owner[u["owner"]] = u_by_owner.get(u["owner"], 0) + u["count"]
-        u_str = ", ".join(f"{o}:{c}" for o, c in sorted(u_by_owner.items()))
-        ldr_str = ",".join(l["name"] for l in sp["leaders"])
-        extra = " | ".join(x for x in (u_str, ldr_str) if x)
-        tag_s = f" [{','.join(tags)}]" if tags else ""
-        print(f"  {sp['name']:<16} {sp['controller']:<11} {sp['religion']:<10} home={sp['home']:<11}{tag_s}" + (f" :: {extra}" if extra else ""))
-    return 0
-
+# ==================== Reach & Spring Targets ====================
 
 def cmd_reach(args: argparse.Namespace, base_url: str, viewer: str, _session: dict, _sp: Optional[str]) -> int:
     map_json = load_map_json()
@@ -1097,19 +1047,6 @@ def register_gameplay_subcommands(
     p_dr.add_argument("--to", default=None, help="Target Major Power (auto-detected; Power AIs may only draw to own hand).")
     p_dr.add_argument("--deck", default="Cards", help="Source deck (default: Cards).")
     register_handler("draw", cmd_draw)
-
-    p_sps = subparsers.add_parser("spaces", help="Filter spaces across the map by home, controller, religion, unrest, forts, keys, etc.")
-    p_sps.add_argument("--home", default=None, help="Filter by home power.")
-    p_sps.add_argument("--controller", default=None, help="Filter by current controller.")
-    p_sps.add_argument("--religion", default=None, help="Filter by religion (Catholic/Protestant/None).")
-    p_sps.add_argument("--language", default=None, help="Filter by language zone (German/French/English/Italian/Spanish).")
-    p_sps.add_argument("--units", default=None, help="Filter to spaces containing units/leaders of this power.")
-    p_sps.add_argument("--unrest", action="store_true", help="Only spaces with Unrest.")
-    p_sps.add_argument("--forts", action="store_true", help="Only fortified spaces.")
-    p_sps.add_argument("--keys", action="store_true", help="Only Key spaces.")
-    p_sps.add_argument("--electorates", action="store_true", help="Only Electorate spaces.")
-    p_sps.add_argument("--ports", action="store_true", help="Only Port spaces.")
-    register_handler("spaces", cmd_spaces)
 
     p_rc = subparsers.add_parser("reach", help="List all spaces reachable from <space> within N steps with minimum CP cost.")
     p_rc.add_argument("space", help="Origin space name.")

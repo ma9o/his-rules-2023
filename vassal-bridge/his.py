@@ -33,8 +33,6 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from bridge_common import (
-    DEFAULT_CURSOR_NAME,
-    DEFAULT_SESSION_NAME,
     DEFAULT_URL,
     MAJOR_POWERS,
     auto_checkpoint_save,
@@ -53,7 +51,6 @@ from bridge_common import (
     normalize_power,
     normalize_role,
     record_impulse_card,
-    record_impulse_cp,
     repo_root,
     split_csv_args,
     update_impulse_runtime,
@@ -74,6 +71,7 @@ from board import (
     exact_refo_win_prob,
     extract_diplomacy,
     extract_rulers,
+    filter_spaces,
     is_naval_piece,
     load_cards_json,
     load_map_json,
@@ -107,15 +105,6 @@ def resolve_viewer(args: argparse.Namespace, caller_role: Optional[str]) -> str:
     if caller_role and caller_role in MAJOR_POWERS:
         return caller_role
     return "gm"
-
-
-def resolve_actor(args: argparse.Namespace, caller_role: Optional[str], fallback: str = "GM") -> str:
-    explicit = getattr(args, "actor", None)
-    if explicit:
-        return normalize_power(explicit) or explicit
-    if caller_role:
-        return caller_role
-    return fallback
 
 
 # ==================== Hand & Status Formatting Helpers ====================
@@ -355,13 +344,6 @@ def cmd_status(args: argparse.Namespace, base_url: str, viewer: str, session: di
     return 0
 
 
-def resolve_cursor_path(args: argparse.Namespace, viewer: str, session_path: Optional[str]) -> str:
-    explicit = getattr(args, "cursor_file", None)
-    if explicit:
-        return os.path.abspath(explicit)
-    return cursor_path_for(viewer, session_path)
-
-
 def _fetch_log_delta(
     base_url: str,
     viewer: str,
@@ -383,16 +365,6 @@ def _fetch_log_delta(
                 stored_since = int(f.read().strip() or "0")
         except Exception:
             stored_since = 0
-    elif norm_key(viewer) == "gm":
-        # Backward compat: seed GM cursor from legacy `.his-log-cursor` if present
-        base_dir = os.path.dirname(session_path) if session_path else repo_root()
-        legacy = os.path.join(base_dir, DEFAULT_CURSOR_NAME)
-        if os.path.isfile(legacy):
-            try:
-                with open(legacy, "r", encoding="utf-8") as f:
-                    stored_since = int(f.read().strip() or "0")
-            except Exception:
-                stored_since = 0
 
     if read_all:
         eff_since = 0
@@ -671,20 +643,21 @@ def cmd_space(args: argparse.Namespace, base_url: str, viewer: str, _session: di
             else:
                 print(f"WARN: Unknown space or sea zone '{q}'", file=sys.stderr)
     else:
-        ctrl_filter = normalize_power(args.controller) if args.controller else None
-        lang_filter = norm_key(args.language) if args.language else None
-        for name, sp in sorted(decoded.items()):
-            if args.all_protestant and sp["religion"] != "Protestant":
-                continue
-            if ctrl_filter and normalize_power(sp["controller"]) != ctrl_filter:
-                continue
-            if lang_filter and norm_key(sp["language"]) != lang_filter:
-                continue
-            if args.unrest and not sp["unrest"]:
-                continue
-            if args.keys and not sp["key"]:
-                continue
-            selected_spaces.append(name)
+        rel_arg = "Protestant" if args.all_protestant else getattr(args, "religion", None)
+        matched = filter_spaces(
+            decoded,
+            home=getattr(args, "home", None),
+            controller=args.controller,
+            religion=rel_arg,
+            unrest=True if args.unrest else None,
+            fortified=True if getattr(args, "forts", False) else None,
+            key=True if args.keys else None,
+            electorate=True if getattr(args, "electorates", False) else None,
+            language=args.language,
+            has_units=getattr(args, "units", None),
+            port=True if getattr(args, "ports", False) else None,
+        )
+        selected_spaces = [sp["name"] for sp in matched]
 
     commands_by_id: Dict[str, List[str]] = {}
     if args.commands and selected_spaces:
@@ -2704,13 +2677,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--cursor-file", default=None, help="Custom cursor file path")
     p_log.set_defaults(func=cmd_log)
 
-    p_sp = add_sub("space", help="Inspect 1+ spaces or sea zones with decoded control/religion/unrest and piece IDs.")
+    p_sp = add_sub("space", aliases=["spaces"], help="Inspect 1+ named spaces/seas OR filter spaces across the map.")
     p_sp.add_argument("names", nargs="*", help="Space or sea zone name(s), comma- or space-separated (accent-insensitive)")
-    p_sp.add_argument("--all-protestant", action="store_true", help="List all spaces currently under Protestant religion")
+    p_sp.add_argument("--home", default=None, help="Filter by home power (e.g. Venice, England, Hapsburgs)")
     p_sp.add_argument("--controller", default=None, help="Filter spaces by current political controller")
+    p_sp.add_argument("--religion", default=None, help="Filter by religion (Catholic, Protestant, None)")
+    p_sp.add_argument("--all-protestant", action="store_true", help="Shorthand for --religion Protestant")
     p_sp.add_argument("--language", default=None, help="Filter spaces by language zone (German, French, English, Italian, Spanish)")
+    p_sp.add_argument("--units", default=None, help="Filter to spaces containing units/leaders of this power")
     p_sp.add_argument("--unrest", action="store_true", help="Filter spaces currently in unrest")
+    p_sp.add_argument("--forts", action="store_true", help="Filter to fortified spaces only")
     p_sp.add_argument("--keys", action="store_true", help="Filter to Key spaces only")
+    p_sp.add_argument("--electorates", action="store_true", help="Filter to Electorate spaces only")
+    p_sp.add_argument("--ports", action="store_true", help="Filter to Port spaces only")
     p_sp.add_argument("--commands", action="store_true", help="Also fetch enabled right-click commands")
     p_sp.add_argument("--verbose", action="store_true", help="Print full blocks even when >15 spaces match")
     p_sp.set_defaults(func=cmd_space)

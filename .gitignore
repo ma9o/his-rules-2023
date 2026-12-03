@@ -9,7 +9,6 @@ __pycache__/
 .his-gm-queue.json
 .his-gm-queue.json.lock
 .his-pane-queues/
-.his-log-cursor
 .his-cursors/
 .his-memories/
 saves/

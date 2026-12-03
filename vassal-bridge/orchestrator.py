@@ -22,7 +22,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from bridge_common import (
     ALL_POWERS,
     DEFAULT_MEMORY_DIR,
-    DEFAULT_SESSION_NAME,
     DEFAULT_URL,
     SHELL_COMMANDS,
     atomic_write_json,
@@ -34,7 +33,6 @@ from bridge_common import (
     enforce_role_guardrails,
     find_live_barrier_by_kind,
     flush_all_pane_queues,
-    flush_gm_queue,
     format_barrier_summary,
     format_duration,
     get_pane_command,
@@ -2248,8 +2246,8 @@ def register_orchestrator_subcommands(add_sub) -> None:
     p_next.add_argument("summary", nargs="*", help="1-line summary of the impulse just completed")
     p_next.set_defaults(func=_wrap_orch(cmd_next))
 
-    # flush-gm
-    p_fgm = add_sub("flush-gm", help="[GM] Deliver any GM messages deferred while the human was typing.")
+    # flush-gm (alias: flush-queues)
+    p_fgm = add_sub("flush-gm", aliases=["flush-queues"], help="[GM] Deliver any GM or Diplomacy AI messages deferred while typing.")
     p_fgm.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_fgm.add_argument("--dry-run", action="store_true", help="Preview queued GM messages without sending")
     p_fgm.set_defaults(func=_wrap_orch(cmd_flush_gm))

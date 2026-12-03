@@ -31,7 +31,6 @@ import board
 import bridge_common
 import chat_watcher
 import his
-import orchestrator
 
 
 def _make_mock_state():

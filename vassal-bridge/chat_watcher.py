@@ -41,7 +41,6 @@ from bridge_common import (
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
     flush_all_pane_queues,
-    flush_gm_queue as common_flush_gm_queue,
     format_duration,
     gm_queue_has_items,
     gm_queue_path_for,

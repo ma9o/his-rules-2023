@@ -29,7 +29,6 @@ DEFAULT_SESSION_NAME = ".his-session.json"
 DEFAULT_RUNTIME_NAME = ".his-runtime.json"
 DEFAULT_GM_QUEUE_NAME = ".his-gm-queue.json"
 DEFAULT_PANE_QUEUES_DIR = ".his-pane-queues"
-DEFAULT_CURSOR_NAME = ".his-log-cursor"
 DEFAULT_CURSORS_DIR = ".his-cursors"
 DEFAULT_MEMORY_DIR = ".his-memories"
 
@@ -886,25 +885,6 @@ def flush_pane_queue(
         return len(queued), errors
 
 
-def flush_gm_queue(
-    gm_target: str,
-    qpath: str,
-    enter_delay_sec: Optional[float] = None,
-    dry_run: bool = False,
-    quiet: bool = False,
-    log_fn: Optional[Callable[[str], None]] = print,
-) -> Tuple[int, List[str]]:
-    return flush_pane_queue(
-        "GM",
-        gm_target,
-        qpath,
-        enter_delay_sec=enter_delay_sec,
-        dry_run=dry_run,
-        quiet=quiet,
-        log_fn=log_fn,
-    )
-
-
 def flush_all_pane_queues(
     panes: Dict[str, str],
     session_path: Optional[str],
@@ -1095,53 +1075,8 @@ def runtime_lock(session_path: str):
     return file_lock(f"{os.path.abspath(runtime_path_for(session_path))}.lock")
 
 
-def _legacy_barrier_from_poll(raw: dict) -> dict:
-    owner = normalize_role(raw.get("owner")) or "GM"
-    order = list(raw.get("order") or [])
-    return {
-        "kind": "poll",
-        "owner": owner,
-        "label": str(raw.get("label") or ""),
-        "trigger": None,
-        "explicitTargets": list(order),
-        "secretTargets": [],
-        "maskSecretPasses": False,
-        "order": order,
-        "pending": list(raw.get("pending") or []),
-        "replies": dict(raw.get("replies") or {}),
-        "interruptOnAction": bool(raw.get("interruptOnAction", False)),
-        "interrupted": bool(raw.get("interrupted", False)),
-        "createdAt": raw.get("createdAt"),
-        "expiresAt": raw.get("expiresAt"),
-    }
-
-
-def _legacy_barrier_from_react(raw: dict) -> dict:
-    owner = normalize_role(raw.get("owner")) or "GM"
-    return {
-        "kind": "react",
-        "owner": owner,
-        "label": str(raw.get("label") or ""),
-        "trigger": raw.get("trigger"),
-        "explicitTargets": list(raw.get("explicitTargets") or []),
-        "secretTargets": list(raw.get("secretTargets") or []),
-        "maskSecretPasses": True,
-        "order": list(raw.get("order") or []),
-        "pending": list(raw.get("pending") or []),
-        "replies": dict(raw.get("replies") or {}),
-        "interruptOnAction": bool(raw.get("interruptOnAction", False)),
-        "interrupted": bool(raw.get("interrupted", False)),
-        "createdAt": raw.get("createdAt"),
-        "expiresAt": raw.get("expiresAt"),
-    }
-
-
 def load_runtime(session_path: str, session: dict) -> dict:
-    """
-    Load mutable runtime state from `.his-runtime.json`.
-    If `.his-runtime.json` does not exist yet, seed cleanly from any legacy runtime
-    keys in `.his-session.json` without mutating `.his-session.json`.
-    """
+    """Load mutable runtime state from `.his-runtime.json` (or initialize clean defaults)."""
     rt_path = runtime_path_for(session_path)
     if os.path.isfile(rt_path):
         with open(rt_path, "r", encoding="utf-8") as f:
@@ -1151,20 +1086,10 @@ def load_runtime(session_path: str, session: dict) -> dict:
         rt = dict(data)
     else:
         rt = {
-            "diplomacyOpen": bool(session.get("diplomacyOpen", False)),
-            "consecutivePasses": int(session.get("consecutivePasses", 0) or 0),
+            "diplomacyOpen": False,
+            "consecutivePasses": 0,
             "barriers": {},
         }
-        if session.get("diplomacyDeadline") is not None:
-            rt["diplomacyDeadline"] = session["diplomacyDeadline"]
-        if session.get("diplomacyDurationSec") is not None:
-            rt["diplomacyDurationSec"] = session["diplomacyDurationSec"]
-        if isinstance(session.get("activePoll"), dict):
-            b = _legacy_barrier_from_poll(session["activePoll"])
-            rt["barriers"][b["owner"]] = b
-        if isinstance(session.get("activeReact"), dict):
-            b = _legacy_barrier_from_react(session["activeReact"])
-            rt["barriers"][b["owner"]] = b
 
     rt["diplomacyOpen"] = bool(rt.get("diplomacyOpen", False))
     rt["consecutivePasses"] = int(rt.get("consecutivePasses", 0) or 0)
