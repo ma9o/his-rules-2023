@@ -11,10 +11,13 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from his_cli.domain import card_meta_index, load_tables_json, plan_electorate_deploy
 from his_cli.infra import (
+    DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
     diplomacy_remaining_seconds,
     find_live_barrier_by_kind,
+    format_baton_recap,
     format_duration,
+    get_recent_baton_history,
     http_get_json,
     http_post_json,
     load_session,
@@ -212,6 +215,11 @@ def format_runtime_status_lines(
         rem_r = float(react.get("expiresAt") or 0) - cur_now
         exp_str = f" | expires in {format_duration(rem_r)}" if rem_r > 0 else ""
         lines.append(f"Active react:   {label} (owner={owner}) | board_targets={board_targets}{exp_str}")
+
+    recent_baton = get_recent_baton_history(rt, limit=DEFAULT_BATON_RECAP_LIMIT)
+    if recent_baton:
+        lines.append(f"Recent baton ({len(recent_baton)}):")
+        lines.extend(format_baton_recap(recent_baton, current_phase=phase, inline=False).splitlines())
 
     return lines
 

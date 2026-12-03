@@ -3070,5 +3070,329 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertLess(os.path.getsize(agents_path), 20000)
 
 
+class TestBatonSummaryAccumulation(unittest.TestCase):
+    """Tests for rolling 5-impulse baton summary accumulation across next, chat_watcher, send, sitrep, and phase transitions."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.bridge.hand_counts = {
+            "Ottoman": 4,
+            "Hapsburgs": 5,
+            "England": 4,
+            "France": 4,
+            "Papacy": 4,
+            "Protestant": 4,
+        }
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "savesDir": "saves",
+            "memoryDir": os.path.join(self.tmpdir.name, "memories"),
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {
+                "GM": "%1",
+                "Ottoman": "%2",
+                "England": "%3",
+                "France": "%4",
+                "Papacy": "%5",
+                "Protestant": "%6",
+            },
+            "harnesses": {
+                "GM": "agy",
+                "Ottoman": "agy",
+                "England": "agy",
+                "France": "agy",
+                "Papacy": "agy",
+                "Protestant": "agy",
+            },
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        bridge_common.save_runtime_atomic(
+            self.cfg_path,
+            {
+                "diplomacyOpen": False,
+                "phase": "action",
+                "consecutivePasses": 0,
+                "impulsePassers": [],
+                "batonHistory": [],
+                "watchRules": {},
+                "barriers": {},
+            },
+        )
+        self.cfg = chat_watcher.WatcherConfig(
+            url=self.bridge.url,
+            panes=dict(self.session["panes"]),
+            human_power="Hapsburgs",
+        )
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_rolling_five_impulse_window_auto_skips_and_cleaning(self):
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        # Seed Ottoman impulse ledger to verify empty-summary fallback
+        bridge_common.record_impulse_card(rt, "Ottoman", "#40 Janissaries", 4)
+        bridge_common.record_impulse_cp(rt, "Ottoman", 3)
+
+        r1 = bridge_common.advance_baton(
+            rt, from_power="Ottoman", phase="action", passed=False, human_power="Hapsburgs", now=10.0
+        )
+        self.assertEqual(r1["summary"], "Played #40 Janissaries (3/4 CP)")
+        self.assertEqual([e["power"] for e in r1["recentHistory"]], ["Ottoman"])
+
+        # Duplicate trailing cue tail and redundant power prefix stripped cleanly
+        r2 = bridge_common.advance_baton(
+            rt,
+            from_power="Hapsburgs",
+            phase="action",
+            passed=False,
+            human_power="Hapsburgs",
+            summary="Hapsburgs: Played #95 Sack of Rome (5 CP): Charles -> Modena. Your impulse! Your impulse!",
+            now=20.0,
+        )
+        self.assertEqual(r2["summary"], "Played #95 Sack of Rome (5 CP): Charles -> Modena.")
+        self.assertEqual([e["power"] for e in r2["recentHistory"]], ["Ottoman", "Hapsburgs"])
+
+        # England acts, France has 0 cards -> auto-skipped and recorded as PASS (0 cards)
+        counts = {"Ottoman": 3, "Hapsburgs": 4, "England": 2, "France": 0, "Papacy": 2, "Protestant": 2}
+        r3 = bridge_common.advance_baton(
+            rt,
+            from_power="England",
+            phase="action",
+            passed=False,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            summary="Played #97 Scots Raid (2 CP): Henry -> Boulogne",
+            now=30.0,
+        )
+        self.assertEqual(r3["nextPower"], "Papacy")
+        self.assertEqual(r3["skipped"], ["France"])
+        self.assertEqual([e["power"] for e in r3["recentHistory"]], ["Ottoman", "Hapsburgs", "England", "France"])
+        self.assertEqual(r3["recentHistory"][-1]["summary"], "PASS (0 cards)")
+        self.assertTrue(r3["recentHistory"][-1]["autoSkipped"])
+
+        # Papacy acts -> Protestant sees 5 impulses (Ottoman, Hapsburgs, England, France(skip), Papacy)
+        r4 = bridge_common.advance_baton(
+            rt,
+            from_power="Papacy",
+            phase="action",
+            passed=False,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            summary="Played #3 St. Peter's (+3 CP)",
+            now=40.0,
+        )
+        self.assertEqual([e["power"] for e in r4["recentHistory"]], ["Ottoman", "Hapsburgs", "England", "France", "Papacy"])
+
+        # Protestant acts -> Ottoman wakes up and sees strictly AFTER Ottoman's own last turn (5 impulses: Haps..Prot)
+        r5 = bridge_common.advance_baton(
+            rt,
+            from_power="Protestant",
+            phase="action",
+            passed=False,
+            human_power="Hapsburgs",
+            hand_counts=counts,
+            summary="Played #7 Here I Stand: reformed 3 spaces",
+            now=50.0,
+        )
+        self.assertEqual(r5["nextPower"], "Ottoman")
+        self.assertEqual(
+            [e["power"] for e in r5["recentHistory"]],
+            ["Hapsburgs", "England", "France", "Papacy", "Protestant"],
+        )
+
+        # If auto-skipped France later wakes up, its own autoSkipped entry must NOT truncate prior context
+        france_view = bridge_common.get_recent_baton_history(rt, for_power="France", limit=5)
+        self.assertEqual([e["power"] for e in france_view], ["Hapsburgs", "England", "France", "Papacy", "Protestant"])
+
+    def test_cross_phase_continuity_and_phase_boundary_clearing(self):
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        # Spring Deployment: Ottoman -> Hapsburgs -> England -> France -> Papacy (phase ends)
+        for p, s in (
+            ("Ottoman", "Suleiman -> Belgrade"),
+            ("Hapsburgs", "Alva -> Barcelona"),
+            ("England", "Henry -> Calais"),
+            ("France", "1m -> Rouen"),
+            ("Papacy", "No spring moves"),
+        ):
+            res = bridge_common.advance_baton(
+                rt, from_power=p, phase="spring", passed=False, human_power="Hapsburgs", summary=s
+            )
+        self.assertTrue(res["phaseEnded"])
+        self.assertEqual(len(res["recentHistory"]), 5)
+
+        # Ottoman starting Action Phase sees the 4 Spring Deployments after Ottoman's own Spring Deployment!
+        ott_view = bridge_common.get_recent_baton_history(rt, for_power="Ottoman", limit=5)
+        self.assertEqual([e["power"] for e in ott_view], ["Hapsburgs", "England", "France", "Papacy"])
+        recap_txt = bridge_common.format_baton_recap(ott_view, current_phase="action")
+        self.assertIn("[1] Hapsburgs (spring): Alva -> Barcelona", recap_txt)
+        self.assertIn("[4] Papacy (spring): No spring moves", recap_txt)
+
+        # Phase boundaries clear batonHistory cleanly
+        bridge_common.transition_runtime_phase(rt, "diplomacy")
+        self.assertEqual(rt["batonHistory"], [])
+
+        bridge_common.record_baton_entry(rt, power="France", phase="action", summary="Test")
+        bridge_common.transition_runtime_phase(rt, "winter")
+        self.assertEqual(rt["batonHistory"], [])
+
+        # Diet of Worms inside Action Phase does NOT wipe batonHistory
+        bridge_common.record_baton_entry(rt, power="France", phase="action", summary="Before Diet")
+        bridge_common.transition_runtime_phase(rt, "diet_of_worms")
+        self.assertEqual(len(rt["batonHistory"]), 1)
+
+    def test_next_chat_watcher_human_done_gm_send_and_sitrep(self):
+        delivered_gm = []
+
+        def fake_deliver(items, **kwargs):
+            delivered_gm.extend(items)
+            return []
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=fake_deliver):
+            # 1. Ottoman -> Human (1 impulse: crisp single-line GM handoff)
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "next", "Played #1 Ottoman: Suleiman -> Buda"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("Handed back to GM for Hapsburgs", out)
+            self.assertIn("Played #1 Ottoman: Suleiman -> Buda", delivered_gm[-1][2])
+
+            # 2. Human types bare `/done` in VASSAL chat -> auto-summarizes recent VASSAL engine lines!
+            targets, formatted = chat_watcher.route_chat(
+                101,
+                "Hapsburgs",
+                "/done",
+                self.cfg,
+                recent_engine_lines=[
+                    "- Game Saved",
+                    "* Hapsburgs plays #95 Sack of Rome (5 CP)",
+                    "* Charles V moves Innsbruck -> Modena",
+                ],
+                config_path=self.cfg_path,
+            )
+            self.assertEqual(targets, [("GM", "test:1.1")])
+            self.assertIn("FAST-PASSED @England", formatted)
+            # The VASSAL chat message posted by fast-handoff stays single-impulse (no O(N^2) bloat!)
+            chat_posts = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
+            eng_chat = chat_posts[-1]
+            self.assertTrue(eng_chat.startswith("@England "))
+            self.assertIn("Charles V moves Innsbruck -> Modena", eng_chat)
+            self.assertNotIn("Suleiman -> Buda", eng_chat)
+
+            # 3. chat_watcher routes that `@England` baton chat -> enriches tmux payload with BOTH Ottoman + Hapsburgs!
+            eng_targets, eng_payload = chat_watcher.route_chat(
+                102, "Hapsburgs", eng_chat, self.cfg, config_path=self.cfg_path
+            )
+            self.assertEqual(eng_targets, [("England", "test:2.2")])
+            self.assertIn("Recent impulses (2):", eng_payload)
+            self.assertIn("[1] Ottoman: Played #1 Ottoman: Suleiman -> Buda", eng_payload)
+            self.assertIn("[2] Hapsburgs: Hapsburgs plays #95 Sack of Rome (5 CP); Charles V moves Innsbruck -> Modena", eng_payload)
+
+            # Ordinary non-baton chat to @England does NOT get recap attached
+            _, plain_payload = chat_watcher.route_chat(
+                103, "France", "@England Nice move in Boulogne!", self.cfg, config_path=self.cfg_path
+            )
+            self.assertNotIn("Recent impulses", plain_payload)
+            self.assertNotIn("Prior impulses", plain_payload)
+
+            # 4. England -> France -> Papacy -> Protestant -> Ottoman -> Human (full 5-impulse chain!)
+            for pwr, msg in (
+                ("England", "Played #97 Scots Raid: Henry -> Boulogne"),
+                ("France", "Played #41: built 2 mercs in Paris"),
+                ("Papacy", "Played #3: St. Peter's +3 CP"),
+                ("Protestant", "Played #7: reformed 3 spaces"),
+            ):
+                rc_n, out_n, err_n = _run_his(["--config", self.cfg_path, "next", msg], {"HIS_ROLE": pwr})
+                self.assertEqual(rc_n, 0, err_n)
+                self.assertIn("recap:", out_n)
+
+            # Last VASSAL chat was Protestant -> @Ottoman; verify chat_watcher gives Ottoman all 5 preceding impulses!
+            ott_chat = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"][-1]
+            self.assertTrue(ott_chat.startswith("@Ottoman "))
+            self.assertNotIn("Boulogne", ott_chat)  # VASSAL chat stays lean
+            ott_targets, ott_payload = chat_watcher.route_chat(
+                110, "Protestant", ott_chat, self.cfg, config_path=self.cfg_path
+            )
+            self.assertEqual(ott_targets, [("Ottoman", "test:2.1")])
+            self.assertIn("Recent impulses (5):", ott_payload)
+            self.assertIn("[1] Hapsburgs:", ott_payload)
+            self.assertIn("[2] England: Played #97 Scots Raid: Henry -> Boulogne", ott_payload)
+            self.assertIn("[3] France: Played #41: built 2 mercs in Paris", ott_payload)
+            self.assertIn("[4] Papacy: Played #3: St. Peter's +3 CP", ott_payload)
+            self.assertIn("[5] Protestant: Played #7: reformed 3 spaces", ott_payload)
+            self.assertNotIn("Suleiman -> Buda", ott_payload)  # Ottoman's own earlier turn excluded
+
+            # 5. Ottoman sits down and runs `./his sitrep` -> sees Recent Impulses (5) in text & JSON
+            rc_s, out_s, err_s = _run_his(["--config", self.cfg_path, "sitrep"], {"HIS_ROLE": "Ottoman"})
+            self.assertEqual(rc_s, 0, err_s)
+            self.assertIn("=== Recent Impulses (5) ===", out_s)
+            self.assertIn("[5] Protestant: Played #7: reformed 3 spaces", out_s)
+
+            rc_sj, out_sj, err_sj = _run_his(["--config", self.cfg_path, "sitrep", "--json"], {"HIS_ROLE": "Ottoman"})
+            self.assertEqual(rc_sj, 0, err_sj)
+            sj = json.loads(out_sj)
+            self.assertEqual(len(sj["recentImpulses"]), 5)
+
+            # 6. Ottoman -> Human hands off to GM with all 5 impulses in `[DONE]`
+            rc_o2, _, err_o2 = _run_his(
+                ["--config", self.cfg_path, "next", "Played #42: besieged Vienna"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+            self.assertEqual(rc_o2, 0, err_o2)
+            gm_handoff = delivered_gm[-1][2]
+            self.assertIn("Next: Hapsburgs (Human)", gm_handoff)
+            self.assertIn("Recent impulses (5):", gm_handoff)
+            self.assertIn("[1] England:", gm_handoff)
+            self.assertIn("[5] Ottoman: Played #42: besieged Vienna", gm_handoff)
+
+            # 7. GM manually cues England via `./his send` (Human didn't use `/done`) ->
+            #    England receives prior impulses AND Human's summary is recorded for France!
+            rc_g, _, err_g = _run_his(
+                [
+                    "--config", self.cfg_path, "send", "--to", "England",
+                    "Hapsburgs played #15 (4 CP): relieved Vienna. Your impulse!",
+                ],
+                {"HIS_ROLE": "GM"},
+            )
+            self.assertEqual(rc_g, 0, err_g)
+            eng_gm_cue = delivered_gm[-1][2]
+            self.assertIn("Hapsburgs played #15 (4 CP): relieved Vienna.", eng_gm_cue)
+            self.assertIn("Prior impulses (4):", eng_gm_cue)
+            self.assertIn("[1] France:", eng_gm_cue)
+            self.assertIn("[4] Ottoman: Played #42: besieged Vienna", eng_gm_cue)
+
+            # Verify Hapsburgs' turn was recorded into batonHistory so France gets it too!
+            rt_after_gm = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(rt_after_gm["batonHistory"][-1]["power"], "Hapsburgs")
+            self.assertIn("relieved Vienna", rt_after_gm["batonHistory"][-1]["summary"])
+
+            # Mid-impulse GM resume ("Finish your impulse!") must NOT reset impulse or attach prior impulses
+            bridge_common.record_impulse_card(rt_after_gm, "England", "Henry VIII", 5)
+            bridge_common.record_impulse_cp(rt_after_gm, "England", 2)
+            bridge_common.set_active_power(rt_after_gm, None)
+            bridge_common.save_runtime_atomic(self.cfg_path, rt_after_gm)
+            rc_res, _, err_res = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "England", "Hapsburgs retreats to Milan. Finish your impulse!"],
+                {"HIS_ROLE": "GM"},
+            )
+            self.assertEqual(rc_res, 0, err_res)
+            self.assertNotIn("Prior impulses", delivered_gm[-1][2])
+            rt_resumed = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(rt_resumed["activePower"], "England")
+            self.assertEqual(rt_resumed["impulse"]["cpSpent"], 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

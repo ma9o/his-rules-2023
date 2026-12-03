@@ -110,6 +110,22 @@ CANONICAL_POWERS: Dict[str, str] = {
 
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
+DEFAULT_BATON_RECAP_LIMIT = 5
+MAX_BATON_HISTORY_ENTRIES = 18
+MAX_BATON_SUMMARY_CHARS = 480
+BATON_HISTORY_CLEAR_PHASES: Set[str] = {
+    "card_draw",
+    "diplomacy",
+    "winter",
+    "newworld",
+    "end_of_turn",
+}
+BATON_CUE_TAIL_RE = re.compile(
+    r"(?:\s*(?:Your\s+(?:impulse|Spring\s+Deployment|Declarations?\s+of\s+War)|It'?s\s+your\s+turn)[.!?]*)+$",
+    re.IGNORECASE,
+)
+LEADING_AT_MENTION_RE = re.compile(r"^(?:@[A-Za-z][A-Za-z0-9_-]*[\s,;:/-]+)+")
+
 
 def repo_root() -> str:
     """Return the repository root directory above `vassal-bridge/his_cli/infra/`."""
@@ -428,6 +444,24 @@ def load_runtime(session_path: str, session: dict) -> dict:
     rt.setdefault("phase", "action")
     rt.setdefault("activePower", None)
     rt.setdefault("activeSince", None)
+    raw_hist = rt.get("batonHistory")
+    clean_hist: List[dict] = []
+    if isinstance(raw_hist, list):
+        for item in raw_hist:
+            if not isinstance(item, dict):
+                continue
+            p_norm = normalize_role(str(item.get("power") or ""))
+            if not p_norm or p_norm not in MAJOR_POWERS:
+                continue
+            clean_hist.append({
+                "power": p_norm,
+                "phase": str(item.get("phase") or "action").strip().lower(),
+                "summary": sanitize_single_line(str(item.get("summary") or "")),
+                "passed": bool(item.get("passed", False)),
+                "autoSkipped": bool(item.get("autoSkipped", False)),
+                "ts": float(item.get("ts") or 0.0),
+            })
+    rt["batonHistory"] = clean_hist[-MAX_BATON_HISTORY_ENTRIES:]
     imp = rt.get("impulse")
     if not isinstance(imp, dict):
         imp = default_impulse_ledger()
@@ -460,6 +494,11 @@ def set_active_power(
         runtime["phase"] = phase
 
 
+def clear_baton_history(runtime: dict) -> None:
+    """Reset the rolling baton summary history."""
+    runtime["batonHistory"] = []
+
+
 def transition_runtime_phase(
     runtime: dict,
     phase: Optional[str] = None,
@@ -467,6 +506,7 @@ def transition_runtime_phase(
     clear_passes: bool = True,
     clear_impulse: bool = True,
     clear_active: bool = True,
+    clear_history: Optional[bool] = None,
 ) -> None:
     """Cleanly reset active baton / impulse / pass state across phase boundaries."""
     if phase:
@@ -478,6 +518,13 @@ def transition_runtime_phase(
         runtime["impulsePassers"] = []
     if clear_passes:
         runtime["consecutivePasses"] = 0
+    should_clear_hist = (
+        clear_history
+        if clear_history is not None
+        else (bool(phase) and str(phase).strip().lower() in BATON_HISTORY_CLEAR_PHASES)
+    )
+    if should_clear_hist:
+        clear_baton_history(runtime)
 
 
 def reset_impulse_ledger(runtime: dict, active_power: Optional[str] = None, now: Optional[float] = None) -> None:
@@ -536,6 +583,143 @@ def save_runtime_atomic(session_path: str, runtime: dict) -> None:
     atomic_write_json(runtime_path_for(session_path), runtime, prefix=".his-runtime.")
 
 
+def clean_baton_summary(
+    summary: Optional[str],
+    *,
+    power: Optional[str] = None,
+    phase: str = "action",
+    passed: bool = False,
+    impulse: Optional[dict] = None,
+    max_chars: int = MAX_BATON_SUMMARY_CHARS,
+) -> str:
+    """
+    Normalize a single-impulse baton summary: collapse whitespace, strip accidental
+    leading `@Power` / `<Power>:` prefixes and redundant trailing cue tails, fall back
+    to the active impulse ledger card/CP if empty, and cap length cleanly.
+    """
+    norm_phase = (phase or "action").strip().lower()
+    power_canon = normalize_role(power) if power else None
+    text = sanitize_single_line(summary or "")
+    text = LEADING_AT_MENTION_RE.sub("", text).strip()
+    text = BATON_CUE_TAIL_RE.sub("", text).strip()
+    text = re.sub(r"[\s—–-]+$", "", text).strip()
+    if power_canon:
+        text = re.sub(rf"^{re.escape(power_canon)}\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+
+    if not text:
+        if passed:
+            return "PASS"
+        if isinstance(impulse, dict) and impulse.get("card"):
+            imp_p = normalize_role(str(impulse.get("power") or ""))
+            if not power_canon or not imp_p or imp_p == power_canon:
+                card_s = sanitize_single_line(str(impulse["card"]))
+                spent = int(impulse.get("cpSpent") or 0)
+                budget = impulse.get("cpBudget")
+                if budget is not None:
+                    text = f"Played {card_s} ({spent}/{budget} CP)"
+                else:
+                    text = f"Played {card_s}"
+        if not text:
+            text = "impulse complete" if norm_phase == "action" else f"{norm_phase} complete"
+
+    if max_chars > 3 and len(text) > max_chars:
+        cut = text[: max_chars - 3]
+        if " " in cut and cut.rfind(" ") >= max_chars // 2:
+            cut = cut[: cut.rfind(" ")]
+        text = cut.rstrip(" ,;:-") + "..."
+    return text
+
+
+def record_baton_entry(
+    runtime: dict,
+    *,
+    power: str,
+    phase: str,
+    summary: Optional[str] = None,
+    passed: bool = False,
+    auto_skipped: bool = False,
+    impulse: Optional[dict] = None,
+    now: Optional[float] = None,
+) -> dict:
+    """Append a normalized impulse summary entry to `runtime['batonHistory']` (rolling window)."""
+    p_canon = normalize_role(power)
+    if not p_canon or p_canon not in MAJOR_POWERS:
+        raise ValueError(f"Unknown major power '{power}'")
+    norm_phase = (phase or "action").strip().lower()
+    cur_now = time.time() if now is None else float(now)
+    clean_sum = clean_baton_summary(
+        summary,
+        power=p_canon,
+        phase=norm_phase,
+        passed=bool(passed),
+        impulse=impulse,
+    )
+    entry = {
+        "power": p_canon,
+        "phase": norm_phase,
+        "summary": clean_sum,
+        "passed": bool(passed),
+        "autoSkipped": bool(auto_skipped),
+        "ts": cur_now,
+    }
+    hist = list(runtime.get("batonHistory") or [])
+    hist.append(entry)
+    runtime["batonHistory"] = hist[-MAX_BATON_HISTORY_ENTRIES:]
+    return entry
+
+
+def get_recent_baton_history(
+    runtime: dict,
+    *,
+    for_power: Optional[str] = None,
+    limit: int = DEFAULT_BATON_RECAP_LIMIT,
+    phase: Optional[str] = None,
+) -> List[dict]:
+    """
+    Return up to `limit` chronological baton summary entries.
+    When `for_power` is specified, slices strictly AFTER `for_power`'s most recent
+    non-auto-skipped entry so a power sees only the impulses since its last awake turn
+    (capped at `limit`, typically 5 — the other 5 major powers).
+    """
+    hist = [dict(e) for e in (runtime.get("batonHistory") or []) if isinstance(e, dict)]
+    if phase:
+        norm_p = phase.strip().lower()
+        hist = [e for e in hist if str(e.get("phase") or "action").strip().lower() == norm_p]
+    if for_power:
+        p_canon = normalize_role(for_power)
+        if p_canon and p_canon in MAJOR_POWERS:
+            last_own_idx: Optional[int] = None
+            for idx in range(len(hist) - 1, -1, -1):
+                if hist[idx].get("power") == p_canon and not hist[idx].get("autoSkipped"):
+                    last_own_idx = idx
+                    break
+            if last_own_idx is not None:
+                hist = hist[last_own_idx + 1 :]
+    if limit > 0 and len(hist) > limit:
+        hist = hist[-limit:]
+    return hist
+
+
+def format_baton_recap(
+    entries: List[dict],
+    *,
+    current_phase: Optional[str] = None,
+    inline: bool = True,
+) -> str:
+    """Format chronological baton history entries either as a single-line recap or multi-line block."""
+    if not entries:
+        return ""
+    cur_p = current_phase.strip().lower() if current_phase else None
+    parts: List[str] = []
+    for idx, e in enumerate(entries, start=1):
+        ep = str(e.get("phase") or "action").strip().lower()
+        phase_tag = f" ({ep})" if (cur_p and ep != cur_p) else ""
+        parts.append(f"[{idx}] {e.get('power', '?')}{phase_tag}: {e.get('summary', '')}")
+    if inline:
+        return " | ".join(parts)
+    return "\n".join(f"  {p}" for p in parts)
+
+
 def advance_baton(
     runtime: dict,
     *,
@@ -545,12 +729,14 @@ def advance_baton(
     human_power: Optional[str],
     hand_counts: Optional[Dict[str, int]] = None,
     skip_empty: bool = True,
+    summary: Optional[str] = None,
     now: Optional[float] = None,
 ) -> dict:
     """
     Advance the baton from `from_power` across `spring`, `dow`, or `action` phase.
-    Clears `impulsePassers` and the impulse ledger, tracks consecutive passes and
-    0-card non-human auto-skips in `action`, updates `runtime`, and returns the transition summary.
+    Records `from_power`'s summary (and any 0-card auto-skips) into the rolling
+    `batonHistory`, clears `impulsePassers` and the impulse ledger, tracks consecutive
+    passes, updates `runtime`, and returns the transition summary + accumulated recap.
     """
     norm_phase = (phase or "action").strip().lower()
     if norm_phase not in ("action", "spring", "dow"):
@@ -560,6 +746,19 @@ def advance_baton(
     if not from_canon or from_canon not in MAJOR_POWERS:
         raise ValueError(f"Unknown major power '{from_power}'")
     human_canon = normalize_role(human_power) if human_power else None
+    cur_now = time.time() if now is None else float(now)
+
+    prev_impulse = dict(runtime.get("impulse") or {})
+    recorded = record_baton_entry(
+        runtime,
+        power=from_canon,
+        phase=norm_phase,
+        summary=summary,
+        passed=bool(passed),
+        auto_skipped=False,
+        impulse=prev_impulse,
+        now=cur_now,
+    )
 
     runtime["impulsePassers"] = []
     runtime["phase"] = norm_phase
@@ -599,13 +798,34 @@ def advance_baton(
                 break
         runtime["consecutivePasses"] = 0 if phase_ended else consec_passes
 
-    set_active_power(runtime, None if phase_ended else next_power, phase=norm_phase, now=now)
+    for cand in skipped:
+        record_baton_entry(
+            runtime,
+            power=cand,
+            phase=norm_phase,
+            summary="PASS (0 cards)",
+            passed=True,
+            auto_skipped=True,
+            now=cur_now,
+        )
+
+    set_active_power(runtime, None if phase_ended else next_power, phase=norm_phase, now=cur_now)
+    if phase_ended:
+        recent_history = get_recent_baton_history(runtime, phase=norm_phase, limit=6)
+    else:
+        recent_history = get_recent_baton_history(
+            runtime,
+            for_power=next_power,
+            limit=DEFAULT_BATON_RECAP_LIMIT,
+        )
     return {
         "phase": norm_phase,
         "nextPower": next_power,
         "phaseEnded": phase_ended,
         "skipped": skipped,
         "consecutivePasses": consec_passes,
+        "summary": recorded["summary"],
+        "recentHistory": recent_history,
     }
 
 
