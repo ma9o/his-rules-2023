@@ -73,6 +73,7 @@ public final class BridgeService {
   private final HisQuirkPatcher quirkPatcher = new HisQuirkPatcher();
   private final DialogController dialogController = new DialogController();
   private final ScreenshotRenderer screenshotRenderer = new ScreenshotRenderer();
+  private final StackSorter stackSorter = new StackSorter();
 
   private final ChatLogMonitor logMonitor;
   private final int port;
@@ -188,6 +189,8 @@ public final class BridgeService {
           return MiniHttpServer.Response.ok(runOnEdt(() -> dialogController.respondToDialog(body)));
         case "/api/batch":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> executeBatch(body)));
+        case "/api/map/sort-stacks":
+          return MiniHttpServer.Response.ok(executeWithLogs(() -> sortStacks(body)));
         case "/api/bridge/reload":
           return MiniHttpServer.Response.ok(reloadBridge(body));
         default:
@@ -1638,6 +1641,28 @@ public final class BridgeService {
     return out;
   }
 
+  private Map<String, Object> sortStacks(Map<String, Object> body) {
+    String mapName = Json.str(body, "map");
+    if (PieceSerializer.isBlank(mapName)) mapName = "Map";
+    String actor = Json.str(body, "actor");
+    if (PieceSerializer.isBlank(actor)) actor = "GM";
+    String viewerParam = Json.str(body, "viewer");
+    if (PieceSerializer.isBlank(viewerParam)) {
+      viewerParam = DestinationResolver.resolveSideName(actor) != null ? actor : "public";
+    }
+    final String finalMapName = mapName;
+    final ViewerContext viewer = resolveViewer(viewerParam);
+
+    return withActorSide(actor, true, () -> {
+      VASSAL.build.module.Map targetMap = DestinationResolver.findMapRequired(finalMapName);
+      if (isHumanLockedPrivateMap(targetMap) || !canViewMap(targetMap, viewer)) {
+        throw new HttpException(403,
+            "Not authorized to sort stacks on private/locked map '" + targetMap.getMapName() + "'");
+      }
+      return stackSorter.sortStacks(targetMap, body);
+    });
+  }
+
   @SuppressWarnings("unchecked")
   private Map<String, Object> executeBatch(Map<String, Object> body) {
     Object rawActions = body.get("actions");
@@ -1683,6 +1708,8 @@ public final class BridgeService {
         case "turn": r = handleTurn(step); break;
         case "property": r = setGlobalProperty(step); break;
         case "chat": r = postChat(step); break;
+        case "sort_stacks":
+        case "sortstacks": r = sortStacks(step); break;
         default:
           throw new HttpException(400, "Unknown batch op '" + op + "' at index " + i);
       }
