@@ -376,24 +376,49 @@ public final class DestinationResolver {
       targetMap = findMapRequired("Map");
     }
 
+    String zoneName = Json.str(spec, "zone");
     String regionName = Json.str(spec, "region");
     if (PieceSerializer.isBlank(regionName)) regionName = Json.str(spec, "location");
     if (!PieceSerializer.isBlank(regionName)) {
-      // Exact VASSAL Region lookup first
+      String normRegion = PieceSerializer.normalizeKey(regionName);
+      List<RegionInfo> regions = null;
+      // When both zone and region/location are provided, filter by normalized zone first
+      // so identically named regions in different zones (e.g. Power Cards tracks) disambiguate.
+      if (!PieceSerializer.isBlank(zoneName)) {
+        String normZone = PieceSerializer.normalizeKey(zoneName);
+        regions = collectRegions(targetMap);
+        RegionInfo normZoneMatch = null;
+        for (RegionInfo ri : regions) {
+          if (ri.zone != null && PieceSerializer.normalizeKey(ri.zone).equals(normZone)) {
+            if (regionName.equals(ri.name)) {
+              return new Destination(targetMap, new Point(ri.x, ri.y), false, false);
+            }
+            if (normZoneMatch == null && PieceSerializer.normalizeKey(ri.name).equals(normRegion)) {
+              normZoneMatch = ri;
+            }
+          }
+        }
+        if (normZoneMatch != null) {
+          return new Destination(targetMap, new Point(normZoneMatch.x, normZoneMatch.y), false, false);
+        }
+      }
+      // Exact VASSAL Region lookup
       Region exact = targetMap.findRegion(regionName);
       if (exact != null) {
         return new Destination(targetMap, new Point(exact.getOrigin()), false, false);
       }
       // Normalized (case + diacritic insensitive) lookup
-      String norm = PieceSerializer.normalizeKey(regionName);
-      for (RegionInfo ri : collectRegions(targetMap)) {
-        if (PieceSerializer.normalizeKey(ri.name).equals(norm)) {
+      if (regions == null) {
+        regions = collectRegions(targetMap);
+      }
+      for (RegionInfo ri : regions) {
+        if (PieceSerializer.normalizeKey(ri.name).equals(normRegion)) {
           return new Destination(targetMap, new Point(ri.x, ri.y), false, false);
         }
       }
       // Fall back to Zone match on the same map (e.g., sea zones — do NOT snap to land!)
       for (ZoneInfo zi : collectZones(targetMap)) {
-        if (PieceSerializer.normalizeKey(zi.name).equals(norm)) {
+        if (PieceSerializer.normalizeKey(zi.name).equals(normRegion)) {
           return new Destination(targetMap, new Point(zi.cx, zi.cy), false, true);
         }
       }
@@ -401,7 +426,6 @@ public final class DestinationResolver {
           "No region or zone matching '" + regionName + "' on map '" + targetMap.getMapName() + "'");
     }
 
-    String zoneName = Json.str(spec, "zone");
     if (!PieceSerializer.isBlank(zoneName)) {
       String norm = PieceSerializer.normalizeKey(zoneName);
       for (ZoneInfo zi : collectZones(targetMap)) {

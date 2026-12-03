@@ -100,6 +100,13 @@ class DiplomacyState:
         c2 = normalize_power(p2) or p2
         return c2 in self.allies_of(c1)
 
+    def are_at_war(self, p1: Optional[str], p2: Optional[str]) -> bool:
+        if not p1 or not p2:
+            return False
+        c1 = normalize_power(p1) or p1
+        c2 = normalize_power(p2) or p2
+        return c2 in self.enemies_of(c1)
+
     def enemies_of(self, power: str) -> Set[str]:
         p = normalize_power(power) or power
         cached = self._enemies_cache.get(p)

@@ -15,11 +15,26 @@ if _SCRIPT_DIR not in sys.path:
 
 import board
 import his_cli.domain as domain
-from his_cli.domain.combat import _collect_side_forces, compute_assault, compute_field_battle, compute_piracy_info
+from his_cli.domain.combat import (
+    _collect_side_forces,
+    _gather_naval_location,
+    _legal_naval_retreats,
+    _summarize_naval_forces,
+    compute_assault,
+    compute_field_battle,
+    compute_naval_battle,
+    compute_naval_casualties,
+    compute_piracy_info,
+)
 from his_cli.domain.data import (
     LAND_UNIT_KINDS,
+    MAX_BOARD_SNAP_DIST_PX,
+    NAVAL_LEADERS,
     NAVAL_UNIT_KINDS,
     POOL_RETURN_COORDS,
+    _is_naval_or_naval_leader,
+    _naval_piece_owner,
+    _nearest_sea_zone,
     card_meta_index,
     decode_spaces,
     infer_piece_owner,
@@ -27,6 +42,7 @@ from his_cli.domain.data import (
     load_cards_json,
     load_map_json,
     load_tables_json,
+    sea_zone_move_payload,
     space_has_fortress,
     space_is_fortified,
 )
@@ -38,6 +54,7 @@ from his_cli.domain.movement import (
     plan_deploy,
     plan_intercept_or_avoid,
     plan_march,
+    plan_retreat,
     plan_sail,
     trace_friendly_path,
     trace_loc,
@@ -69,10 +86,19 @@ from his_cli.domain.validation import (
     UNIT_BUILD_COSTS,
     format_validation_lines,
     make_validation,
+    validate_activate_minor_posthoc,
     validate_build_posthoc,
+    validate_capture_key_posthoc,
     validate_cp_posthoc,
+    validate_debate_posthoc,
+    validate_diplo_mark_posthoc,
     validate_flip_posthoc,
     validate_move_posthoc,
+    validate_piracy_posthoc,
+    validate_play_posthoc,
+    validate_refo_posthoc,
+    validate_track_posthoc,
+    validate_unrest_posthoc,
 )
 
 
@@ -718,6 +744,137 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertEqual(ev_preg["bumpedFrom"], 4)
         self.assertEqual(ev_preg["resolvedSlot"], 6)
         self.assertEqual(ev_preg["command"], "6: Healthy Edward")
+
+    def test_wave3_naval_snap_combat_retreat_and_validators(self) -> None:
+        for sym in (
+            "NAVAL_LEADERS",
+            "_NAVAL_LEADERS_NORM",
+            "_naval_piece_owner",
+            "_is_naval_or_naval_leader",
+            "_nearest_sea_zone",
+            "sea_zone_move_payload",
+            "_gather_naval_location",
+            "_summarize_naval_forces",
+            "_legal_naval_retreats",
+            "compute_naval_casualties",
+            "compute_naval_battle",
+            "plan_retreat",
+            "validate_play_posthoc",
+            "validate_refo_posthoc",
+            "validate_debate_posthoc",
+            "validate_piracy_posthoc",
+            "validate_diplo_mark_posthoc",
+            "validate_activate_minor_posthoc",
+            "validate_track_posthoc",
+            "validate_capture_key_posthoc",
+            "validate_unrest_posthoc",
+        ):
+            self.assertIs(getattr(board, sym), getattr(domain, sym))
+
+        self.assertEqual(MAX_BOARD_SNAP_DIST_PX, 85.0)
+        self.assertIn("Barbarossa", NAVAL_LEADERS)
+        barb = _piece("ldr_barb", name="Barbarossa", basic="Barbarossa", zone="Gulf of Lyon", loc="Gulf of Lyon")
+        tt_naval = _piece("tt_nav", name="1 French Squadron", basic="French Squadron", loc="Marseille", x=3850, y=3000, props={"ShipType": "French Squadron"})
+        self.assertTrue(_is_naval_or_naval_leader(barb))
+        self.assertTrue(_is_naval_or_naval_leader(_piece("flag_nav", name="Flagship", props={"Naval": "1"})))
+        self.assertEqual(sea_zone_move_payload("Gulf of Lyon", self.map_json), {"map": "Map", "x": 2550, "y": 2120, "snap": False})
+        self.assertEqual(_naval_piece_owner(tt_naval), "France")
+
+        # Sea-zone/port snap collision recovery & Turn Track exclusion
+        mars = self.map_json["spaces"]["Marseille"]
+        gen = self.map_json["spaces"]["Genoa"]
+        live_snap = {
+            "pieces": [
+                _piece("war_oh", name="At War", basic="At War", zone="MajorPowerDiplomacy", loc="Ottomans and Hapsburgs"),
+                _piece("ally_hg", name="Allied", basic="Allied", zone="Diplomatic Status", loc="Hapsburgs and Genoa"),
+                # Explicit sea zone overrides stale loc="Marseille"
+                _piece("ott_sq1", name="1 Ottoman Squadron", basic="Ottoman Squadron", zone="Gulf of Lyon", loc="Marseille", x=2550, y=2120, props={"ShipType": "Ottoman Squadron"}),
+                # Naval piece drifted far (>85px) from Marseille into open Gulf of Lyon coordinates -> snapped to sea zone
+                _piece("ott_cor1", name="1 Ottoman Corsair", basic="Ottoman Corsair", zone="", loc="Marseille", x=2550, y=2120, props={"ShipType": "Ottoman Corsair"}),
+                barb,
+                # Turn track piece ignored completely
+                tt_naval,
+                # Hapsburg + Genoese allied defenders in Gulf of Lyon & Hapsburg squadron in Tyrrhenian Sea
+                _piece("hap_sq1", name="1 Hapsburg Squadron", basic="Hapsburg Squadron", zone="Gulf of Lyon", loc="Gulf of Lyon", x=2550, y=2120, props={"ShipType": "Hapsburg Squadron"}),
+                _piece("gen_sq1", name="1 Genoese Squadron", basic="Genoese Squadron", zone="Gulf of Lyon", loc="Gulf of Lyon", x=2550, y=2120, props={"ShipType": "Genoese Squadron"}),
+                _piece("ldr_doria", name="Andrea Doria", basic="Andrea Doria", zone="Gulf of Lyon", loc="Gulf of Lyon", x=2550, y=2120),
+                # Marseille defender port squadron stays in port when coords are near Marseille
+                _piece("fr_sq_mars", name="1 French Squadron", basic="French Squadron", zone="", loc="Marseille", x=mars["x"], y=mars["y"], props={"ShipType": "French Squadron"}),
+                _piece("key_gen", name="Hapsburg Key", basic="Hapsburg Key", loc="Genoa", x=gen["x"], y=gen["y"], props={"Power": "Hapsburg"}),
+            ]
+        }
+        decoded, sea_pieces = decode_spaces(live_snap, self.map_json)
+        diplo = DiplomacyState.from_map(live_snap)
+        self.assertTrue(diplo.are_at_war("Ottoman", "Hapsburgs"))
+        self.assertEqual(len(sea_pieces["Gulf of Lyon"]), 6)
+        self.assertEqual(len(decoded["Marseille"]["navalUnits"]), 1)
+        self.assertEqual(_nearest_sea_zone(2550, 2120, self.map_json["seaZones"]), "Gulf of Lyon")
+
+        # Naval casualties (Rule 16.2 Step 8)
+        cas_win = compute_naval_casualties(2, 1, 3, is_loser=False)
+        self.assertEqual((cas_win["squadronsLost"], cas_win["corsairsLost"]), (1, 1))
+        cas_lose = compute_naval_casualties(2, 0, 3, is_loser=True)
+        self.assertEqual(cas_lose["squadronsLost"], 2)  # 2 hits -> 1 sq, odd loser hit -> +1 sq
+
+        # Naval combat (Rule 16.2): Ottoman (1 sq + 1 cor + Barbarossa B2) vs Hapsburgs + Genoese ally + Doria B2
+        nb = compute_naval_battle(live_snap, self.map_json, "Gulf of Lyon", "Ottoman")
+        self.assertEqual(nb["primaryDefender"], "Hapsburgs")
+        self.assertEqual(nb["attDice"], 2 + 1 + 2)
+        self.assertEqual(nb["defDice"], 4 + 2)
+        self.assertEqual(sorted(nb["defPowers"]), ["Genoa", "Hapsburgs"])
+
+        # Open-water sea payload in plan_sail & naval plan_intercept_or_avoid + plan_retreat
+        sail_sea = plan_sail(live_snap, self.map_json, "France", "Marseille", "Gulf of Lyon", count=1)
+        self.assertEqual(sail_sea["actions"][0]["x"], 2550)
+        self.assertEqual(sail_sea["actions"][0]["snap"], False)
+
+        # Naval avoid from Gulf of Lyon to Genoa (friendly Hapsburg port) vs Tyrrhenian Sea
+        nav_av = plan_intercept_or_avoid(live_snap, [], self.map_json, "Hapsburgs", "Gulf of Lyon", "Tyrrhenian Sea", mode="avoid", mod=1)
+        self.assertEqual(nav_av["modeKind"], "naval")
+        self.assertTrue(nav_av["validation"]["ok"])
+        self.assertEqual(nav_av["needed2d6"], 9 - 2 - 1)
+
+        # Naval retreat validation (Atlantic Ocean block for Genoese/Doria; sea->port legal)
+        nav_ret_ok = plan_retreat(live_snap, [], self.map_json, "Hapsburgs", "Gulf of Lyon", "Tyrrhenian Sea")
+        self.assertEqual(nav_ret_ok["mode"], "naval")
+        self.assertTrue(nav_ret_ok["validation"]["ok"])
+
+        # Land retreat validation (non-adjacent/unrest/attacker origin + legal space)
+        paris = self.map_json["spaces"]["Paris"]
+        dijon = self.map_json["spaces"]["Dijon"]
+        orleans = self.map_json["spaces"]["Orléans"]
+        live_land_ret = {
+            "pieces": [
+                _piece("hex_par", name="N", loc="Paris", x=paris["x"], y=paris["y"], props={"Status": "4"}),
+                _piece("hex_dij", name="N", loc="Dijon", x=dijon["x"], y=dijon["y"], props={"Status": "4"}),
+                _piece("hex_orl", name="N", loc="Orléans", x=orleans["x"], y=orleans["y"], props={"Status": "4"}),
+                _piece("fr_2", name="2 French regular", basic="French 2", loc="Dijon", x=dijon["x"], y=dijon["y"]),
+            ]
+        }
+        land_ret_bad = plan_retreat(live_land_ret, [], self.map_json, "France", "Dijon", "Paris", attacker_origin="Paris")
+        self.assertFalse(land_ret_bad["validation"]["ok"])
+        land_ret_ok = plan_retreat(live_land_ret, [], self.map_json, "France", "Dijon", "Orléans", attacker_origin="Paris")
+        self.assertTrue(land_ret_ok["validation"]["ok"])
+
+        # Post-hoc validators (all 9 new Wave 3 validators)
+        self.assertFalse(validate_play_posthoc("France", {"title": "Wartburg", "category": "Mandatory", "cp": 4}, "cp", [])["ok"])
+        self.assertFalse(validate_refo_posthoc({"eligible": False, "space": "Rome"}, "Protestant", "Rome")["ok"])
+        self.assertFalse(validate_debate_posthoc("French", "Papacy", {"name": "Eck", "committed": True}, {"name": "Calvin"})["ok"])
+        self.assertFalse(validate_piracy_posthoc(live_snap, self.map_json, "North Sea", "England", {"seaZone": "North Sea", "corsairs": 0, "portControllers": []})["ok"])
+        self.assertFalse(validate_diplo_mark_posthoc(live_snap, "Papacy", "Ottoman", "ally")["ok"])
+        # Commit 5c96e44: inherited war when transferring minor ally Genoa from Hapsburgs -> France
+        live_act = {
+            "pieces": [
+                _piece("ally_hg", name="Allied", basic="Allied", zone="Diplomatic Status", loc="Hapsburgs and Genoa"),
+                _piece("war_fg", name="At War", basic="At War", zone="Diplomatic Status", loc="France and Genoa"),
+            ]
+        }
+        act_val = validate_activate_minor_posthoc(live_act, self.map_json, "Genoa", "France")
+        self.assertTrue(act_val["ok"])
+        self.assertTrue(any("ends inherited war" in n for n in act_val["notes"]))
+        self.assertTrue(validate_track_posthoc("stpeters-cp", 4, 5, "Papacy")["ok"])
+        self.assertFalse(validate_capture_key_posthoc(decoded, "Dijon", "France")["ok"])  # Dijon is not a key
+        self.assertTrue(validate_unrest_posthoc(decoded, "Marseille", "France", clear=True)["ok"])
 
 
 if __name__ == "__main__":

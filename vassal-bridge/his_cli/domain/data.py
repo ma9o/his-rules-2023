@@ -172,7 +172,9 @@ _LEADER_OWNERS_NORM: Dict[str, Optional[str]] = {
 
 NON_CHRISTIAN_SPACES: Set[str] = {"Algiers", "Tunis", "Oran", "Tripoli"}
 REFORMER_NAMES: Set[str] = {"Luther", "Zwingli", "Calvin", "Cranmer"}
-MAX_BOARD_SNAP_DIST_PX = 160.0
+NAVAL_LEADERS: Set[str] = {"Barbarossa", "Dragut", "Andrea Doria", "Doria"}
+_NAVAL_LEADERS_NORM: Set[str] = {norm_key(n) for n in NAVAL_LEADERS}
+MAX_BOARD_SNAP_DIST_PX = 85.0
 
 LAND_UNIT_RE = re.compile(
     r"^(?P<count>\d+)\s+(?P<owner>Ottoman|Hapsburg|English|French|Papal|Protestant|Scottish|Venetian|Genoese|Hungarian|Independent)\s+"
@@ -479,12 +481,78 @@ def is_schmalkaldic_active(
     return False
 
 
+def _naval_piece_owner(p: dict) -> Optional[str]:
+    """Infer canonical owning power of a naval unit piece."""
+    return infer_piece_owner(p)
+
+
+def _is_naval_or_naval_leader(p: dict) -> bool:
+    """Return True if piece `p` is a naval unit (squadron/corsair) or a naval leader."""
+    if is_naval_piece(p):
+        return True
+    props = p.get("properties") or {}
+    if str(props.get("Naval") or props.get("IsNaval") or "").strip().lower() in ("1", "true", "yes", "naval"):
+        return True
+    if is_leader_piece(p):
+        disp = piece_display_name(p)
+        bn_norm = norm_key(str(p.get("basicName") or ""))
+        disp_norm = norm_key(disp)
+        if bn_norm in _NAVAL_LEADERS_NORM or disp_norm in _NAVAL_LEADERS_NORM:
+            return True
+        lname, _ = _resolve_leader_owner(p, disp)
+        return norm_key(lname) in _NAVAL_LEADERS_NORM
+    return False
+
+
+def _nearest_sea_zone(
+    px: float,
+    py: float,
+    seas_meta: Dict[str, dict],
+    max_dist: float = 350.0,
+) -> Optional[str]:
+    """Return nearest sea zone within `max_dist` of its open-water coords or VASSAL zone center."""
+    best_sea: Optional[str] = None
+    best_dist = float("inf")
+    for sea_name, sz in seas_meta.items():
+        pts: List[Tuple[float, float]] = []
+        if sz.get("x") is not None and sz.get("y") is not None:
+            pts.append((float(sz["x"]), float(sz["y"])))
+        vc = sz.get("vassalCenter")
+        if isinstance(vc, (list, tuple)) and len(vc) == 2 and vc[0] is not None and vc[1] is not None:
+            pts.append((float(vc[0]), float(vc[1])))
+        for cx, cy in pts:
+            d = math.hypot(px - cx, py - cy)
+            if d < best_dist:
+                best_dist = d
+                best_sea = sea_name
+    if best_sea is not None and best_dist <= max_dist:
+        return best_sea
+    return None
+
+
+def sea_zone_move_payload(sea_name: str, map_json: dict) -> dict:
+    """Return open-water Map move payload (`x`, `y`, `snap: False`) for `sea_name`, falling back to `zone`."""
+    seas = (map_json or {}).get("seaZones") or {}
+    canon = sea_name
+    sz = seas.get(sea_name)
+    if sz is None:
+        _, sea_idx = build_space_lookup(map_json or {})
+        hit = sea_idx.get(norm_key(sea_name))
+        if hit and hit in seas:
+            canon = hit
+            sz = seas[hit]
+    if sz and sz.get("x") is not None and sz.get("y") is not None:
+        return {"map": "Map", "x": int(sz["x"]), "y": int(sz["y"]), "snap": False}
+    return {"map": "Map", "zone": canon}
+
+
 # ==================== Space Decoding ====================
 
 def decode_spaces(live_map: dict, map_json: dict) -> Tuple[Dict[str, dict], Dict[str, List[dict]]]:
     """
     Join live Map pieces with rules/map.json to build decoded per-space state
-    and per-seaZone pieces, filtering out off-board pieces snapped to Candia.
+    and per-seaZone pieces, filtering out off-board pieces snapped to Candia/Turn Track
+    and recovering naval units/leaders snapped onto adjacent ports while sitting in sea zones.
     """
     spaces_meta: Dict[str, dict] = map_json.get("spaces") or {}
     seas_meta: Dict[str, dict] = map_json.get("seaZones") or {}
@@ -501,6 +569,12 @@ def decode_spaces(live_map: dict, map_json: dict) -> Tuple[Dict[str, dict], Dict
         if p.get("deck"):
             continue
 
+        # Check explicit sea zone FIRST so fleets inside a sea zone never snap to a port
+        sea_by_zone = sea_idx.get(norm_key(zone))
+        if sea_by_zone:
+            sea_pieces[sea_by_zone].append(p)
+            continue
+
         sp_name = space_idx.get(norm_key(loc))
         if sp_name:
             meta = spaces_meta[sp_name]
@@ -512,11 +586,17 @@ def decode_spaces(live_map: dict, map_json: dict) -> Tuple[Dict[str, dict], Dict
             if not is_marker and px is not None and py is not None and mx is not None and my is not None:
                 dist = math.hypot(float(px) - float(mx), float(py) - float(my))
                 if dist > MAX_BOARD_SNAP_DIST_PX:
+                    # Exclude off-board Turn Track / Reformer holding strip (bottom-right x>=3800, y>=2955)
+                    in_turn_track_margin = float(px) >= 3800.0 and float(py) >= 2955.0
+                    if not in_turn_track_margin and _is_naval_or_naval_leader(p):
+                        near_sea = _nearest_sea_zone(float(px), float(py), seas_meta, max_dist=350.0)
+                        if near_sea:
+                            sea_pieces[near_sea].append(p)
                     continue
             space_pieces[sp_name].append(p)
             continue
 
-        sea_name = sea_idx.get(norm_key(zone)) or sea_idx.get(norm_key(loc))
+        sea_name = sea_idx.get(norm_key(loc))
         if sea_name:
             sea_pieces[sea_name].append(p)
 

@@ -2909,6 +2909,10 @@
       "vassalZone": "Atlantic Ocean",
       "x": 1150,
       "y": 2950,
+      "vassalCenter": [
+        1134,
+        2512
+      ],
       "adjacent": [
         "Bay of Biscay"
       ],
@@ -2926,6 +2930,10 @@
       "vassalZone": "Bay of Biscay",
       "x": 1450,
       "y": 1650,
+      "vassalCenter": [
+        1411,
+        1585
+      ],
       "adjacent": [
         "Atlantic Ocean",
         "Irish Sea",
@@ -2943,6 +2951,10 @@
       "vassalZone": "Irish Sea",
       "x": 1220,
       "y": 950,
+      "vassalCenter": [
+        1306,
+        673
+      ],
       "adjacent": [
         "Bay of Biscay",
         "English Channel",
@@ -2956,8 +2968,12 @@
     "English Channel": {
       "name": "English Channel",
       "vassalZone": "English Channel",
-      "x": 1620,
+      "x": 1700,
       "y": 1150,
+      "vassalCenter": [
+        1662,
+        1080
+      ],
       "adjacent": [
         "Bay of Biscay",
         "Irish Sea",
@@ -2977,6 +2993,10 @@
       "vassalZone": "North Sea",
       "x": 2250,
       "y": 350,
+      "vassalCenter": [
+        2187,
+        445
+      ],
       "adjacent": [
         "Irish Sea",
         "English Channel",
@@ -2999,6 +3019,10 @@
       "vassalZone": "Baltic Sea",
       "x": 3550,
       "y": 225,
+      "vassalCenter": [
+        3550,
+        225
+      ],
       "adjacent": [
         "North Sea"
       ],
@@ -3012,6 +3036,10 @@
       "vassalZone": "Gulf of Lyon",
       "x": 2550,
       "y": 2120,
+      "vassalCenter": [
+        2451,
+        2276
+      ],
       "adjacent": [
         "Barbary Coast",
         "Tyrrhenian Sea"
@@ -3032,6 +3060,10 @@
       "vassalZone": "Barbary Coast",
       "x": 2550,
       "y": 2580,
+      "vassalCenter": [
+        2470,
+        2615
+      ],
       "adjacent": [
         "Gulf of Lyon",
         "Tyrrhenian Sea",
@@ -3056,6 +3088,10 @@
       "vassalZone": "Tyrrhenian Sea",
       "x": 3180,
       "y": 2300,
+      "vassalCenter": [
+        3288,
+        2276
+      ],
       "adjacent": [
         "Gulf of Lyon",
         "Barbary Coast"
@@ -3076,8 +3112,12 @@
     "Adriatic Sea": {
       "name": "Adriatic Sea",
       "vassalZone": "Adriatic Sea",
-      "x": 3620,
-      "y": 1950,
+      "x": 3590,
+      "y": 1860,
+      "vassalCenter": [
+        3619,
+        1896
+      ],
       "adjacent": [
         "Ionian Sea"
       ],
@@ -3097,6 +3137,10 @@
       "vassalZone": "Ionian Sea",
       "x": 3880,
       "y": 2560,
+      "vassalCenter": [
+        3755,
+        2527
+      ],
       "adjacent": [
         "Barbary Coast",
         "Adriatic Sea",
@@ -3120,6 +3164,10 @@
       "vassalZone": "North African Coast",
       "x": 3880,
       "y": 2860,
+      "vassalCenter": [
+        3849,
+        2928
+      ],
       "adjacent": [
         "Barbary Coast",
         "Ionian Sea",
@@ -3138,6 +3186,10 @@
       "vassalZone": "Aegean Sea",
       "x": 4450,
       "y": 2280,
+      "vassalCenter": [
+        4532,
+        2446
+      ],
       "adjacent": [
         "Ionian Sea",
         "North African Coast"
@@ -3157,8 +3209,12 @@
     "Black Sea": {
       "name": "Black Sea",
       "vassalZone": "Black Sea",
-      "x": 4935,
-      "y": 1720,
+      "x": 4960,
+      "y": 1660,
+      "vassalCenter": [
+        4935,
+        1720
+      ],
       "adjacent": [],
       "ports": [
         "Istanbul",
