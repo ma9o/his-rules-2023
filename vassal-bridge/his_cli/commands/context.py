@@ -24,13 +24,17 @@ from his_cli.domain import (
 from his_cli.infra import (
     DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
+    RELIGION_PARALLEL_POWERS,
     diplomacy_remaining_seconds,
     find_live_barrier_by_kind,
     format_baton_recap,
     format_duration,
+    get_active_powers,
+    get_impulse_ledger,
     get_recent_baton_history,
     http_get_json,
     http_post_json,
+    is_power_active,
     load_runtime,
     load_session,
     norm_key,
@@ -43,6 +47,20 @@ from his_cli.infra import (
     sanitize_single_line,
     update_impulse_runtime,
 )
+
+NON_RELIGIOUS_PARALLEL_VERBS = {
+    "march",
+    "transport",
+    "sail",
+    "build",
+    "assault",
+    "piracy",
+    "capture-key",
+    "capture key",
+    "control unfortified space",
+    "foreign-war build",
+    "fight foreign war",
+}
 
 
 SubparserAdder = Callable[..., argparse.ArgumentParser]
@@ -167,6 +185,7 @@ def format_runtime_status_lines(
     active_power = rt.get("activePower")
     active_since = rt.get("activeSince")
     active_elapsed = (cur_now - float(active_since)) if active_since else None
+    par = rt.get("parallel") if isinstance(rt.get("parallel"), dict) else None
 
     imp = rt.get("impulse") or {}
     has_imp = bool(imp.get("card") or imp.get("cpSpent"))
@@ -179,13 +198,51 @@ def format_runtime_status_lines(
 
     poll_found = find_live_barrier_by_kind(rt, "poll", now=cur_now)
     react_found = find_live_barrier_by_kind(rt, "react", now=cur_now)
+    pcheck_found = find_live_barrier_by_kind(rt, "parallel_check", now=cur_now)
+
+    def _parallel_lane_parts() -> List[str]:
+        if not par:
+            return []
+        parts: List[str] = []
+        rel = par.get("religion") or {}
+        ott = par.get("ottoman") or {}
+        if rel.get("done"):
+            parts.append("Rel=done")
+        elif rel.get("current"):
+            rel_el = (
+                f"({format_duration(cur_now - float(rel['since']))})"
+                if rel.get("since") is not None and not rel.get("paused")
+                else ("(paused)" if rel.get("paused") else "")
+            )
+            parts.append(f"{rel['current']}{rel_el}")
+        if ott.get("done"):
+            parts.append("Ott=done")
+        elif ott.get("current"):
+            ott_el = (
+                f"({format_duration(cur_now - float(ott['since']))})"
+                if ott.get("since") is not None and not ott.get("paused")
+                else ("(paused)" if ott.get("paused") else "")
+            )
+            parts.append(f"{ott['current']}{ott_el}")
+        return parts
 
     if compact:
         sb: List[str] = [f"phase={phase}"]
-        if active_power:
+        if par:
+            sb.append("Parallel=" + "||".join(_parallel_lane_parts()))
+        elif active_power:
             el = f"({format_duration(active_elapsed)})" if active_elapsed is not None else ""
             sb.append(f"Active={active_power}{el}")
-        if has_imp:
+        if par:
+            par_imps = par.get("impulses") or {}
+            cp_bits: List[str] = []
+            for p_k, p_imp in par_imps.items():
+                if isinstance(p_imp, dict) and (p_imp.get("card") or p_imp.get("cpSpent")):
+                    pb = p_imp.get("cpBudget")
+                    cp_bits.append(f"{p_k}:{p_imp.get('cpSpent', 0)}/{pb if pb is not None else '?'}")
+            if cp_bits:
+                sb.append("CP=" + ",".join(cp_bits))
+        elif has_imp:
             sb.append(f"CP={imp.get('cpSpent', 0)}/{bud_s}")
         if diplo_open:
             sb.append(f"Diplo=OPEN({format_duration(rem)} left)" if (rem is not None and rem > 0) else "Diplo=OPEN")
@@ -193,6 +250,8 @@ def format_runtime_status_lines(
             sb.append("Diplo=closed")
         if consec:
             sb.append(f"Passes={consec}/6")
+        if pcheck_found:
+            sb.append(f"ParallelCheck(pending={','.join(pcheck_found[1].get('pending') or [])})")
         if poll_found:
             sb.append(f"Poll='{poll_found[1].get('label') or 'active'}'(pending={len(poll_found[1].get('pending') or [])})")
         if react_found:
@@ -200,13 +259,23 @@ def format_runtime_status_lines(
         return ["Session:   " + " | ".join(sb)]
 
     lines: List[str] = [f"Phase:          {phase} | Consecutive passes: {consec}"]
-    if active_power:
-        el_s = f" ({format_duration(active_elapsed)} elapsed)" if active_elapsed is not None else ""
-        lines.append(f"Active power:   {active_power}{el_s}")
-    if has_imp:
-        lines.append(
-            f"Impulse ledger: {imp.get('power') or '?'} | card={imp.get('card') or '?'} | CP={imp.get('cpSpent', 0)}/{bud_s}"
-        )
+    if par:
+        lines.append("Parallel mode:  " + " || ".join(_parallel_lane_parts()))
+        par_imps = par.get("impulses") or {}
+        for p_k, p_imp in par_imps.items():
+            if isinstance(p_imp, dict) and (p_imp.get("card") or p_imp.get("cpSpent")):
+                pb = p_imp.get("cpBudget")
+                lines.append(
+                    f"Impulse ledger: {p_k} | card={p_imp.get('card') or '?'} | CP={p_imp.get('cpSpent', 0)}/{pb if pb is not None else '?'}"
+                )
+    else:
+        if active_power:
+            el_s = f" ({format_duration(active_elapsed)} elapsed)" if active_elapsed is not None else ""
+            lines.append(f"Active power:   {active_power}{el_s}")
+        if has_imp:
+            lines.append(
+                f"Impulse ledger: {imp.get('power') or '?'} | card={imp.get('card') or '?'} | CP={imp.get('cpSpent', 0)}/{bud_s}"
+            )
     if diplo_open and rem is not None:
         if rem <= 0:
             lines.append("Diplomacy open: False (timer EXPIRED — run `./his diplomacy close`)")
@@ -218,6 +287,13 @@ def format_runtime_status_lines(
 
     lines.extend(middle_lines)
 
+    if pcheck_found:
+        _, pcheck = pcheck_found
+        pc_pend = pcheck.get("pending") or []
+        pc_rep = pcheck.get("replies") or {}
+        lines.append(
+            f"Parallel check: {pcheck.get('label') or 'religious-only'} | confirmed={list(pc_rep.keys())} | pending={pc_pend}"
+        )
     if poll_found:
         _, poll = poll_found
         pending = poll.get("pending") or []
@@ -539,6 +615,43 @@ def is_gm_caller(ctx: CliContext) -> bool:
     return ctx.caller_role is None or ctx.caller_role == "GM"
 
 
+def extract_meta_slots(data: dict) -> List[Tuple[str, str]]:
+    """Extract `(palette_name, slot_name)` pairs from `/api/meta` (`palettes` or legacy `pieceSlots`)."""
+    out: List[Tuple[str, str]] = []
+    for pal in (data or {}).get("palettes") or []:
+        if isinstance(pal, dict):
+            pname = str(pal.get("name") or "Palette")
+            for s in pal.get("slots") or []:
+                sname = s.get("name") if isinstance(s, dict) else str(s)
+                if sname:
+                    out.append((pname, sname))
+    if not out:
+        for s in (data or {}).get("pieceSlots") or []:
+            sname = s.get("name") if isinstance(s, dict) else str(s)
+            if sname:
+                out.append(("Palette", sname))
+    return out
+
+
+def resolve_palette_slot(base_url: str, query: str) -> Tuple[Optional[str], List[str]]:
+    """
+    Resolve a marker/slot query against `/api/meta` (exact normalized match first,
+    then unique substring match). Returns `(matched_slot_or_None, candidate_slots)`.
+    """
+    q = norm_key(query)
+    if not q:
+        return None, []
+    meta = http_get_json(base_url, "/api/meta", {"includeRegions": "false"})
+    slots = [sname for _, sname in extract_meta_slots(meta)]
+    exact = [s for s in slots if norm_key(s) == q]
+    if exact:
+        return exact[0], exact
+    sub = [s for s in slots if q in norm_key(s)]
+    if len(sub) == 1:
+        return sub[0], sub
+    return None, sub
+
+
 def post_batch(ctx: CliContext, actions: List[dict], *, actor: Optional[str] = None) -> dict:
     """POST `/api/batch` with `viewer` always propagated for bridge-layer fog-of-war enforcement."""
     payload: Dict[str, Any] = {"actions": actions, "viewer": ctx.viewer}
@@ -561,7 +674,7 @@ def resolve_override_values(
     raw_force = bool(force)
     raw_free = bool(free)
     eff_force = raw_force or bool(clean_ov)
-    eff_free = raw_free or bool(clean_ov)
+    eff_free = raw_free
     audit_reason: Optional[str] = clean_ov or None
     if not audit_reason and not is_gm_caller(ctx) and (raw_force or raw_free):
         flags = [f for f, on in (("--force", raw_force), ("--free", raw_free)) if on]
@@ -572,7 +685,8 @@ def resolve_override_values(
 def resolve_override(args: argparse.Namespace, ctx: CliContext) -> Tuple[bool, bool, Optional[str]]:
     """
     Resolve `(force, free, audit_reason)` from `--override "<reason>"`, `--force`, and `--free`.
-    - `--override "<card/rule reason>"` enables both `force` and `free` and records an audited reason.
+    - `--override "<card/rule reason>"` enables `force` and records an audited reason while
+      preserving accurate CP accounting (pass `--free` too only when an event makes the action 0 CP).
     - Legacy `--force` / `--free` remain accepted; for Power AIs, they still produce an audit tag.
     """
     return resolve_override_values(
@@ -611,7 +725,7 @@ def emit_override_audit(
     """Log an audited Power AI rule override to silent VASSAL chat `[ACT]` and `.his-runtime.json`."""
     if not reason or dry_run or is_gm_caller(ctx):
         return
-    p = power or ctx.caller_role or ctx.actor or "Power"
+    p = (ctx.caller_role if ctx.caller_role in MAJOR_POWERS else None) or power or ctx.caller_role or ctx.actor or "Power"
     clean_r = sanitize_single_line(reason)
     post_act_silent(ctx.base_url, p, f"[OVERRIDE {p} {command}] {clean_r}")
     update_impulse_runtime(
@@ -699,12 +813,21 @@ def check_phase_and_turn_block(
             ])
             return None
     if require_active:
-        active = rt.get("activePower")
-        if active and active != ctx.caller_role:
+        active_powers = get_active_powers(rt, include_paused=True)
+        if active_powers and ctx.caller_role not in active_powers:
             emit_rule_warnings([
-                f"Turn-order check: executing {what} as {ctx.caller_role} while active power is {active}."
+                f"Turn-order check: executing {what} as {ctx.caller_role} while active power is {' / '.join(active_powers)}."
             ])
             return None
+        if (
+            isinstance(rt.get("parallel"), dict)
+            and ctx.caller_role in RELIGION_PARALLEL_POWERS
+            and norm_key(what) in NON_RELIGIOUS_PARALLEL_VERBS
+        ):
+            emit_rule_warnings([
+                f"Parallel religious mode check: {ctx.caller_role} confirmed religious-only while Ottoman runs in parallel, "
+                f"but is executing '{what}'. If this interacts with military/Ottoman state, pause to GM."
+            ])
     return None
 
 
@@ -723,12 +846,11 @@ def check_cp_precondition(
     """
     if force or free or is_gm_caller(ctx) or cp_cost <= 0 or rt is None:
         return None
-    imp = rt.get("impulse") or {}
+    imp = get_impulse_ledger(rt, power)
     imp_power = imp.get("power")
     budget = imp.get("cpBudget")
     spent = int(imp.get("cpSpent") or 0)
     cur_phase = str(rt.get("phase") or "action").strip().lower()
-    active_power = rt.get("activePower")
 
     if imp_power == power and budget is not None:
         if spent + int(cp_cost) > int(budget):
@@ -744,7 +866,7 @@ def check_cp_precondition(
         ])
         return None
 
-    if cur_phase == "action" and active_power == power and not imp.get("card"):
+    if cur_phase == "action" and is_power_active(rt, power, include_paused=True) and not imp.get("card"):
         emit_rule_warnings([
             f"Rule 11 CP check: {power} spending {cp_cost} CP before playing a card this impulse."
         ])

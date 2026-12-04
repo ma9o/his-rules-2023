@@ -31,10 +31,14 @@ from his_cli.infra import (
     DEFAULT_MEMORY_DIR,
     DEFAULT_URL,
     MAJOR_POWERS,
+    PARALLEL_CHECK_OWNER,
+    RELIGION_PARALLEL_POWERS,
     SHELL_COMMANDS,
     advance_baton,
     atomic_write_json,
     auto_checkpoint_save,
+    can_open_parallel_religion_check,
+    cancel_parallel_state,
     clear_seen_card_ids,
     deliver_tmux,
     diplomacy_remaining_seconds,
@@ -47,6 +51,11 @@ from his_cli.infra import (
     format_baton_recap,
     format_duration,
     format_on_deck_message,
+    format_parallel_check_messages,
+    format_parallel_ottoman_message,
+    get_active_powers,
+    get_impulse_ledger,
+    get_impulse_passers,
     get_pane_command,
     get_pane_id,
     get_pane_option,
@@ -62,16 +71,21 @@ from his_cli.infra import (
     normalize_panes,
     normalize_role,
     open_barrier,
+    open_parallel_religion_check,
     parse_pane_spec,
+    parse_parallel_check_reply,
+    pause_active_power,
     peek_gm_queue,
     post_act_silent,
     prune_expired_barriers,
     record_barrier_reply,
     record_baton_entry,
+    record_parallel_check_reply,
     redact_barrier_for_json,
     repo_root,
     reset_impulse_ledger,
     resolve_session_path,
+    resume_active_power,
     run_tmux,
     runtime_lock,
     runtime_path_for,
@@ -664,6 +678,7 @@ def init_session(
     saves_dir: str = "saves",
     memory_dir: str = DEFAULT_MEMORY_DIR,
     on_deck: bool = False,
+    parallel_religion: bool = True,
     no_verify: bool = False,
     no_tag: bool = False,
     url: Optional[str] = None,
@@ -715,6 +730,8 @@ def init_session(
     }
     if on_deck:
         session["onDeck"] = True
+    if not parallel_religion:
+        session["parallelReligion"] = False
     if human_name:
         session["humanName"] = human_name.strip()
 
@@ -1282,7 +1299,7 @@ def check_reactions(
     # Never let `pass-impulse` silence Response holders on high-stakes moves
     # (entering an enemy-occupied space, enemy fort, key, capital, or electorate).
     impulse_passers = (
-        set(runtime.get("impulsePassers") or [])
+        set(get_impulse_passers(runtime, from_role))
         if (norm_trigger in IMPULSE_OPT_OUT_TRIGGERS and not high_stakes_move)
         else set()
     )
@@ -1346,8 +1363,7 @@ def check_reactions(
             try:
                 with runtime_lock(path):
                     fresh_rt = load_runtime(path, session)
-                    if fresh_rt.get("activePower") == from_role:
-                        set_active_power(fresh_rt, None)
+                    pause_active_power(fresh_rt, from_role)
                     if all_targets:
                         open_barrier(
                             fresh_rt,
@@ -1459,6 +1475,7 @@ def cmd_init(args: argparse.Namespace, ctx: CliContext) -> int:
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
         on_deck=bool(getattr(args, "on_deck", False)),
+        parallel_religion=(not bool(getattr(args, "no_parallel_religion", False))),
         no_verify=bool(args.no_verify),
         no_tag=bool(args.no_tag),
     )
@@ -1503,6 +1520,8 @@ def cmd_session_status(args: argparse.Namespace, ctx: CliContext) -> int:
             "phase": runtime.get("phase", "action"),
             "activePower": runtime.get("activePower"),
             "activeSince": runtime.get("activeSince"),
+            "parallelReligion": bool(session.get("parallelReligion", True)),
+            "parallel": runtime.get("parallel"),
             "impulse": runtime.get("impulse") or {},
             "diplomacyOpen": bool(runtime.get("diplomacyOpen", False)),
             "diplomacyDone": list(runtime.get("diplomacyDone") or []),
@@ -1533,6 +1552,8 @@ def cmd_session_status(args: argparse.Namespace, ctx: CliContext) -> int:
         middle_lines.append(f"Memory dir:     {mem_dir}")
     if session.get("onDeck"):
         middle_lines.append("On-deck prep:   enabled")
+    if not session.get("parallelReligion", True):
+        middle_lines.append("Parallel rel:   disabled")
     for line in format_runtime_status_lines(runtime, compact=False, middle_lines=middle_lines):
         print(line)
 
@@ -1645,6 +1666,7 @@ def cmd_bootstrap(args: argparse.Namespace, ctx: CliContext) -> int:
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
         on_deck=bool(getattr(args, "on_deck", False)),
+        parallel_religion=(not bool(getattr(args, "no_parallel_religion", False))),
         no_verify=False,
         no_tag=False,
         url=url,
@@ -2062,10 +2084,207 @@ def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
     return rc
 
 
+def deliver_parallel_ottoman_launch(
+    activated: dict,
+    *,
+    panes: Dict[str, str],
+    human_power: Optional[str],
+    base_url: str,
+    session_path: str,
+    enter_delay: Optional[float] = None,
+    dry_run: bool = False,
+) -> List[str]:
+    """Post silent [ACT] notice and wake Ottoman (or GM if Human plays Ottoman) in parallel."""
+    rel_powers = list(activated.get("relPowers") or RELIGION_PARALLEL_POWERS)
+    rel_cur = activated.get("religionCurrent")
+    ott_hist = list(activated.get("ottomanHistory") or [])
+    rel_lbl = " & ".join(rel_powers)
+    if not dry_run:
+        post_act_silent(
+            base_url,
+            "GM",
+            f"Parallel impulse active: {rel_lbl} confirmed religious-only — Ottoman taking impulse in parallel!",
+        )
+    if human_power == "Ottoman" or "Ottoman" not in panes:
+        if "GM" not in panes:
+            return []
+        msg = format_parallel_ottoman_message(
+            rel_powers=rel_powers,
+            religion_current=rel_cur,
+            ottoman_history=ott_hist,
+            for_human=True,
+        )
+        return deliver_tmux(
+            [("GM", panes["GM"], msg)],
+            enter_delay_sec=enter_delay,
+            dry_run=dry_run,
+            session_path=session_path,
+        )
+    msg = format_parallel_ottoman_message(
+        rel_powers=rel_powers,
+        religion_current=rel_cur,
+        ottoman_history=ott_hist,
+        for_human=False,
+    )
+    return deliver_tmux(
+        [("Ottoman", panes["Ottoman"], msg)],
+        enter_delay_sec=enter_delay,
+        dry_run=dry_run,
+        session_path=session_path,
+    )
+
+
+def handle_parallel_check_decision(
+    path: str,
+    session: dict,
+    *,
+    from_role: str,
+    decision: str,
+    note: str = "",
+    base_url: str,
+    enter_delay: Optional[float] = None,
+    dry_run: bool = False,
+) -> int:
+    """Record a `religious` or `sequential` reply to `parallel_check` and wake Ottoman if all confirmed."""
+    panes = normalize_panes(session)
+    human_power = normalize_role(session.get("humanPower"))
+    if dry_run:
+        print(f"[DRY-RUN] Parallel check reply {from_role}: {decision}" + (f" ({note})" if note else ""))
+        return 0
+
+    with runtime_lock(path):
+        fresh_rt = load_runtime(path, session)
+        res = record_parallel_check_reply(fresh_rt, from_role, decision, note=note)
+        if res["status"] in ("sequential", "waiting", "activated"):
+            save_runtime_atomic(path, fresh_rt)
+
+    st = res["status"]
+    if st in ("closed", "not_pending"):
+        print("Parallel check is already closed (resolved sequentially or already active) — no action needed.")
+        return 0
+
+    if st == "sequential":
+        post_act_silent(
+            base_url,
+            "GM",
+            f"Parallel check resolved sequentially ({from_role} may take non-religious action) — Ottoman waits for Protestant.",
+        )
+        if res.get("wasActive"):
+            print("Parallel check resolved sequentially — Ottoman will wait; continue your impulse normally.")
+        else:
+            print("Parallel check resolved sequentially — Ottoman will wait; stand by for your baton.")
+        return 0
+
+    if st == "waiting":
+        rem_str = ", ".join(res.get("pending") or [])
+        if res.get("wasActive"):
+            print(
+                f"Recorded {from_role} religious-only confirmation (waiting on {rem_str} before launching Ottoman in parallel) "
+                "— continue your impulse normally!"
+            )
+        else:
+            print(
+                f"Recorded {from_role} religious-only confirmation (waiting on {rem_str} before launching Ottoman in parallel) "
+                "— stand by for your baton."
+            )
+        return 0
+
+    # Activated! Wake Ottoman immediately in parallel.
+    errs = deliver_parallel_ottoman_launch(
+        res,
+        panes=panes,
+        human_power=human_power,
+        base_url=base_url,
+        session_path=path,
+        enter_delay=enter_delay,
+        dry_run=False,
+    )
+    if errs:
+        for e in errs:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    if res.get("religionCurrent") == from_role:
+        print(
+            f"Recorded {from_role} religious-only confirmation — parallel mode ACTIVE! "
+            "Ottoman woken in parallel; continue your impulse normally."
+        )
+    else:
+        print(
+            f"Recorded {from_role} religious-only confirmation — parallel mode ACTIVE! "
+            "Ottoman woken in parallel; stand by for Papacy's baton."
+        )
+    return 0
+
+
+def cmd_parallel(args: argparse.Namespace, ctx: CliContext) -> int:
+    """[GM] Inspect or cancel an active religious-only parallel check or dual-lane parallel window."""
+    path, session = require_session(ctx)
+    action = (getattr(args, "action", None) or "status").strip().lower()
+    base_url = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
+
+    if action == "status":
+        rt = load_runtime(path, session)
+        pcheck = find_live_barrier_by_kind(rt, "parallel_check")
+        par = rt.get("parallel")
+        if ctx.as_json:
+            print(json.dumps({
+                "enabled": bool(session.get("parallelReligion", True)),
+                "parallelCheck": pcheck[1] if pcheck else None,
+                "parallel": par,
+            }, indent=2))
+            return 0
+        print(f"Parallel religion: {'enabled' if session.get('parallelReligion', True) else 'disabled'}")
+        if pcheck:
+            b = pcheck[1]
+            print(
+                f"Parallel check:    {b.get('label')} | confirmed={list((b.get('replies') or {}).keys())} | "
+                f"pending={b.get('pending') or []}"
+            )
+        else:
+            print("Parallel check:    none")
+        if isinstance(par, dict):
+            rel = par.get("religion") or {}
+            ott = par.get("ottoman") or {}
+            print(f"Religion lane:     current={rel.get('current')} | done={rel.get('done')} | paused={rel.get('paused')}")
+            print(f"Ottoman lane:      current={ott.get('current')} | done={ott.get('done')} | paused={ott.get('paused')}")
+            outcomes = par.get("outcomes") or {}
+            if outcomes:
+                print("Completed outcomes:")
+                for p, o in outcomes.items():
+                    print(f"  {p}: {o.get('summary', '')}")
+        else:
+            print("Parallel window:   inactive")
+        return 0
+
+    if not is_gm_caller(ctx):
+        raise PermissionError(f"GM-only control: Power AI ({ctx.caller_role}) cannot cancel parallel state.")
+
+    if args.dry_run:
+        print("[DRY-RUN] Would cancel active parallel check / parallel window.")
+        return 0
+
+    with runtime_lock(path):
+        rt = load_runtime(path, session)
+        res = cancel_parallel_state(rt)
+        if res["hadCheck"] or res["hadParallel"]:
+            save_runtime_atomic(path, rt)
+
+    if not res["hadCheck"] and not res["hadParallel"]:
+        print("No active parallel check or parallel window.")
+        return 0
+    post_act_silent(base_url, "GM", "GM cancelled active parallel religious window (resuming sequential play).")
+    print(
+        f"Cancelled parallel state (check={res['hadCheck']}, parallel={res['hadParallel']}; "
+        f"activePower={res['activePower'] or 'none'})."
+    )
+    return 0
+
+
 def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
     """
-    Unified 1-call reply to an active `./his react` or `./his poll` barrier:
+    Unified 1-call reply to an active `./his react`, `parallel_check`, or `./his poll` barrier:
       - `./his respond pass [note]` / `./his respond pass-impulse [note]`
+      - `./his respond religious [note]` / `./his respond sequential [note]` (or `--religious` / `--sequential`)
       - `./his respond --card "<card>" [--as response|combat] [note]`
       - `./his respond --intercept <origin> <dest> [--units ... --leaders ... --all --mod N]`
       - `./his respond --avoid <origin> <dest> [--units ... --leaders ... --all --attacker-origin S --mod N]`
@@ -2080,12 +2299,55 @@ def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
         return 2
 
+    extra_tokens = list(getattr(args, "message", None) or [])
+    extra_note_raw = sanitize_single_line(" ".join(extra_tokens)) if extra_tokens else ""
+    base_url = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
+
+    # Explicit `--religious` / `--sequential` or positional `religious` / `sequential` targets `parallel_check` directly
+    explicit_par_decision: Optional[str] = None
+    par_note = extra_note_raw
+    if getattr(args, "religious", False):
+        explicit_par_decision = "religious"
+    elif getattr(args, "sequential", False):
+        explicit_par_decision = "sequential"
+    elif (
+        not getattr(args, "to", None)
+        and not getattr(args, "card", None)
+        and not getattr(args, "intercept", None)
+        and not getattr(args, "avoid", None)
+        and not getattr(args, "withdraw", None)
+        and extra_tokens
+    ):
+        head_par = parse_parallel_check_reply(extra_tokens[0])
+        if head_par is not None:
+            rt_probe = load_runtime(path, session)
+            pcheck_live = find_live_barrier_by_kind(rt_probe, "parallel_check")
+            if pcheck_live or extra_tokens[0].strip().lower() in (
+                "religious", "religious-only", "religion", "religion-only", "parallel",
+                "sequential", "non-religious", "nonreligious",
+            ):
+                explicit_par_decision = head_par
+                par_note = sanitize_single_line(" ".join(extra_tokens[1:])) if len(extra_tokens) > 1 else ""
+
+    if explicit_par_decision is not None:
+        return handle_parallel_check_decision(
+            path,
+            session,
+            from_role=from_role,
+            decision=explicit_par_decision,
+            note=par_note,
+            base_url=base_url,
+            enter_delay=args.enter_delay,
+            dry_run=bool(args.dry_run),
+        )
+
     force, _free, override_reason = resolve_override(args, ctx)
     rt_cur = load_runtime(path, session)
     found_barrier = find_pending_barrier_for_role(rt_cur, from_role)
 
     target_owner: Optional[str] = None
     barrier_trigger = ""
+    barrier_kind = ""
     if getattr(args, "to", None):
         target_owner = normalize_role(args.to)
         if not target_owner:
@@ -2093,9 +2355,11 @@ def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
             return 2
         if found_barrier and found_barrier[0] == target_owner:
             barrier_trigger = str(found_barrier[1].get("trigger") or "")
+            barrier_kind = str(found_barrier[1].get("kind") or "")
     elif found_barrier:
         target_owner, barrier_obj = found_barrier
         barrier_trigger = str(barrier_obj.get("trigger") or "")
+        barrier_kind = str(barrier_obj.get("kind") or "")
     else:
         print(
             f"ERROR: No active reaction or poll barrier is currently waiting on {from_role} "
@@ -2104,8 +2368,26 @@ def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         return 2
 
-    extra_tokens = list(getattr(args, "message", None) or [])
-    extra_note_raw = sanitize_single_line(" ".join(extra_tokens)) if extra_tokens else ""
+    if barrier_kind == "parallel_check" or target_owner == PARALLEL_CHECK_OWNER:
+        parsed_par = parse_parallel_check_reply(extra_note_raw)
+        if parsed_par is None:
+            print(
+                "ERROR: Parallel religious check requires `religious` (confident religious-only or passing -> parallelize Ottoman) "
+                "or `sequential` (non-religious/unsure -> keep sequential). Run `./his respond religious` or `./his respond sequential`.",
+                file=sys.stderr,
+            )
+            return 2
+        return handle_parallel_check_decision(
+            path,
+            session,
+            from_role=from_role,
+            decision=parsed_par,
+            note=extra_note_raw,
+            base_url=base_url,
+            enter_delay=args.enter_delay,
+            dry_run=bool(args.dry_run),
+        )
+
     extra_suffix = f" — {extra_note_raw}" if extra_note_raw else ""
 
     reply_text = ""
@@ -2340,13 +2622,13 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         phase = rt_phase if rt_phase in ("action", "spring", "dow") else "action"
 
     if not is_gm_caller(ctx) and not force:
-        active_p = rt_pre.get("activePower")
-        if active_p and active_p != from_role:
+        active_powers = get_active_powers(rt_pre, include_paused=True)
+        if active_powers and from_role not in active_powers:
             return print_blockers_and_fail([
-                f"Turn-order guardrail: cannot pass baton — active power is {active_p}, not {from_role} (pass --override to force)."
+                f"Turn-order guardrail: cannot pass baton — active power is {' / '.join(active_powers)}, not {from_role} (pass --override to force)."
             ])
-        if phase == "action" and not args.passed and active_p == from_role:
-            imp_pre = rt_pre.get("impulse") or {}
+        if phase == "action" and not args.passed and from_role in active_powers:
+            imp_pre = get_impulse_ledger(rt_pre, from_role)
             if not (imp_pre.get("power") == from_role and imp_pre.get("card")):
                 emit_rule_warnings([
                     f"Rule 11 check: no impulse card recorded for {from_role} before `./his next` (verify card was played or use `--passed`)."
@@ -2377,6 +2659,8 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     panes = normalize_panes(session)
     human_power = normalize_role(session.get("humanPower"))
 
+    parallel_check_msgs: Dict[str, str] = {}
+    parallel_check_powers: List[str] = []
     with runtime_lock(path):
         runtime = load_runtime(path, session)
         hand_counts = fetch_hand_counts(base_url, viewer=from_role) if phase == "action" else None
@@ -2390,6 +2674,52 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
             skip_empty=True,
             summary=summary or None,
         )
+        if (
+            not baton.get("parallelJoined")
+            and not baton.get("parallelWaiting")
+            and not baton.get("parallelLane")
+            and not baton.get("parallelAutoActivated")
+        ):
+            can_par, rel_powers = can_open_parallel_religion_check(
+                phase=phase,
+                from_power=from_role,
+                next_power=baton["nextPower"],
+                phase_ended=baton["phaseEnded"],
+                consecutive_passes=baton["consecutivePasses"],
+                human_power=human_power,
+                panes=panes,
+                hand_counts=hand_counts,
+                enabled=bool(session.get("parallelReligion", True)),
+            )
+            if can_par:
+                consec_before = (
+                    baton["consecBeforeReligion"]
+                    if baton.get("consecBeforeReligion") is not None
+                    else baton["consecutivePasses"]
+                )
+                open_parallel_religion_check(
+                    runtime,
+                    from_power=from_role,
+                    rel_powers=rel_powers,
+                    consec_before_fork=consec_before,
+                    pre_skipped=baton["skipped"],
+                    hand_counts=hand_counts,
+                )
+                runtime["onDeckPower"] = None
+                parallel_check_powers = rel_powers
+                waiting_hist = (
+                    get_recent_baton_history(runtime, for_power=rel_powers[1], limit=DEFAULT_BATON_RECAP_LIMIT)
+                    if len(rel_powers) > 1
+                    else None
+                )
+                parallel_check_msgs = format_parallel_check_messages(
+                    from_power=from_role,
+                    summary=baton["summary"],
+                    rel_powers=rel_powers,
+                    skipped=baton["skipped"],
+                    active_history=baton.get("recentHistory") or [],
+                    waiting_history=waiting_hist,
+                )
         if not args.dry_run:
             save_runtime_atomic(path, runtime)
 
@@ -2406,12 +2736,128 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     if skipped and not args.dry_run:
         post_act_silent(base_url, "GM", f"[ACT] Auto-passed 0-card power(s): {', '.join(skipped)}.")
 
+    if baton.get("parallelCheckCancelled") and not args.dry_run:
+        post_act_silent(
+            base_url,
+            "GM",
+            f"Parallel check closed sequentially ({baton['parallelCheckCancelled']}).",
+        )
+
+    # Parallel fork: one lane finished while the other lane is still executing
+    if baton.get("parallelWaiting"):
+        wait_on = baton["parallelWaiting"]
+        if args.dry_run:
+            print(f"[DRY-RUN] {from_role} parallel impulse complete — waiting on {wait_on} before advancing baton.")
+            return 0
+        post_act_silent(
+            base_url,
+            from_role,
+            f"{from_role} finished parallel impulse: {clean_sum} (waiting on {wait_on} before advancing baton).",
+        )
+        print(f"{from_role} parallel impulse recorded — waiting on {wait_on} before advancing baton.")
+        return 0
+
+    # Rare fast-pass race: Papacy passed via `--passed` after Protestant already confirmed `religious`
+    if baton.get("parallelAutoActivated"):
+        errs_auto = deliver_parallel_ottoman_launch(
+            baton["parallelAutoActivated"],
+            panes=panes,
+            human_power=human_power,
+            base_url=base_url,
+            session_path=path,
+            enter_delay=args.enter_delay,
+            dry_run=bool(args.dry_run),
+        )
+        if errs_auto:
+            for e in errs_auto:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+
+    # Fresh religious-only parallel check opened after France (or 0-card skip across France)
+    if parallel_check_msgs:
+        first_rel = parallel_check_powers[0]
+        recap_note = f", recap: {len(recent)} impulse(s)" if len(recent) > 1 else ""
+        if args.dry_run:
+            print(f"[DRY-RUN] Baton passed -> @{first_rel}{skip_note} (parallel-check: {', '.join(parallel_check_powers)}{recap_note})")
+            for role, msg in parallel_check_msgs.items():
+                print(f"[DRY-RUN] -> {role}: {msg}")
+            return 0
+        code, resp = http_request_status(
+            "POST",
+            base_url,
+            "/api/chat",
+            payload={
+                "actor": from_role,
+                "message": (
+                    f"[ACT] {clean_sum}{skip_note} "
+                    f"(religious-only parallel check opened for {', '.join(parallel_check_powers)} || Ottoman)"
+                ),
+            },
+        )
+        if code != 200 or not resp.get("ok"):
+            print(f"ERROR: Failed posting VASSAL [ACT] chat: {resp}", file=sys.stderr)
+            return 1
+        deliveries = [(role, panes[role], msg) for role, msg in parallel_check_msgs.items() if role in panes]
+        errs_pc = deliver_tmux(
+            deliveries,
+            enter_delay_sec=args.enter_delay,
+            dry_run=False,
+            session_path=path,
+        )
+        if errs_pc:
+            for e in errs_pc:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        print(
+            f"Baton passed -> @{first_rel}{skip_note} "
+            f"(logSeq=#{resp.get('logSeq', '?')}{recap_note}, parallel-check: {', '.join(parallel_check_powers)})"
+        )
+        return 0
+
+    # Papacy already confirmed religious-only and finished before Protestant answered parallel_check
+    if baton.get("parallelCheckPending") and next_power and next_power in panes:
+        sum_p = clean_sum if (not clean_sum or clean_sum[-1] in ".!?") else f"{clean_sum}."
+        recap_tail = f" || Recent impulses ({len(recent)}): {recap_inline}" if recap_inline else ""
+        prot_msg = (
+            f"[PARALLEL CHECK + YOUR IMPULSE] {from_role}: {sum_p}{skip_note} Your impulse! "
+            f"Parallel check is still open — if confident you'll do ONLY religious actions (or pass) this impulse, "
+            f"run `./his respond religious` first so Ottoman starts in parallel (else `./his respond sequential`), "
+            f"then play your impulse immediately!{recap_tail}"
+        )
+        recap_note = f", recap: {len(recent)} impulse(s)" if len(recent) > 1 else ""
+        if args.dry_run:
+            print(f"[DRY-RUN] Baton passed -> @{next_power}{skip_note} (parallel-check still open{recap_note})")
+            print(f"[DRY-RUN] -> {next_power}: {prot_msg}")
+            return 0
+        code, resp = http_request_status(
+            "POST",
+            base_url,
+            "/api/chat",
+            payload={"actor": from_role, "message": f"[ACT] {clean_sum}{skip_note} (baton -> {next_power}; parallel check still open)"},
+        )
+        if code != 200 or not resp.get("ok"):
+            print(f"ERROR: Failed posting VASSAL [ACT] chat: {resp}", file=sys.stderr)
+            return 1
+        errs_pr = deliver_tmux(
+            [(next_power, panes[next_power], prot_msg)],
+            enter_delay_sec=args.enter_delay,
+            dry_run=False,
+            session_path=path,
+        )
+        if errs_pr:
+            for e in errs_pr:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        print(f"Baton passed -> @{next_power}{skip_note} (logSeq=#{resp.get('logSeq', '?')}{recap_note}, parallel-check still open)")
+        return 0
+
+    join_tag = " [PARALLEL JOIN]" if baton.get("parallelJoined") else ""
     if phase_ended:
         if phase == "action":
             if recap_inline:
-                gm_msg = f"[DONE] {from_role}{skip_note} — 6 consecutive passes! Action Phase ends. || Recent impulses ({len(recent)}): {recap_inline}"
+                gm_msg = f"[DONE]{join_tag} {from_role}{skip_note} — 6 consecutive passes! Action Phase ends. || Recent impulses ({len(recent)}): {recap_inline}"
             else:
-                gm_msg = f"[DONE] {from_role}: {clean_sum}{skip_note} — 6 consecutive passes! Action Phase ends."
+                gm_msg = f"[DONE]{join_tag} {from_role}: {clean_sum}{skip_note} — 6 consecutive passes! Action Phase ends."
             done_print = f"Action Phase ended (6 consecutive passes){skip_note} — GM notified."
         else:
             if recap_inline:
@@ -2427,10 +2873,14 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     if next_power == human_power or not next_power or next_power not in panes:
         next_lbl = human_power or next_power
         if phase == "action":
-            if recap_inline:
-                gm_msg = f"[DONE] {from_role} -> Next: {next_lbl} (Human){skip_note}. || Recent impulses ({len(recent)}): {recap_inline}"
+            if baton.get("parallelJoined"):
+                done_lbl = "Parallel impulses complete (Papacy/Protestant + Ottoman)"
             else:
-                gm_msg = f"[DONE] {from_role}: {clean_sum}{skip_note}. Next: {next_lbl} (Human)."
+                done_lbl = from_role
+            if recap_inline:
+                gm_msg = f"[DONE] {done_lbl} -> Next: {next_lbl} (Human){skip_note}. || Recent impulses ({len(recent)}): {recap_inline}"
+            else:
+                gm_msg = f"[DONE] {done_lbl}: {clean_sum}{skip_note}. Next: {next_lbl} (Human)."
             human_print = f"Handed back to GM for {next_lbl}{skip_note}."
         else:
             if recap_inline:
@@ -2451,8 +2901,9 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         chat_line = f"@{next_power} {sum_p} Your Declarations of War!"
         ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
     else:
-        chat_line = f"@{next_power} {sum_p}{skip_note} Your impulse!"
-        ok_prefix = f"Baton passed -> @{next_power}{skip_note}"
+        join_note = " (parallel impulses complete)" if baton.get("parallelJoined") else ""
+        chat_line = f"@{next_power} {sum_p}{join_note}{skip_note} Your impulse!"
+        ok_prefix = f"Baton passed -> @{next_power}{join_note}{skip_note}"
 
     if args.dry_run:
         print(f"[DRY-RUN] VASSAL chat ({from_role}): {chat_line}")
@@ -2544,9 +2995,26 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
 
     enter_delay = args.enter_delay
 
-    # 1. Unified Barrier fan-in hook (covers both `react` and `poll` before the diplomacyOpen gate)
+    # 1. Unified Barrier fan-in hook (covers `react`, `poll`, and accidental GM-bound `parallel_check` replies)
     if from_role != "GM" and len(recipient_roles) == 1 and not args.dry_run:
         target_owner = recipient_roles[0]
+        if target_owner == "GM" and from_role in RELIGION_PARALLEL_POWERS:
+            par_dec = parse_parallel_check_reply(message)
+            if par_dec is not None:
+                rt_pc = load_runtime(path, session)
+                pcheck_live = find_live_barrier_by_kind(rt_pc, "parallel_check")
+                if pcheck_live and from_role in (pcheck_live[1].get("pending") or []):
+                    base_url_pc = str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/")
+                    return handle_parallel_check_decision(
+                        path,
+                        session,
+                        from_role=from_role,
+                        decision=par_dec,
+                        note=message,
+                        base_url=base_url_pc,
+                        enter_delay=enter_delay,
+                        dry_run=False,
+                    )
         handled = False
         delivery: Optional[Tuple[str, str]] = None
         status_msg: Optional[str] = None
@@ -2621,29 +3089,43 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         is_explicit_resume = any(
             k in mlow for k in ("finish your impulse", "resume your impulse", "continue your impulse")
         )
+        is_explicit_action = (
+            "action phase" in mlow
+            or "your impulse" in mlow
+            or "impulse 1" in mlow
+            or "--phase action" in mlow
+            or ("your fresh" in mlow and "impulse" in mlow)
+        )
         is_dow_cue = (
             "your declarations of war" in mlow
             or "your turn in dow" in mlow
             or "your turn in 9.6" in mlow
+            or "--phase dow" in mlow
             or (
-                ("declarations of war" in mlow or "segment 9.6" in mlow or "9.6 dow" in mlow)
-                and ("your turn" in mlow or "hand off via" in mlow or "--phase dow" in mlow)
+                not is_explicit_action
+                and ("declarations of war" in mlow or "segment 9.6" in mlow or "9.6 dow" in mlow)
+                and ("your turn" in mlow or "hand off via" in mlow)
             )
         )
         is_spring_cue = (
             "your spring deployment" in mlow
             or "your turn in spring" in mlow
-            or ("spring deployment" in mlow and ("your turn" in mlow or "hand off via" in mlow or "--phase spring" in mlow))
+            or "--phase spring" in mlow
+            or (
+                not is_explicit_action
+                and "spring deployment" in mlow
+                and ("your turn" in mlow or "hand off via" in mlow)
+            )
         )
         if not is_explicit_resume and (
             is_dow_cue
             or is_spring_cue
-            or any(k in mlow for k in ("your impulse", "action phase"))
+            or is_explicit_action
         ):
             gm_cue_phase = (
                 "spring"
                 if is_spring_cue
-                else ("dow" if (is_dow_cue or "war segment" in mlow) else "action")
+                else ("dow" if (is_dow_cue or ("war segment" in mlow and not is_explicit_action)) else "action")
             )
         elif is_explicit_resume or any(
             k in mlow
@@ -2730,7 +3212,7 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
                 pass
 
 
-    # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger)
+    # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger & other parallel lane)
     if (
         not args.dry_run
         and from_role in MAJOR_POWERS
@@ -2740,8 +3222,7 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         try:
             with runtime_lock(path):
                 fresh_rt = load_runtime(path, session)
-                if fresh_rt.get("activePower") == from_role:
-                    set_active_power(fresh_rt, None)
+                if pause_active_power(fresh_rt, from_role):
                     save_runtime_atomic(path, fresh_rt)
         except Exception:
             pass
@@ -2793,6 +3274,8 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
                                 auto_skipped=False,
                                 impulse=fresh_rt.get("impulse"),
                             )
+                    fresh_rt["parallel"] = None
+                    (fresh_rt.get("barriers") or {}).pop(PARALLEL_CHECK_OWNER, None)
                     reset_impulse_ledger(fresh_rt, active_power=target_p)
                     fresh_rt["phase"] = gm_cue_phase
                     save_runtime_atomic(path, fresh_rt)
@@ -2802,8 +3285,7 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
             try:
                 with runtime_lock(path):
                     fresh_rt = load_runtime(path, session)
-                    if not fresh_rt.get("activePower") and (fresh_rt.get("impulse") or {}).get("power") == target_p:
-                        set_active_power(fresh_rt, target_p)
+                    if resume_active_power(fresh_rt, target_p):
                         save_runtime_atomic(path, fresh_rt)
             except Exception:
                 pass
@@ -2827,6 +3309,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_init.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_init.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Per-power memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
     p_init.add_argument("--on-deck", action="store_true", help="Enable opt-in speculative [ON-DECK] read-only prep pings for next-in-line AIs")
+    p_init.add_argument("--no-parallel-religion", action="store_true", help="Disable post-France religious-only parallelization of Papacy/Protestant with Ottoman")
     p_init.add_argument("--no-verify", action="store_true", help="Skip checking tmux pane existence")
     p_init.add_argument("--no-tag", action="store_true", help="Skip applying color-coded tmux pane border badges")
     p_init.set_defaults(func=cmd_init)
@@ -2843,6 +3326,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_boot.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_boot.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
     p_boot.add_argument("--on-deck", action="store_true", help="Enable opt-in speculative [ON-DECK] read-only prep pings for next-in-line AIs")
+    p_boot.add_argument("--no-parallel-religion", action="store_true", help="Disable post-France religious-only parallelization of Papacy/Protestant with Ottoman")
     p_boot.add_argument("--agy-cmd", default="agy", help="Launch command for agy (default: agy)")
     p_boot.add_argument("--codex-cmd", default="codex", help="Launch command for codex (default: codex)")
     p_boot.add_argument("--claude-cmd", default="claude --dangerously-skip-permissions", help="Launch command for claude")
@@ -2908,10 +3392,12 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_react.add_argument("message", nargs="*", help="Extra prompt note, or status|cancel|flush")
     p_react.set_defaults(func=cmd_react)
 
-    p_resp = add_sub("respond", help="1-call reply to an active react/poll barrier (pass, pass-impulse, --card, --intercept, --avoid, --withdraw).")
+    p_resp = add_sub("respond", help="1-call reply to an active react/parallel_check/poll barrier (pass, pass-impulse, religious, sequential, --card, --intercept, --avoid, --withdraw).")
     p_resp.add_argument("--from", dest="sender", default=None, help="Responding power (auto-detected via HIS_ROLE)")
     p_resp.add_argument("--to", default=None, help="Barrier owner (auto-detected from active barrier waiting on you)")
     resp_g = p_resp.add_mutually_exclusive_group()
+    resp_g.add_argument("--religious", action="store_true", help="Confirm religious-only (or pass) impulse in post-France parallel check so Ottoman runs in parallel")
+    resp_g.add_argument("--sequential", action="store_true", help="Decline religious-only parallel check (keep Papacy -> Protestant -> Ottoman sequential)")
     resp_g.add_argument("--card", default=None, help="Play a Response/Combat card from hand and report it into the barrier")
     resp_g.add_argument("--intercept", nargs=2, metavar=("ORIGIN", "DEST"), default=None, help="Roll & apply interception (ORIGIN DEST) and report into barrier")
     resp_g.add_argument("--avoid", nargs=2, metavar=("ORIGIN", "DEST"), default=None, help="Roll & apply avoid battle (ORIGIN DEST) and report into barrier")
@@ -2927,8 +3413,13 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_resp.add_argument("--force", action="store_true", help="Override guardrails")
     p_resp.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_resp.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL or sending reply")
-    p_resp.add_argument("message", nargs="*", help="`pass`, `pass-impulse`, optional note, or free-text reply")
+    p_resp.add_argument("message", nargs="*", help="`pass`, `pass-impulse`, `religious`, `sequential`, optional note, or free-text reply")
     p_resp.set_defaults(func=cmd_respond)
+
+    p_par = add_sub("parallel", help="[GM] Inspect or cancel an active religious-only parallel check / dual-lane window.")
+    p_par.add_argument("action", nargs="?", default="status", choices=["status", "cancel"], help="status (default) or cancel")
+    p_par.add_argument("--dry-run", action="store_true", help="Preview without modifying runtime")
+    p_par.set_defaults(func=cmd_parallel)
 
     p_watch = add_sub("watch", help="Set private standing Response card filters (avoid needless reaction wakeups).")
     p_watch.add_argument("--from", dest="sender", default=None, help="Own power (auto-detected via HIS_ROLE)")

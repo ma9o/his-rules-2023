@@ -713,7 +713,26 @@ def plan_unit_adjustment(
                     if is_cors == (k == "corsair"):
                         present.append({"id": pc["id"], "label": disp})
             if len(present) < need:
-                raise ValueError(f"Only {len(present)} {p} {k}(s) present; cannot remove {need}.")
+                loan_hints: List[str] = []
+                if space_decoded is not None:
+                    for nu in space_decoded["navalUnits"]:
+                        lbl = str(nu.get("label") or "")
+                        if nu["owner"] != p and "[loaned->" in lbl.lower():
+                            base_ow = normalize_power(lbl.split()[0]) if lbl.split() else None
+                            if base_ow == p:
+                                loan_hints.append(f"{lbl} (use --power {nu['owner']})")
+                elif sea_pieces is not None:
+                    for pc in sea_pieces:
+                        if not is_naval_piece(pc):
+                            continue
+                        cur_ow = infer_piece_owner(pc)
+                        if cur_ow and cur_ow != p:
+                            ship_type = str((pc.get("properties") or {}).get("ShipType") or "").strip()
+                            base_ow = normalize_power(ship_type.split()[0]) if ship_type else None
+                            if base_ow == p:
+                                loan_hints.append(f"{piece_display_name(pc)} (use --power {cur_ow})")
+                hint_s = f" Hint: loaned unit(s) present: {', '.join(loan_hints)}." if loan_hints else ""
+                raise ValueError(f"Only {len(present)} {p} {k}(s) present; cannot remove {need}.{hint_s}")
             dropped = present[:need]
             for item in dropped:
                 if eliminated_ships:
@@ -1086,20 +1105,28 @@ def plan_winter_cleanup(
 
     major_allies: List[dict] = []
     piracy_markers: List[dict] = []
+    loaned_ships: List[dict] = []
     for p in live_map.get("pieces") or []:
         if p.get("deck"):
             continue
         zn = str(p.get("zone") or "")
         bn = str(p.get("basicName") or "")
         nm = str(p.get("name") or "")
+        props = p.get("properties") or {}
         if zn == "MajorPowerDiplomacy" and ("Allied" in bn or "Allied" in nm):
             major_allies.append(p)
         elif ("piracy" in bn.lower() or "piracy" in nm.lower()) and zn not in ("Ottoman Piracy",):
             piracy_markers.append(p)
+        elif is_naval_piece(p):
+            loan_raw = str(props.get("Loan") or "").strip()
+            if loan_raw and loan_raw.lower() not in ("none", "0", "false"):
+                loaned_ships.append(p)
 
     del_ids = [p["id"] for p in major_allies]
     returned_piracy_ids = [p["id"] for p in piracy_markers]
     actions: List[dict] = [{"op": "delete", "pieceId": pid, "actor": "GM"} for pid in del_ids]
+    for p in loaned_ships:
+        actions.append({"op": "command", "pieceId": p["id"], "command": "Remove Loan", "actor": "GM"})
     for pid in returned_piracy_ids:
         actions.append({
             "op": "move",
@@ -1163,6 +1190,14 @@ def plan_winter_cleanup(
     return {
         "majorAlliances": [{"id": p["id"], "location": str(p.get("location") or "?")} for p in major_allies],
         "piracyMarkers": [{"id": p["id"], "location": str(p.get("location") or "?")} for p in piracy_markers],
+        "loanRemovals": [
+            {
+                "id": p["id"],
+                "label": piece_display_name(p),
+                "location": str(p.get("location") or p.get("zone") or "?"),
+            }
+            for p in loaned_ships
+        ],
         "deleteIds": del_ids,
         "returnedPiracyIds": returned_piracy_ids,
         "capitalAdds": cap_adds,
@@ -1184,6 +1219,7 @@ def plan_build(
     sl_active: Optional[bool] = True,
     global_props: Optional[dict] = None,
     runtime: Optional[dict] = None,
+    foreign_wars: Optional[List[dict]] = None,
 ) -> dict:
     """
     CP-aware recruitment planner supporting multi-type unit specs (e.g. `2reg,1merc` or `1sqdn`).
@@ -1219,7 +1255,15 @@ def plan_build(
 
     for kind, cnt in spec.items():
         val = validate_build_posthoc(
-            sp, canon_p, kind, cnt, diplo=diplo, runtime=runtime, sl_active=eff_sl, global_props=global_props
+            sp,
+            canon_p,
+            kind,
+            cnt,
+            diplo=diplo,
+            runtime=runtime,
+            sl_active=eff_sl,
+            global_props=global_props,
+            foreign_wars=foreign_wars,
         )
         for v in val["violations"]:
             if v not in all_violations:

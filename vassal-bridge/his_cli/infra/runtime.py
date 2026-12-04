@@ -43,7 +43,20 @@ GM_ONLY_COMMANDS: Set[str] = {
     "turn-advance",
     "save",
     "load",
+    "parallel",
 }
+
+PARALLEL_CHECK_OWNER = "__parallel__"
+RELIGION_PARALLEL_POWERS: Tuple[str, ...] = ("Papacy", "Protestant")
+
+PARALLEL_SEQUENTIAL_REPLY_RE = re.compile(
+    r"^\s*\[?(?:sequential|non-?religious|full(?:\s+turn|\s+impulse)?|military|normal|no|decline)\]?(?:\b|\s|$)",
+    re.IGNORECASE,
+)
+PARALLEL_RELIGIOUS_REPLY_RE = re.compile(
+    r"^\s*\[?(?:religious(?:-?only)?|religion(?:-?only)?|parallel|yes|confident)\]?(?:\b|\s|$)",
+    re.IGNORECASE,
+)
 
 PASS_REPLY_RE = re.compile(
     r"^\s*\[?(?:pass(?:\s+(?:impulse|all|rest))?|no\s+response|no\s+combat\s+card|decline|none)\]?(?:\b|\s|$)",
@@ -447,6 +460,25 @@ def is_impulse_pass_reply(text: str) -> bool:
     return bool(IMPULSE_PASS_RE.search(text))
 
 
+def parse_parallel_check_reply(text: str) -> Optional[str]:
+    """
+    Parse a reply to a `parallel_check` barrier into `'religious'`, `'sequential'`, or `None`.
+    Checks sequential/non-religious patterns first so `'non-religious'` never matches `'religious'`.
+    """
+    clean = sanitize_single_line(text or "")
+    if not clean:
+        return None
+    if PARALLEL_SEQUENTIAL_REPLY_RE.match(clean):
+        return "sequential"
+    if PARALLEL_RELIGIOUS_REPLY_RE.match(clean):
+        return "religious"
+    if re.search(r"\[(?:sequential|non-?religious|full|military)\b", clean, re.IGNORECASE):
+        return "sequential"
+    if re.search(r"\[(?:religious(?:-?only)?|religion(?:-?only)?|parallel)\b", clean, re.IGNORECASE):
+        return "religious"
+    return None
+
+
 def runtime_lock(session_path: str):
     return file_lock(f"{os.path.abspath(runtime_path_for(session_path))}.lock")
 
@@ -477,6 +509,104 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
         "freeBuildRemaining": 0,
         "freeBuildCard": None,
         "overrides": [],
+    }
+
+
+def _normalize_impulse_ledger(raw: Any, fallback_power: Optional[str] = None) -> dict:
+    if not isinstance(raw, dict):
+        return default_impulse_ledger(fallback_power)
+    raw_pd = raw.get("pendingDebate")
+    return {
+        "power": raw.get("power") or fallback_power,
+        "card": raw.get("card"),
+        "cardMode": raw.get("cardMode"),
+        "cpBudget": raw.get("cpBudget"),
+        "cpSpent": int(raw.get("cpSpent") or 0),
+        "refoSpaces": list(raw.get("refoSpaces") or []),
+        "refoAttemptsRemaining": int(raw.get("refoAttemptsRemaining") or 0),
+        "refoTargetZone": raw.get("refoTargetZone"),
+        "refoBonusDice": int(raw.get("refoBonusDice") or 0),
+        "refoDieMod": int(raw.get("refoDieMod") or 0),
+        "refoBundleSide": raw.get("refoBundleSide"),
+        "refoBundleSource": raw.get("refoBundleSource"),
+        "refoDebater": raw.get("refoDebater"),
+        "carlstadtActive": bool(raw.get("carlstadtActive", False)),
+        "tetzelActive": bool(raw.get("tetzelActive", False)),
+        "pendingDebate": dict(raw_pd) if isinstance(raw_pd, dict) else None,
+        "lastDebateRound1": list(raw.get("lastDebateRound1") or []),
+        "eventReactCleared": raw.get("eventReactCleared"),
+        "combatCards": list(raw.get("combatCards") or []),
+        "navalMovedIds": list(raw.get("navalMovedIds") or []),
+        "freeBuildKind": raw.get("freeBuildKind"),
+        "freeBuildRemaining": int(raw.get("freeBuildRemaining") or 0),
+        "freeBuildCard": raw.get("freeBuildCard"),
+        "overrides": list(raw.get("overrides") or []),
+    }
+
+
+def _normalize_parallel_state(raw: Any) -> Optional[dict]:
+    if not isinstance(raw, dict):
+        return None
+    rel_raw = raw.get("religion")
+    ott_raw = raw.get("ottoman")
+    if not isinstance(rel_raw, dict) or not isinstance(ott_raw, dict):
+        return None
+    rel_order = [
+        p
+        for p in (normalize_role(str(x)) for x in (rel_raw.get("order") or []))
+        if p in RELIGION_PARALLEL_POWERS
+    ]
+    rel_cur = normalize_role(str(rel_raw.get("current") or ""))
+    if rel_cur not in RELIGION_PARALLEL_POWERS:
+        rel_cur = None
+    ott_cur = normalize_role(str(ott_raw.get("current") or ""))
+    if ott_cur != "Ottoman":
+        ott_cur = None
+    rel_done = bool(rel_raw.get("done", False)) or (rel_cur is None)
+    ott_done = bool(ott_raw.get("done", False)) or (ott_cur is None)
+    if rel_done and ott_done:
+        return None
+    outcomes_raw = raw.get("outcomes") or {}
+    clean_outcomes: Dict[str, dict] = {}
+    if isinstance(outcomes_raw, dict):
+        for k, v in outcomes_raw.items():
+            pk = normalize_role(str(k))
+            if pk in MAJOR_POWERS and isinstance(v, dict):
+                clean_outcomes[pk] = {
+                    "power": pk,
+                    "summary": sanitize_single_line(str(v.get("summary") or "")),
+                    "passed": bool(v.get("passed", False)),
+                    "autoSkipped": bool(v.get("autoSkipped", False)),
+                    "ts": float(v.get("ts") or 0.0),
+                }
+    imp_raw = raw.get("impulses") or {}
+    clean_impulses: Dict[str, dict] = {}
+    if isinstance(imp_raw, dict):
+        for k, v in imp_raw.items():
+            pk = normalize_role(str(k))
+            if pk in MAJOR_POWERS:
+                clean_impulses[pk] = _normalize_impulse_ledger(v, fallback_power=pk)
+    return {
+        "kind": str(raw.get("kind") or "religion_ottoman"),
+        "startedAt": float(raw.get("startedAt") or 0.0),
+        "consecBeforeFork": int(raw.get("consecBeforeFork") or 0),
+        "religion": {
+            "order": rel_order or list(RELIGION_PARALLEL_POWERS),
+            "current": None if rel_done else rel_cur,
+            "since": (float(rel_raw["since"]) if (not rel_done and rel_raw.get("since") is not None) else None),
+            "paused": bool(rel_raw.get("paused", False)) if not rel_done else False,
+            "done": rel_done,
+            "impulsePassers": list(rel_raw.get("impulsePassers") or []),
+        },
+        "ottoman": {
+            "current": None if ott_done else ott_cur,
+            "since": (float(ott_raw["since"]) if (not ott_done and ott_raw.get("since") is not None) else None),
+            "paused": bool(ott_raw.get("paused", False)) if not ott_done else False,
+            "done": ott_done,
+            "impulsePassers": list(ott_raw.get("impulsePassers") or []),
+        },
+        "outcomes": clean_outcomes,
+        "impulses": clean_impulses,
     }
 
 
@@ -531,39 +661,192 @@ def load_runtime(session_path: str, session: dict) -> dict:
                 "ts": float(item.get("ts") or 0.0),
             })
     rt["batonHistory"] = clean_hist[-MAX_BATON_HISTORY_ENTRIES:]
-    imp = rt.get("impulse")
-    if not isinstance(imp, dict):
-        imp = default_impulse_ledger()
-    else:
-        raw_pd = imp.get("pendingDebate")
-        imp = {
-            "power": imp.get("power"),
-            "card": imp.get("card"),
-            "cardMode": imp.get("cardMode"),
-            "cpBudget": imp.get("cpBudget"),
-            "cpSpent": int(imp.get("cpSpent") or 0),
-            "refoSpaces": list(imp.get("refoSpaces") or []),
-            "refoAttemptsRemaining": int(imp.get("refoAttemptsRemaining") or 0),
-            "refoTargetZone": imp.get("refoTargetZone"),
-            "refoBonusDice": int(imp.get("refoBonusDice") or 0),
-            "refoDieMod": int(imp.get("refoDieMod") or 0),
-            "refoBundleSide": imp.get("refoBundleSide"),
-            "refoBundleSource": imp.get("refoBundleSource"),
-            "refoDebater": imp.get("refoDebater"),
-            "carlstadtActive": bool(imp.get("carlstadtActive", False)),
-            "tetzelActive": bool(imp.get("tetzelActive", False)),
-            "pendingDebate": dict(raw_pd) if isinstance(raw_pd, dict) else None,
-            "lastDebateRound1": list(imp.get("lastDebateRound1") or []),
-            "eventReactCleared": imp.get("eventReactCleared"),
-            "combatCards": list(imp.get("combatCards") or []),
-            "navalMovedIds": list(imp.get("navalMovedIds") or []),
-            "freeBuildKind": imp.get("freeBuildKind"),
-            "freeBuildRemaining": int(imp.get("freeBuildRemaining") or 0),
-            "freeBuildCard": imp.get("freeBuildCard"),
-            "overrides": list(imp.get("overrides") or []),
-        }
-    rt["impulse"] = imp
+    rt["impulse"] = _normalize_impulse_ledger(rt.get("impulse"))
+    rt["parallel"] = _normalize_parallel_state(rt.get("parallel"))
     return rt
+
+
+def _parallel_lane_for(runtime: Optional[dict], power: Optional[str]) -> Optional[Tuple[str, dict]]:
+    if not isinstance(runtime, dict) or not power:
+        return None
+    par = runtime.get("parallel")
+    if not isinstance(par, dict):
+        return None
+    canon = normalize_role(power)
+    if not canon:
+        return None
+    rel = par.get("religion")
+    if isinstance(rel, dict) and not rel.get("done") and rel.get("current") == canon:
+        return "religion", rel
+    ott = par.get("ottoman")
+    if isinstance(ott, dict) and not ott.get("done") and ott.get("current") == canon:
+        return "ottoman", ott
+    return None
+
+
+def get_active_powers(runtime: Optional[dict], *, include_paused: bool = False) -> List[str]:
+    """Return all currently active major powers (1 normally; up to 2 during parallel religion||Ottoman)."""
+    if not isinstance(runtime, dict):
+        return []
+    par = runtime.get("parallel")
+    if isinstance(par, dict):
+        out: List[str] = []
+        for lane_key in ("religion", "ottoman"):
+            lane = par.get(lane_key)
+            if not isinstance(lane, dict) or lane.get("done"):
+                continue
+            cur_p = lane.get("current")
+            if cur_p in MAJOR_POWERS and (include_paused or not lane.get("paused")):
+                out.append(cur_p)
+        return out
+    active = runtime.get("activePower")
+    return [active] if active in MAJOR_POWERS else []
+
+
+def get_active_power_entries(runtime: Optional[dict]) -> List[Tuple[str, float]]:
+    """Return `(power, activeSince)` tuples for all non-paused active lanes (for watchdogs)."""
+    if not isinstance(runtime, dict):
+        return []
+    par = runtime.get("parallel")
+    if isinstance(par, dict):
+        out: List[Tuple[str, float]] = []
+        for lane_key in ("religion", "ottoman"):
+            lane = par.get(lane_key)
+            if not isinstance(lane, dict) or lane.get("done") or lane.get("paused"):
+                continue
+            cur_p = lane.get("current")
+            since = lane.get("since")
+            if cur_p in MAJOR_POWERS and since is not None:
+                out.append((cur_p, float(since)))
+        return out
+    active = runtime.get("activePower")
+    since = runtime.get("activeSince")
+    if active in MAJOR_POWERS and since is not None:
+        return [(active, float(since))]
+    return []
+
+
+def is_power_active(runtime: Optional[dict], power: Optional[str], *, include_paused: bool = True) -> bool:
+    """Return True if `power` holds an active baton (sequential or parallel lane)."""
+    canon = normalize_role(power) if power else None
+    if not canon or canon not in MAJOR_POWERS:
+        return False
+    return canon in get_active_powers(runtime, include_paused=include_paused)
+
+
+def _sync_primary_active_from_parallel(runtime: dict) -> None:
+    """Keep legacy `activePower` / `activeSince` / `impulse` synced with active parallel lanes."""
+    par = runtime.get("parallel")
+    if not isinstance(par, dict):
+        return
+    rel = par.get("religion") or {}
+    ott = par.get("ottoman") or {}
+    chosen_p: Optional[str] = None
+    chosen_since: Optional[float] = None
+    for lane in (rel, ott):
+        if isinstance(lane, dict) and not lane.get("done") and not lane.get("paused") and lane.get("current"):
+            chosen_p = lane["current"]
+            chosen_since = lane.get("since")
+            break
+    runtime["activePower"] = chosen_p
+    runtime["activeSince"] = chosen_since
+    if chosen_p:
+        imps = par.get("impulses") or {}
+        if chosen_p in imps and isinstance(imps[chosen_p], dict):
+            runtime["impulse"] = imps[chosen_p]
+
+
+def pause_active_power(runtime: dict, power: str) -> bool:
+    """Pause `power`'s active-turn watchdog (isolating its lane during parallel mode)."""
+    canon = normalize_role(power)
+    if not canon:
+        return False
+    found = _parallel_lane_for(runtime, canon)
+    if found is not None:
+        _, lane = found
+        lane["paused"] = True
+        lane["since"] = None
+        _sync_primary_active_from_parallel(runtime)
+        return True
+    if runtime.get("activePower") == canon:
+        set_active_power(runtime, None)
+        return True
+    return False
+
+
+def resume_active_power(runtime: dict, power: str, *, now: Optional[float] = None) -> bool:
+    """Resume `power`'s active-turn watchdog after escalation or `[PAUSE]`."""
+    canon = normalize_role(power)
+    if not canon:
+        return False
+    cur = time.time() if now is None else float(now)
+    found = _parallel_lane_for(runtime, canon)
+    if found is not None:
+        _, lane = found
+        lane["paused"] = False
+        lane["since"] = cur
+        if not runtime.get("activePower"):
+            _sync_primary_active_from_parallel(runtime)
+        return True
+    if not runtime.get("activePower") and (runtime.get("impulse") or {}).get("power") == canon:
+        set_active_power(runtime, canon, now=cur)
+        return True
+    return False
+
+
+def get_impulse_ledger(runtime: Optional[dict], power: Optional[str] = None) -> dict:
+    """Return `power`'s active impulse ledger (per-lane during parallel mode, else `runtime['impulse']`)."""
+    if not isinstance(runtime, dict):
+        return default_impulse_ledger(power)
+    canon = normalize_role(power) if power else None
+    par = runtime.get("parallel")
+    if isinstance(par, dict) and canon:
+        imps = par.get("impulses") or {}
+        if canon in imps and isinstance(imps[canon], dict):
+            return imps[canon]
+        if _parallel_lane_for(runtime, canon) is not None:
+            return default_impulse_ledger(canon)
+    imp = runtime.get("impulse")
+    return imp if isinstance(imp, dict) else default_impulse_ledger(canon)
+
+
+def save_impulse_ledger(runtime: dict, power: Optional[str], imp: dict) -> None:
+    """Persist `imp` into `power`'s parallel lane ledger if active, else `runtime['impulse']`."""
+    canon = normalize_role(power) if power else normalize_role(str(imp.get("power") or ""))
+    par = runtime.get("parallel")
+    if isinstance(par, dict) and canon and (
+        _parallel_lane_for(runtime, canon) is not None or canon in (par.get("impulses") or {})
+    ):
+        par.setdefault("impulses", {})[canon] = imp
+        if runtime.get("activePower") == canon:
+            runtime["impulse"] = imp
+        return
+    runtime["impulse"] = imp
+
+
+def get_impulse_passers(runtime: Optional[dict], actor: Optional[str] = None) -> List[str]:
+    """Return `[PASS IMPULSE]` opt-outs for `actor`'s current impulse (lane-scoped during parallel mode)."""
+    if not isinstance(runtime, dict):
+        return []
+    found = _parallel_lane_for(runtime, actor)
+    if found is not None:
+        return list(found[1].get("impulsePassers") or [])
+    return list(runtime.get("impulsePassers") or [])
+
+
+def add_impulse_passer(runtime: dict, owner: Optional[str], sender: str) -> None:
+    """Record `sender` as `[PASS IMPULSE]` for `owner`'s current impulse (lane-scoped during parallel mode)."""
+    found = _parallel_lane_for(runtime, owner)
+    if found is not None:
+        lst = list(found[1].get("impulsePassers") or [])
+        if sender not in lst:
+            lst.append(sender)
+        found[1]["impulsePassers"] = lst
+        return
+    lst = list(runtime.get("impulsePassers") or [])
+    if sender not in lst:
+        lst.append(sender)
+    runtime["impulsePassers"] = lst
 
 
 def set_active_power(
@@ -601,6 +884,9 @@ def transition_runtime_phase(
         runtime["phase"] = phase
     if clear_active:
         set_active_power(runtime, None)
+        runtime["parallel"] = None
+        if isinstance(runtime.get("barriers"), dict):
+            runtime["barriers"].pop(PARALLEL_CHECK_OWNER, None)
     if clear_impulse:
         reset_impulse_ledger(runtime)
         runtime["impulsePassers"] = []
@@ -640,16 +926,16 @@ def record_impulse_card(
     free_build_remaining: int = 0,
 ) -> dict:
     # Off-turn card plays (e.g. Here I Stand during Papacy's impulse) must never clobber the active power's impulse.
-    active = runtime.get("activePower")
-    cur_imp = runtime.get("impulse") if isinstance(runtime.get("impulse"), dict) else {}
-    if (active and active != power) or (
+    active_powers = get_active_powers(runtime, include_paused=True)
+    cur_imp = get_impulse_ledger(runtime, power)
+    if (active_powers and power not in active_powers) or (
         "here i stand" in norm_key(card_title)
         and cur_imp.get("power")
         and cur_imp.get("power") != power
         and cur_imp.get("card")
     ):
         return record_combat_card(runtime, power, card_title)
-    imp = runtime.get("impulse")
+    imp = cur_imp
     if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
         imp = default_impulse_ledger(power)
     imp["power"] = power
@@ -672,7 +958,7 @@ def record_impulse_card(
         imp["freeBuildKind"] = free_build_kind
         imp["freeBuildRemaining"] = int(free_build_remaining)
         imp["freeBuildCard"] = card_title
-    runtime["impulse"] = imp
+    save_impulse_ledger(runtime, power, imp)
     return imp
 
 
@@ -680,15 +966,39 @@ def record_combat_card(
     runtime: dict,
     power: str,
     card_title: str,
+    *,
+    target_power: Optional[str] = None,
 ) -> dict:
     """Record a Response, Combat, or off-turn card played during the active impulse without overwriting the impulse card."""
-    imp = runtime.get("impulse")
+    resolved_target = normalize_role(target_power) if target_power else None
+    par = runtime.get("parallel")
+    if not resolved_target and isinstance(par, dict):
+        # Prefer owner of any live react barrier involving `power`
+        cur_now = time.time()
+        for owner, b in (runtime.get("barriers") or {}).items():
+            if not isinstance(b, dict) or _is_barrier_expired(b, cur_now) or b.get("kind") != "react":
+                continue
+            if owner in MAJOR_POWERS and (
+                power in (b.get("pending") or []) or power in (b.get("order") or [])
+            ):
+                resolved_target = owner
+                break
+        if not resolved_target:
+            rel = par.get("religion") or {}
+            ott = par.get("ottoman") or {}
+            if ("here i stand" in norm_key(card_title) or power in RELIGION_PARALLEL_POWERS) and not rel.get("done") and rel.get("current"):
+                resolved_target = rel["current"]
+            elif not ott.get("done") and ott.get("current"):
+                resolved_target = ott["current"]
+            elif not rel.get("done") and rel.get("current"):
+                resolved_target = rel["current"]
+    imp = get_impulse_ledger(runtime, resolved_target)
     if not isinstance(imp, dict):
-        imp = default_impulse_ledger(runtime.get("activePower"))
+        imp = default_impulse_ledger(resolved_target or runtime.get("activePower"))
     cards = list(imp.get("combatCards") or [])
     cards.append({"power": power, "card": card_title})
     imp["combatCards"] = cards
-    runtime["impulse"] = imp
+    save_impulse_ledger(runtime, resolved_target, imp)
     return imp
 
 
@@ -699,14 +1009,14 @@ def record_impulse_cp(
     *,
     clear_naval_move: bool = True,
 ) -> Tuple[dict, Optional[str]]:
-    imp = runtime.get("impulse")
+    imp = get_impulse_ledger(runtime, power)
     if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
         imp = default_impulse_ledger(power)
     imp["power"] = power
     imp["cpSpent"] = int(imp.get("cpSpent") or 0) + int(cp_delta)
     if clear_naval_move:
         imp["navalMovedIds"] = []
-    runtime["impulse"] = imp
+    save_impulse_ledger(runtime, power, imp)
     warn: Optional[str] = None
     budget = imp.get("cpBudget")
     if budget is not None and imp["cpSpent"] > int(budget):
@@ -725,8 +1035,8 @@ def record_override_audit(
     *,
     now: Optional[float] = None,
 ) -> dict:
-    """Append an audited rule override entry into `runtime['impulse']['overrides']`."""
-    imp = runtime.get("impulse")
+    """Append an audited rule override entry into the active power's impulse ledger."""
+    imp = get_impulse_ledger(runtime, power)
     if not isinstance(imp, dict):
         imp = default_impulse_ledger(power if power in MAJOR_POWERS else None)
     entry = {
@@ -738,7 +1048,7 @@ def record_override_audit(
     ov = list(imp.get("overrides") or [])
     ov.append(entry)
     imp["overrides"] = ov[-20:]
-    runtime["impulse"] = imp
+    save_impulse_ledger(runtime, power, imp)
     return entry
 
 
@@ -995,6 +1305,447 @@ def format_on_deck_message(
     return msg
 
 
+def can_open_parallel_religion_check(
+    *,
+    phase: str,
+    from_power: str,
+    next_power: Optional[str],
+    phase_ended: bool,
+    consecutive_passes: int,
+    human_power: Optional[str],
+    panes: Dict[str, str],
+    hand_counts: Optional[Dict[str, int]] = None,
+    enabled: bool = True,
+) -> Tuple[bool, List[str]]:
+    """
+    Return `(eligible, rel_powers)` indicating whether the post-France religious-only
+    parallel check with Ottoman should open.
+
+    Triggers in Action Phase whenever the baton crosses from a non-religious power
+    (normally France, or earlier if France had 0 cards) into Papacy/Protestant, provided:
+    - parallel religion is enabled,
+    - Ottoman is mathematically guaranteed to get an impulse even if Papacy & Protestant both pass,
+    - Ottoman has >= 1 card (or is Human),
+    - every active religious power is an AI with a registered tmux pane (never auto-polls Human),
+    - and Ottoman (if AI) has a registered tmux pane.
+    """
+    if not enabled or (phase or "").strip().lower() != "action" or phase_ended:
+        return False, []
+    from_canon = normalize_role(from_power)
+    next_canon = normalize_role(next_power) if next_power else None
+    if not from_canon or from_canon in RELIGION_PARALLEL_POWERS:
+        return False, []
+    if next_canon not in RELIGION_PARALLEL_POWERS:
+        return False, []
+    human_canon = normalize_role(human_power) if human_power else None
+    counts = hand_counts or {}
+
+    slots_before_ottoman = 2 if next_canon == "Papacy" else 1
+    if int(consecutive_passes or 0) + slots_before_ottoman >= 6:
+        return False, []
+
+    if human_canon != "Ottoman":
+        if counts.get("Ottoman", 1) == 0:
+            return False, []
+        if "Ottoman" not in panes:
+            return False, []
+
+    candidates = ["Papacy", "Protestant"] if next_canon == "Papacy" else ["Protestant"]
+    rel_powers: List[str] = []
+    for p in candidates:
+        if p == human_canon:
+            return False, []
+        if p == next_canon or counts.get(p, 1) > 0:
+            if p not in panes:
+                return False, []
+            rel_powers.append(p)
+    if not rel_powers:
+        return False, []
+    return True, rel_powers
+
+
+def open_parallel_religion_check(
+    runtime: dict,
+    *,
+    from_power: str,
+    rel_powers: List[str],
+    consec_before_fork: int,
+    pre_skipped: Optional[List[str]] = None,
+    hand_counts: Optional[Dict[str, int]] = None,
+    timeout_sec: float = 600.0,
+    now: Optional[float] = None,
+) -> dict:
+    """Open the `parallel_check` barrier asking active religious power(s) whether they are religious-only."""
+    cur = time.time() if now is None else float(now)
+    pre_outcomes: Dict[str, dict] = {}
+    for sp in pre_skipped or []:
+        if sp in RELIGION_PARALLEL_POWERS:
+            pre_outcomes[sp] = {
+                "power": sp,
+                "summary": "PASS (0 cards)",
+                "passed": True,
+                "autoSkipped": True,
+                "ts": cur,
+            }
+    lbl = f"Religious-only parallel check ({'/'.join(rel_powers)} || Ottoman)"
+    barrier, _ = open_barrier(
+        runtime,
+        kind="parallel_check",
+        owner=PARALLEL_CHECK_OWNER,
+        label=lbl,
+        trigger="parallel_religion",
+        explicit_targets=list(rel_powers),
+        secret_targets=[],
+        mask_secret_passes=False,
+        order=list(rel_powers),
+        timeout_sec=timeout_sec,
+        interrupt_on_action=False,
+        now=cur,
+        meta={
+            "fromPower": normalize_role(from_power) or from_power,
+            "consecBeforeFork": int(consec_before_fork),
+            "relPowers": list(rel_powers),
+            "preSkipped": [p for p in (pre_skipped or []) if p in RELIGION_PARALLEL_POWERS],
+            "outcomes": pre_outcomes,
+            "handCounts": dict(hand_counts or {}),
+        },
+    )
+    return barrier
+
+
+def _activate_parallel_from_check(runtime: dict, barrier: dict, *, now: float) -> dict:
+    """Promote a confirmed `parallel_check` barrier into active dual-lane `runtime['parallel']` state."""
+    meta = barrier.get("meta") if isinstance(barrier.get("meta"), dict) else {}
+    rel_powers = [
+        p
+        for p in (normalize_role(str(x)) for x in (meta.get("relPowers") or RELIGION_PARALLEL_POWERS))
+        if p in RELIGION_PARALLEL_POWERS
+    ] or list(RELIGION_PARALLEL_POWERS)
+    outcomes = dict(meta.get("outcomes") or {})
+    remaining_rel = [p for p in rel_powers if p not in outcomes]
+    cur_active = runtime.get("activePower")
+    rel_current = cur_active if cur_active in remaining_rel else (remaining_rel[0] if remaining_rel else None)
+    rel_done = rel_current is None
+
+    impulses: Dict[str, dict] = {"Ottoman": default_impulse_ledger("Ottoman")}
+    rel_since: Optional[float] = None
+    rel_passers: List[str] = []
+    if rel_current:
+        cur_imp = runtime.get("impulse")
+        if isinstance(cur_imp, dict) and cur_imp.get("power") == rel_current:
+            impulses[rel_current] = _normalize_impulse_ledger(cur_imp, fallback_power=rel_current)
+        else:
+            impulses[rel_current] = default_impulse_ledger(rel_current)
+        if runtime.get("activePower") == rel_current and runtime.get("activeSince") is not None:
+            rel_since = float(runtime["activeSince"])
+        else:
+            rel_since = now
+        rel_passers = list(runtime.get("impulsePassers") or [])
+
+    runtime["parallel"] = {
+        "kind": "religion_ottoman",
+        "startedAt": now,
+        "consecBeforeFork": int(meta.get("consecBeforeFork", 0) or 0),
+        "religion": {
+            "order": rel_powers,
+            "current": rel_current,
+            "since": rel_since,
+            "paused": False,
+            "done": rel_done,
+            "impulsePassers": rel_passers,
+        },
+        "ottoman": {
+            "current": "Ottoman",
+            "since": now,
+            "paused": False,
+            "done": False,
+            "impulsePassers": [],
+        },
+        "outcomes": outcomes,
+        "impulses": impulses,
+    }
+    runtime["onDeckPower"] = None
+    runtime.setdefault("barriers", {}).pop(PARALLEL_CHECK_OWNER, None)
+    _sync_primary_active_from_parallel(runtime)
+    ott_hist = get_recent_baton_history(runtime, for_power="Ottoman", limit=DEFAULT_BATON_RECAP_LIMIT)
+    return {
+        "status": "activated",
+        "relPowers": rel_powers,
+        "religionCurrent": rel_current,
+        "religionDone": rel_done,
+        "ottomanHistory": ott_hist,
+    }
+
+
+def record_parallel_check_reply(
+    runtime: dict,
+    sender: str,
+    decision: str,
+    *,
+    note: str = "",
+    now: Optional[float] = None,
+) -> dict:
+    """
+    Record `sender`'s `'religious'` or `'sequential'` reply to the active `parallel_check` barrier.
+    Returns a dict with `status` in `('closed', 'not_pending', 'sequential', 'waiting', 'activated')`.
+    """
+    cur = time.time() if now is None else float(now)
+    canon = normalize_role(sender) or sender
+    barriers = runtime.setdefault("barriers", {})
+    barrier = barriers.get(PARALLEL_CHECK_OWNER)
+    if barrier is None or _is_barrier_expired(barrier, cur) or barrier.get("kind") != "parallel_check":
+        if barrier is not None and _is_barrier_expired(barrier, cur):
+            barriers.pop(PARALLEL_CHECK_OWNER, None)
+        return {"status": "closed", "sender": canon}
+
+    pending = list(barrier.get("pending") or [])
+    if canon not in pending:
+        return {"status": "not_pending", "sender": canon, "pending": pending}
+
+    clean_note = sanitize_single_line(note)
+    dec_norm = decision.strip().lower()
+    if dec_norm == "sequential":
+        barriers.pop(PARALLEL_CHECK_OWNER, None)
+        return {
+            "status": "sequential",
+            "sender": canon,
+            "note": clean_note,
+            "wasActive": runtime.get("activePower") == canon,
+        }
+
+    replies = dict(barrier.get("replies") or {})
+    replies[canon] = f"[RELIGIOUS] {clean_note}".strip() if clean_note else "[RELIGIOUS]"
+    pending.remove(canon)
+    barrier["replies"] = replies
+    barrier["pending"] = pending
+
+    if not pending:
+        activated = _activate_parallel_from_check(runtime, barrier, now=cur)
+        activated["sender"] = canon
+        activated["note"] = clean_note
+        return activated
+
+    barriers[PARALLEL_CHECK_OWNER] = barrier
+    return {
+        "status": "waiting",
+        "sender": canon,
+        "pending": pending,
+        "note": clean_note,
+        "wasActive": runtime.get("activePower") == canon,
+    }
+
+
+def cancel_parallel_state(runtime: dict) -> dict:
+    """GM escape hatch: cancel any active `parallel_check` barrier and/or active `parallel` fork."""
+    had_check = bool((runtime.get("barriers") or {}).pop(PARALLEL_CHECK_OWNER, None))
+    par = runtime.get("parallel")
+    had_parallel = isinstance(par, dict)
+    if had_parallel:
+        rel = par.get("religion") or {}
+        ott = par.get("ottoman") or {}
+        if not rel.get("done") and rel.get("current"):
+            active_p = rel["current"]
+            active_imp = (par.get("impulses") or {}).get(active_p)
+            active_since = rel.get("since")
+        elif not ott.get("done") and ott.get("current"):
+            active_p = ott["current"]
+            active_imp = (par.get("impulses") or {}).get(active_p)
+            active_since = ott.get("since")
+        else:
+            active_p = None
+            active_imp = None
+            active_since = None
+        runtime["parallel"] = None
+        runtime["activePower"] = active_p
+        runtime["activeSince"] = active_since
+        if isinstance(active_imp, dict):
+            runtime["impulse"] = active_imp
+    return {"hadCheck": had_check, "hadParallel": had_parallel, "activePower": runtime.get("activePower")}
+
+
+def format_parallel_check_messages(
+    *,
+    from_power: str,
+    summary: str,
+    rel_powers: List[str],
+    skipped: List[str],
+    active_history: List[dict],
+    waiting_history: Optional[List[dict]] = None,
+) -> Dict[str, str]:
+    """Build crisp simultaneous messages for the active religious power and waiting religious power."""
+    out: Dict[str, str] = {}
+    if not rel_powers:
+        return out
+    first = rel_powers[0]
+    skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
+    sum_p = summary if (not summary or summary[-1] in ".!?") else f"{summary}."
+
+    first_recap = format_baton_recap(active_history, current_phase="action") if len(active_history) > 1 else ""
+    first_recap_tail = f" || Recent impulses ({len(active_history)}): {first_recap}" if first_recap else ""
+    out[first] = (
+        f"[PARALLEL CHECK + YOUR IMPULSE] {from_power}: {sum_p}{skip_note} Your impulse! "
+        f"Before/as you start, if you're confident you will do ONLY religious actions (or pass) this impulse "
+        f"(no military/naval moves or cards/events affecting Ottoman), run `./his respond religious` "
+        f"(else `./his respond sequential`), then execute your impulse immediately — no need to wait!"
+        f"{first_recap_tail}"
+    )
+
+    if len(rel_powers) > 1:
+        second = rel_powers[1]
+        sec_hist = waiting_history if waiting_history is not None else active_history
+        sec_recap = format_baton_recap(sec_hist, current_phase="action") if sec_hist else ""
+        sec_recap_tail = f" || Prior impulses ({len(sec_hist)}): {sec_recap}" if sec_recap else ""
+        out[second] = (
+            f"[PARALLEL CHECK] {from_power} finished ({summary}). "
+            f"Are you confident you will do ONLY religious actions (or pass) on your upcoming impulse "
+            f"(even after {first}'s religious impulse; no military moves or cards/events affecting Ottoman)? "
+            f"Reply `./his respond religious` or `./his respond sequential` so Ottoman can run in parallel. "
+            f"Do NOT mutate board state until {first} hands you the baton."
+            f"{sec_recap_tail}"
+        )
+    return out
+
+
+def format_parallel_ottoman_message(
+    *,
+    rel_powers: List[str],
+    religion_current: Optional[str],
+    ottoman_history: List[dict],
+    for_human: bool = False,
+) -> str:
+    """Build the parallel baton message waking Ottoman (or GM if Human plays Ottoman)."""
+    rel_lbl = " & ".join(rel_powers)
+    cur_note = f" ({religion_current} active now)" if religion_current else ""
+    recap = format_baton_recap(ottoman_history, current_phase="action") if ottoman_history else ""
+    recap_tail = f" || Prior impulses ({len(ottoman_history)}): {recap}" if recap else ""
+    if for_human:
+        return (
+            f"[PARALLEL IMPULSE] {rel_lbl} confirmed religious-only impulses{cur_note}. "
+            f"Next: Ottoman (Human) — can execute Ottoman impulse in parallel now!{recap_tail}"
+        )
+    return (
+        f"[PARALLEL IMPULSE] {rel_lbl} confirmed religious-only impulses and are resolving in parallel{cur_note} — "
+        f"take your Ottoman impulse now! (Avoid targeting Papacy/Protestant on-board until they finish; "
+        f"if you must interact with them, pause to GM.) Run `./his next \"<summary>\"` when done — "
+        f"baton will join with the religious lane before advancing.{recap_tail}"
+    )
+
+
+def _finalize_parallel_join(
+    runtime: dict,
+    par: dict,
+    *,
+    human_canon: Optional[str],
+    hand_counts: Optional[Dict[str, int]],
+    skip_empty: bool,
+    pre_skipped: List[str],
+    trigger_summary: str,
+    now: float,
+) -> dict:
+    """Join completed religion & Ottoman parallel lanes in canonical order and advance past Ottoman."""
+    outcomes = par.get("outcomes") or {}
+    ott_out = outcomes.get("Ottoman")
+    if isinstance(ott_out, dict):
+        record_baton_entry(
+            runtime,
+            power="Ottoman",
+            phase="action",
+            summary=ott_out.get("summary") or "impulse complete",
+            passed=bool(ott_out.get("passed", False)),
+            auto_skipped=bool(ott_out.get("autoSkipped", False)),
+            now=float(ott_out.get("ts") or now),
+        )
+
+    consec_passes = int(par.get("consecBeforeFork", 0) or 0)
+    for p in ("Papacy", "Protestant", "Ottoman"):
+        out_p = outcomes.get(p)
+        if not isinstance(out_p, dict):
+            continue
+        consec_passes = (consec_passes + 1) if out_p.get("passed") else 0
+
+    runtime["parallel"] = None
+    runtime["impulsePassers"] = []
+    runtime["phase"] = "action"
+    reset_impulse_ledger(runtime)
+
+    counts = hand_counts or {}
+    post_skipped: List[str] = []
+    next_power: Optional[str] = None
+    phase_ended = consec_passes >= 6
+    if not phase_ended:
+        start_idx = MAJOR_POWERS.index("Ottoman")
+        for offset in range(1, 7):
+            cand = MAJOR_POWERS[(start_idx + offset) % 6]
+            if cand == human_canon:
+                next_power = cand
+                break
+            if skip_empty and (counts.get(cand, 1) == 0):
+                post_skipped.append(cand)
+                consec_passes += 1
+                if consec_passes >= 6:
+                    phase_ended = True
+                    break
+                continue
+            next_power = cand
+            break
+    runtime["consecutivePasses"] = 0 if phase_ended else consec_passes
+
+    for cand in post_skipped:
+        record_baton_entry(
+            runtime,
+            power=cand,
+            phase="action",
+            summary="PASS (0 cards)",
+            passed=True,
+            auto_skipped=True,
+            now=now,
+        )
+
+    set_active_power(runtime, None if phase_ended else next_power, phase="action", now=now)
+    on_deck_power: Optional[str] = None
+    on_deck_history: List[dict] = []
+    if phase_ended:
+        recent_history = get_recent_baton_history(runtime, phase="action", limit=6)
+        runtime["onDeckPower"] = None
+    else:
+        recent_history = get_recent_baton_history(
+            runtime,
+            for_power=next_power,
+            limit=DEFAULT_BATON_RECAP_LIMIT,
+        )
+        on_deck_power = compute_on_deck_power(
+            active_power=next_power,
+            phase="action",
+            human_power=human_canon,
+            hand_counts=hand_counts,
+            skip_empty=skip_empty,
+            consecutive_passes=consec_passes,
+        )
+        runtime["onDeckPower"] = on_deck_power
+        if on_deck_power:
+            on_deck_history = get_recent_baton_history(
+                runtime,
+                for_power=on_deck_power,
+                limit=DEFAULT_BATON_RECAP_LIMIT,
+            )
+
+    all_skipped = list(pre_skipped) + post_skipped
+    return {
+        "phase": "action",
+        "nextPower": next_power,
+        "onDeckPower": on_deck_power,
+        "onDeckHistory": on_deck_history,
+        "phaseEnded": phase_ended,
+        "skipped": all_skipped,
+        "consecutivePasses": consec_passes,
+        "summary": (ott_out.get("summary") if isinstance(ott_out, dict) else trigger_summary) or trigger_summary,
+        "recentHistory": recent_history,
+        "parallelJoined": True,
+        "parallelWaiting": None,
+        "parallelOutcomes": outcomes,
+    }
+
+
 def advance_baton(
     runtime: dict,
     *,
@@ -1009,9 +1760,10 @@ def advance_baton(
 ) -> dict:
     """
     Advance the baton from `from_power` across `spring`, `dow`, or `action` phase.
-    Records `from_power`'s summary (and any 0-card auto-skips) into the rolling
-    `batonHistory`, clears `impulsePassers` and the impulse ledger, tracks consecutive
-    passes, updates `runtime`, and returns the transition summary + accumulated recap.
+    Handles active dual-lane parallel execution (`Papacy`/`Protestant` || `Ottoman`)
+    and live `parallel_check` barriers cleanly, records `from_power`'s summary (and any
+    0-card auto-skips) into the rolling `batonHistory`, clears lane/impulse state,
+    tracks consecutive passes, and returns the transition summary + accumulated recap.
     """
     norm_phase = (phase or "action").strip().lower()
     if norm_phase not in ("action", "spring", "dow"):
@@ -1022,6 +1774,177 @@ def advance_baton(
         raise ValueError(f"Unknown major power '{from_power}'")
     human_canon = normalize_role(human_power) if human_power else None
     cur_now = time.time() if now is None else float(now)
+
+    # Active dual-lane parallel mode (Action Phase: Papacy/Protestant || Ottoman)
+    par = runtime.get("parallel")
+    if norm_phase == "action" and isinstance(par, dict):
+        rel = par.get("religion") or {}
+        ott = par.get("ottoman") or {}
+        outcomes = par.setdefault("outcomes", {})
+        impulses = par.setdefault("impulses", {})
+        counts = hand_counts or {}
+
+        if not rel.get("done") and rel.get("current") == from_canon:
+            prev_impulse = dict(get_impulse_ledger(runtime, from_canon) or {})
+            recorded = record_baton_entry(
+                runtime,
+                power=from_canon,
+                phase="action",
+                summary=summary,
+                passed=bool(passed),
+                auto_skipped=False,
+                impulse=prev_impulse,
+                now=cur_now,
+            )
+            outcomes[from_canon] = {
+                "power": from_canon,
+                "summary": recorded["summary"],
+                "passed": bool(passed),
+                "autoSkipped": False,
+                "ts": cur_now,
+            }
+            impulses.pop(from_canon, None)
+            rel["impulsePassers"] = []
+
+            skipped_rel: List[str] = []
+            next_rel: Optional[str] = None
+            if from_canon == "Papacy" and "Protestant" not in outcomes:
+                rel_order = rel.get("order") or list(RELIGION_PARALLEL_POWERS)
+                prot_zero = (
+                    "Protestant" not in rel_order
+                    or (skip_empty and human_canon != "Protestant" and counts.get("Protestant", 1) == 0)
+                )
+                if prot_zero:
+                    skipped_rel.append("Protestant")
+                    record_baton_entry(
+                        runtime,
+                        power="Protestant",
+                        phase="action",
+                        summary="PASS (0 cards)",
+                        passed=True,
+                        auto_skipped=True,
+                        now=cur_now,
+                    )
+                    outcomes["Protestant"] = {
+                        "power": "Protestant",
+                        "summary": "PASS (0 cards)",
+                        "passed": True,
+                        "autoSkipped": True,
+                        "ts": cur_now,
+                    }
+                else:
+                    next_rel = "Protestant"
+
+            if next_rel:
+                rel["current"] = next_rel
+                rel["since"] = cur_now
+                rel["paused"] = False
+                impulses[next_rel] = default_impulse_ledger(next_rel)
+                _sync_primary_active_from_parallel(runtime)
+                recent_history = get_recent_baton_history(
+                    runtime,
+                    for_power=next_rel,
+                    limit=DEFAULT_BATON_RECAP_LIMIT,
+                )
+                return {
+                    "phase": "action",
+                    "nextPower": next_rel,
+                    "onDeckPower": None,
+                    "onDeckHistory": [],
+                    "phaseEnded": False,
+                    "skipped": skipped_rel,
+                    "consecutivePasses": int(runtime.get("consecutivePasses", 0) or 0),
+                    "summary": recorded["summary"],
+                    "recentHistory": recent_history,
+                    "parallelLane": "religion",
+                    "parallelWaiting": None,
+                    "parallelJoined": False,
+                }
+
+            rel["current"] = None
+            rel["since"] = None
+            rel["paused"] = False
+            rel["done"] = True
+            if not ott.get("done"):
+                _sync_primary_active_from_parallel(runtime)
+                return {
+                    "phase": "action",
+                    "nextPower": None,
+                    "onDeckPower": None,
+                    "onDeckHistory": [],
+                    "phaseEnded": False,
+                    "skipped": skipped_rel,
+                    "consecutivePasses": int(runtime.get("consecutivePasses", 0) or 0),
+                    "summary": recorded["summary"],
+                    "recentHistory": [],
+                    "parallelLane": "religion",
+                    "parallelWaiting": ott.get("current") or "Ottoman",
+                    "parallelJoined": False,
+                }
+            return _finalize_parallel_join(
+                runtime,
+                par,
+                human_canon=human_canon,
+                hand_counts=hand_counts,
+                skip_empty=skip_empty,
+                pre_skipped=skipped_rel,
+                trigger_summary=recorded["summary"],
+                now=cur_now,
+            )
+
+        if from_canon == "Ottoman" and not ott.get("done") and ott.get("current") == "Ottoman":
+            prev_impulse = dict(get_impulse_ledger(runtime, "Ottoman") or {})
+            clean_sum = clean_baton_summary(
+                summary,
+                power="Ottoman",
+                phase="action",
+                passed=bool(passed),
+                impulse=prev_impulse,
+            )
+            outcomes["Ottoman"] = {
+                "power": "Ottoman",
+                "summary": clean_sum,
+                "passed": bool(passed),
+                "autoSkipped": False,
+                "ts": cur_now,
+            }
+            impulses.pop("Ottoman", None)
+            ott["impulsePassers"] = []
+            ott["current"] = None
+            ott["since"] = None
+            ott["paused"] = False
+            ott["done"] = True
+            if not rel.get("done"):
+                _sync_primary_active_from_parallel(runtime)
+                return {
+                    "phase": "action",
+                    "nextPower": None,
+                    "onDeckPower": None,
+                    "onDeckHistory": [],
+                    "phaseEnded": False,
+                    "skipped": [],
+                    "consecutivePasses": int(runtime.get("consecutivePasses", 0) or 0),
+                    "summary": clean_sum,
+                    "recentHistory": [],
+                    "parallelLane": "ottoman",
+                    "parallelWaiting": rel.get("current") or "Papacy/Protestant",
+                    "parallelJoined": False,
+                }
+            return _finalize_parallel_join(
+                runtime,
+                par,
+                human_canon=human_canon,
+                hand_counts=hand_counts,
+                skip_empty=skip_empty,
+                pre_skipped=[],
+                trigger_summary=clean_sum,
+                now=cur_now,
+            )
+
+        # Fallback (e.g. forced out-of-order baton): clear stale parallel state before proceeding
+        runtime["parallel"] = None
+    elif isinstance(par, dict):
+        runtime["parallel"] = None
 
     prev_impulse = dict(runtime.get("impulse") or {})
     recorded = record_baton_entry(
@@ -1042,6 +1965,7 @@ def advance_baton(
     skipped: List[str] = []
     next_power: Optional[str] = None
     phase_ended = False
+    consec_before_religion: Optional[int] = None
 
     if norm_phase in ("spring", "dow"):
         order = [p for p in MAJOR_POWERS if not (norm_phase == "spring" and p == "Protestant")]
@@ -1059,6 +1983,8 @@ def advance_baton(
         if not phase_ended:
             for offset in range(1, 7):
                 cand = MAJOR_POWERS[(start_idx + offset) % 6]
+                if cand == "Papacy" and consec_before_religion is None and from_canon not in RELIGION_PARALLEL_POWERS:
+                    consec_before_religion = consec_passes
                 if cand == human_canon:
                     next_power = cand
                     break
@@ -1085,6 +2011,43 @@ def advance_baton(
         )
 
     set_active_power(runtime, None if phase_ended else next_power, phase=norm_phase, now=cur_now)
+
+    # Reconcile any live `parallel_check` barrier when Papacy/Protestant advances sequentially
+    parallel_auto_activated: Optional[dict] = None
+    parallel_check_pending: List[str] = []
+    parallel_check_cancelled: Optional[str] = None
+    pcheck = get_live_barrier(runtime, PARALLEL_CHECK_OWNER, now=cur_now)
+    if pcheck is not None and pcheck.get("kind") == "parallel_check":
+        if norm_phase == "action" and from_canon == "Papacy" and not phase_ended and next_power == "Protestant":
+            papacy_reply = str((pcheck.get("replies") or {}).get("Papacy") or "")
+            papacy_confirmed = (parse_parallel_check_reply(papacy_reply) == "religious") or bool(passed)
+            if papacy_confirmed:
+                meta = pcheck.setdefault("meta", {})
+                outcomes_map = meta.setdefault("outcomes", {})
+                outcomes_map["Papacy"] = {
+                    "power": "Papacy",
+                    "summary": recorded["summary"],
+                    "passed": bool(passed),
+                    "autoSkipped": False,
+                    "ts": cur_now,
+                }
+                pend = list(pcheck.get("pending") or [])
+                if "Papacy" in pend:
+                    pend.remove("Papacy")
+                    pcheck["pending"] = pend
+                    pcheck.setdefault("replies", {})["Papacy"] = "[RELIGIOUS] (passed)"
+                if not pend:
+                    parallel_auto_activated = _activate_parallel_from_check(runtime, pcheck, now=cur_now)
+                else:
+                    parallel_check_pending = pend
+            else:
+                runtime.setdefault("barriers", {}).pop(PARALLEL_CHECK_OWNER, None)
+                parallel_check_cancelled = "Papacy finished without confirming religious-only"
+        else:
+            runtime.setdefault("barriers", {}).pop(PARALLEL_CHECK_OWNER, None)
+            if from_canon == "Protestant":
+                parallel_check_cancelled = "Protestant finished sequentially"
+
     on_deck_power: Optional[str] = None
     on_deck_history: List[dict] = []
     if phase_ended:
@@ -1096,21 +2059,22 @@ def advance_baton(
             for_power=next_power,
             limit=DEFAULT_BATON_RECAP_LIMIT,
         )
-        on_deck_power = compute_on_deck_power(
-            active_power=next_power,
-            phase=norm_phase,
-            human_power=human_canon,
-            hand_counts=hand_counts,
-            skip_empty=skip_empty,
-            consecutive_passes=consec_passes,
-        )
-        runtime["onDeckPower"] = on_deck_power
-        if on_deck_power:
-            on_deck_history = get_recent_baton_history(
-                runtime,
-                for_power=on_deck_power,
-                limit=DEFAULT_BATON_RECAP_LIMIT,
+        if parallel_auto_activated is None:
+            on_deck_power = compute_on_deck_power(
+                active_power=next_power,
+                phase=norm_phase,
+                human_power=human_canon,
+                hand_counts=hand_counts,
+                skip_empty=skip_empty,
+                consecutive_passes=consec_passes,
             )
+            runtime["onDeckPower"] = on_deck_power
+            if on_deck_power:
+                on_deck_history = get_recent_baton_history(
+                    runtime,
+                    for_power=on_deck_power,
+                    limit=DEFAULT_BATON_RECAP_LIMIT,
+                )
     return {
         "phase": norm_phase,
         "nextPower": next_power,
@@ -1119,8 +2083,14 @@ def advance_baton(
         "phaseEnded": phase_ended,
         "skipped": skipped,
         "consecutivePasses": consec_passes,
+        "consecBeforeReligion": consec_before_religion,
         "summary": recorded["summary"],
         "recentHistory": recent_history,
+        "parallelJoined": False,
+        "parallelWaiting": None,
+        "parallelAutoActivated": parallel_auto_activated,
+        "parallelCheckPending": parallel_check_pending,
+        "parallelCheckCancelled": parallel_check_cancelled,
     }
 
 
@@ -1215,7 +2185,8 @@ def find_pending_barrier_for_role(
             continue
         pending = barrier.get("pending") or []
         if canon in pending:
-            prio = 0 if barrier.get("kind") == "react" else 1
+            bkind = barrier.get("kind")
+            prio = 0 if bkind == "react" else (1 if bkind == "parallel_check" else 2)
             created = float(barrier.get("createdAt") or 0.0)
             matches.append((prio, -created, owner, barrier))
     if not matches:
@@ -1254,6 +2225,7 @@ def open_barrier(
     secret_targets: Optional[List[str]] = None,
     mask_secret_passes: bool = False,
     interrupt_on_action: bool = False,
+    meta: Optional[dict] = None,
     now: Optional[float] = None,
 ) -> Tuple[dict, Optional[dict]]:
     cur = time.time() if now is None else now
@@ -1277,6 +2249,8 @@ def open_barrier(
         "createdAt": cur,
         "expiresAt": cur + timeout_sec,
     }
+    if meta is not None:
+        barrier["meta"] = dict(meta)
     barriers[owner] = barrier
     return barrier, replaced
 
@@ -1363,10 +2337,7 @@ def record_barrier_reply(
 
     kind = raw_barrier.get("kind", "poll")
     if kind == "react" and is_impulse_pass_reply(message):
-        imp_passers = list(runtime.get("impulsePassers") or [])
-        if sender not in imp_passers:
-            imp_passers.append(sender)
-        runtime["impulsePassers"] = imp_passers
+        add_impulse_passer(runtime, owner, sender)
 
     mask_secret = bool(raw_barrier.get("maskSecretPasses", kind == "react"))
     default_label = "active reaction" if kind == "react" else "active poll"
@@ -1376,21 +2347,29 @@ def record_barrier_reply(
     total = len(raw_barrier.get("order") or [])
     got = len(replies)
 
+    def _refresh_owner_since() -> None:
+        if kind != "react":
+            return
+        found_lane = _parallel_lane_for(runtime, owner)
+        if found_lane is not None and not found_lane[1].get("paused"):
+            found_lane[1]["since"] = cur
+        if runtime.get("activePower") == owner:
+            runtime["activeSince"] = cur
+
     if not pending:
         barriers.pop(owner, None)
-        if kind == "react" and runtime.get("activePower") == owner:
-            runtime["activeSince"] = cur
+        _refresh_owner_since()
         if (
             kind == "react"
             and raw_barrier.get("trigger") == "event"
             and raw_barrier.get("eventCard")
             and all(is_pass_reply(txt) for txt in replies.values())
         ):
-            imp = runtime.get("impulse")
+            imp = get_impulse_ledger(runtime, owner if owner in MAJOR_POWERS else None)
             if not isinstance(imp, dict):
                 imp = default_impulse_ledger(owner if owner in MAJOR_POWERS else None)
             imp["eventReactCleared"] = str(raw_barrier["eventCard"])
-            runtime["impulse"] = imp
+            save_impulse_ledger(runtime, owner if owner in MAJOR_POWERS else None, imp)
         if raw_barrier.get("interrupted") and is_pass:
             if mask_secret:
                 status_msg = f"Recorded final [PASS] for reaction '{label}'."
@@ -1405,8 +2384,7 @@ def record_barrier_reply(
     if interrupt_on_action and not is_pass:
         raw_barrier["interrupted"] = True
         barriers[owner] = raw_barrier
-        if kind == "react" and runtime.get("activePower") == owner:
-            runtime["activeSince"] = cur
+        _refresh_owner_since()
         interrupt_prefix = "REACT INTERRUPT" if kind == "react" else "POLL INTERRUPT"
         summary = format_barrier_summary(raw_barrier, prefix=interrupt_prefix)
         status_msg = f"Recorded reply for '{label}' — interrupt delivered to {owner}."

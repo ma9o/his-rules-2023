@@ -33,6 +33,7 @@ from his_cli.domain import (
     exact_refo_win_prob,
     extract_active_debaters,
     extract_diplomacy,
+    extract_foreign_wars,
     extract_rulers,
     filter_spaces,
     find_shortest_land_path,
@@ -58,6 +59,7 @@ from his_cli.infra import (
     cursor_path_for,
     default_impulse_ledger,
     format_baton_recap,
+    get_impulse_ledger,
     get_recent_baton_history,
     http_get_json,
     http_post_json,
@@ -69,6 +71,7 @@ from his_cli.infra import (
     record_impulse_cp,
     repo_root,
     roll_vassal_dice,
+    save_impulse_ledger,
     save_seen_card_ids,
     split_csv_args,
     update_impulse_runtime,
@@ -84,6 +87,7 @@ from .context import (
     emit_rule_warnings,
     enforce_power_ownership,
     extract_hand_card_info,
+    extract_meta_slots,
     filter_noop_free_audit,
     format_runtime_status_lines,
     is_gm_caller,
@@ -105,6 +109,7 @@ def _print_status_from_state(
     rulers: Optional[Dict[str, str]] = None,
     wars: Optional[List[str]] = None,
     allies: Optional[List[str]] = None,
+    foreign_wars: Optional[List[dict]] = None,
     rt: Optional[dict] = None,
 ) -> None:
     turn = (state.get("turn") or {}).get("turn", "?")
@@ -172,15 +177,32 @@ def _print_status_from_state(
 
     captives: List[str] = []
     minus_cards: List[str] = []
+    bonus_zone_owners = {
+        "Ottoman Bonus VP": "Ottoman",
+        "Hapsburg Bonus VP": "Hapsburgs",
+        "English Bonus VP": "England",
+        "French Bonus VP": "France",
+        "Papacy Bonus VP": "Papacy",
+        "Protestant Bonus VP": "Protestant",
+    }
     for p in pc_map.get("pieces") or []:
         bn = str(p.get("basicName") or "")
         nm = str(p.get("name") or "")
         props = p.get("properties") or {}
         loc = str(p.get("location") or p.get("zone") or "")
-        if "Captured" in props or bn in LEADER_OWNERS:
+        zn = str(p.get("zone") or "")
+        cap_prop = str(props.get("Captured") or "").strip().lower()
+        if cap_prop == "true":
             captives.append(f"{bn or nm} (@ {loc})")
+        elif bn in LEADER_OWNERS and cap_prop != "false":
+            box_owner = bonus_zone_owners.get(zn)
+            if box_owner and box_owner != LEADER_OWNERS.get(bn):
+                captives.append(f"{bn or nm} (@ {loc})")
         elif "-1 Card" in bn or "-1 Card" in nm or "Fugger" in bn:
             minus_cards.append(f"{bn or nm} (@ {loc})")
+
+    if foreign_wars is None:
+        foreign_wars = extract_foreign_wars(live_map, pc_map)
 
     special_markers: List[str] = []
     for p in live_map.get("pieces") or []:
@@ -208,6 +230,15 @@ def _print_status_from_state(
         flags.append("HenryDead")
     if captives:
         flags.append("Captives=" + ", ".join(captives))
+    if foreign_wars:
+        fw_strs = []
+        for fw in foreign_wars:
+            ldrs = f"+{','.join(l['name'] for l in fw['leaders'])}" if fw.get("leaders") else ""
+            reb = " [REBUILD]" if fw.get("mandatoryRebuild") else ""
+            fw_strs.append(
+                f"{fw['title']}({fw['targetPower']} {fw['friendlyTotal']}/{fw['requiredFriendly']}{ldrs} vs {fw['enemyTotal']} {fw['enemyLabel']}){reb}"
+            )
+        flags.append("ForeignWars=" + "; ".join(fw_strs))
     if minus_cards:
         flags.append("CardMods=" + ", ".join(minus_cards))
     if jesuits:
@@ -569,7 +600,8 @@ def cmd_hand(args: argparse.Namespace, ctx: CliContext) -> int:
         print(json.dumps(data, indent=2))
         return 0
     show_ids = is_gm_caller(ctx) or bool(getattr(args, "ids", False))
-    print_hand_cards(side, data.get("pieces") or [], brief=bool(args.brief), show_ids=show_ids)
+    brief = bool(args.brief) and not bool(getattr(args, "full_hand", False))
+    print_hand_cards(side, data.get("pieces") or [], brief=brief, show_ids=show_ids)
     return 0
 
 
@@ -624,6 +656,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
     decoded, sea_pieces = decode_spaces(live_map, map_json)
     diplo = DiplomacyState.from_map(live_map)
     rulers = extract_rulers(pc_map)
+    foreign_wars = extract_foreign_wars(live_map, pc_map)
     all_forces = compute_all_forces(decoded, sea_pieces, diplo) if not compact else None
 
     forces: Optional[dict] = None
@@ -635,7 +668,9 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
         hand_accessible = bool(hdata.get("accessible") and "pieces" in hdata)
         hand_pieces = hdata.get("pieces") or []
         forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_map.get("pieces") or [])
-        alerts = compute_sitrep_alerts(target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map)
+        alerts = compute_sitrep_alerts(
+            target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map, foreign_wars=foreign_wars
+        )
 
     turn_start_bundle: Optional[dict] = None
     if turn_start:
@@ -677,6 +712,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             "logOmitted": omitted_local,
             "logEntries": shown_entries,
             "recentImpulses": recent_impulses,
+            "foreignWars": foreign_wars,
         }
         if all_forces is not None:
             out["allForces"] = all_forces
@@ -695,6 +731,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
         rulers=rulers,
         wars=diplo.wars,
         allies=diplo.allies,
+        foreign_wars=foreign_wars,
         rt=rt,
     )
 
@@ -763,6 +800,15 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
                 print("  Sieges: " + ", ".join(forces["sieges"]))
             if forces["unrestSpaces"]:
                 print("  Unrest: " + ", ".join(forces["unrestSpaces"]))
+            own_fws = [fw for fw in foreign_wars if fw.get("targetPower") == target_power]
+            for fw in own_fws:
+                f_bits = ", ".join(f"{v} {k}" for k, v in sorted((fw.get("friendlyCounts") or {}).items())) or "0 units"
+                ldr_s = f" + {', '.join(format_leader_badge(l['name']) for l in fw['leaders'])}" if fw.get("leaders") else ""
+                reb_s = f" [MANDATORY REBUILD -{fw['deficit']}]" if fw.get("mandatoryRebuild") else ""
+                print(
+                    f"  Foreign: {fw['title']} ({fw['friendlyTotal']}/{fw['requiredFriendly']}: {f_bits}{ldr_s}; "
+                    f"{fw['friendlyDice']}d6 vs {fw['enemyTotal']} {fw['enemyLabel']}){reb_s}"
+                )
             pool_s = forces.get("pool") or {}
             if pool_s:
                 denoms = ", ".join(f"{v}x{k}" for k, v in pool_s.get("landCounters", {}).items()) or "none"
@@ -808,10 +854,14 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def cmd_forces(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
-    live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
+    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
+    maps = state.get("maps") or {}
+    live_map = maps.get("Map") or {}
+    pc_map = maps.get("Power Cards") or {}
     decoded, sea_pieces = decode_spaces(live_map, map_json)
     diplo = DiplomacyState.from_map(live_map)
     all_forces = compute_all_forces(decoded, sea_pieces, diplo)
+    foreign_wars = extract_foreign_wars(live_map, pc_map)
 
     raw_power = args.power or getattr(args, "power_pos", None)
     filter_power = normalize_power(raw_power) if raw_power else None
@@ -824,8 +874,15 @@ def cmd_forces(args: argparse.Namespace, ctx: CliContext) -> int:
             filter_power: all_forces.get(filter_power)
             or {"power": filter_power, "armies": [], "navalPorts": [], "navalSeas": [], "sieges": []}
         }
+        shown_fws = [fw for fw in foreign_wars if fw.get("targetPower") == filter_power]
     else:
         filtered = all_forces
+        shown_fws = foreign_wars
+
+    for fw in shown_fws:
+        tp = fw.get("targetPower")
+        if tp in filtered:
+            filtered[tp].setdefault("foreignWars", []).append(fw)
 
     if ctx.as_json:
         print(json.dumps(filtered, indent=2))
@@ -834,11 +891,22 @@ def cmd_forces(args: argparse.Namespace, ctx: CliContext) -> int:
     lines = format_all_forces_lines(filtered)
     title = f"=== {filter_power} Forces ===" if filter_power else "=== All Forces on Map ==="
     print(title)
-    if not lines:
+    if not lines and not shown_fws:
         print("  (no units on map)")
     else:
         for ln in lines:
             print(ln)
+    if shown_fws:
+        print("\n=== Active Foreign Wars ===")
+        for fw in shown_fws:
+            f_bits = ", ".join(f"{v} {k}" for k, v in sorted((fw.get("friendlyCounts") or {}).items())) or "0 units"
+            ldr_s = f" + {', '.join(format_leader_badge(l['name']) for l in fw['leaders'])}" if fw.get("leaders") else ""
+            reb_s = f" [MANDATORY REBUILD -{fw['deficit']}]" if fw.get("mandatoryRebuild") else ""
+            print(
+                f"  {fw['title']} [{fw['targetPower']} @ {fw['map']}]: "
+                f"{fw['friendlyTotal']}/{fw['requiredFriendly']} ({f_bits}{ldr_s}; {fw['friendlyDice']}d6) "
+                f"vs {fw['enemyTotal']} {fw['enemyLabel']} ({fw['enemyDice']}d6){reb_s}"
+            )
     return 0
 
 
@@ -1062,7 +1130,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     attempt_name = "Counter Reformation (Rule 18.4)" if is_counter else "Reformation (Rule 18.3)"
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+    imp_pre = get_impulse_ledger(rt_pre, "Papacy" if is_counter else "Protestant") if rt_pre else {}
     has_active_bundle_pre = int(imp_pre.get("refoAttemptsRemaining") or 0) > 0
     preview_bonus = (
         int(imp_pre.get("refoBonusDice") or 0)
@@ -1235,7 +1303,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         def_side = "Papacy"
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+    imp_pre = get_impulse_ledger(rt_pre, att_side) if rt_pre else {}
 
     def _bundle_matches_side(imp_obj: dict) -> bool:
         if int(imp_obj.get("refoAttemptsRemaining") or 0) <= 0:
@@ -1433,10 +1501,11 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     def _rec_refo(rt: dict) -> tuple:
         nonlocal attempts_left_after
         w: Optional[str] = None
+        ledger_owner = None if is_cross_power_bundle else att_side
         if eff_cp > 0:
             imp, w = record_impulse_cp(rt, att_side, eff_cp)
         else:
-            imp = rt.get("impulse")
+            imp = get_impulse_ledger(rt, ledger_owner)
             if is_cross_power_bundle and isinstance(imp, dict):
                 # Preserve active power's impulse card/CP budget during cross-power event attempts
                 pass
@@ -1478,7 +1547,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             if not imp.get("refoBundleSource"):
                 imp["refoBundleSource"] = "action" if started_bundle else "event"
         attempts_left_after = new_rem
-        rt["impulse"] = imp
+        save_impulse_ledger(rt, ledger_owner, imp)
         return imp, w
 
     upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _rec_refo)
@@ -1547,7 +1616,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     next_eligible: List[dict] = []
     if attempts_left_after > 0:
         scan_zone = eff_tzone or info.get("language") or "All"
-        post_imp = (post_rt or {}).get("impulse") or {}
+        post_imp = get_impulse_ledger(post_rt, att_side) if post_rt else {}
         targeted_set = set(post_imp.get("refoSpaces") or []) | {sp_name}
         next_bonus_dice = int(post_imp.get("refoBonusDice") or 0) if not is_counter else 0
         next_die_mod = int(post_imp.get("refoDieMod") or 0) if not is_counter else 0
@@ -1715,18 +1784,23 @@ def cmd_interceptors(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_path(args: argparse.Namespace, ctx: CliContext) -> int:
+    raw_origin = args.origin or getattr(args, "from_space", None)
+    raw_dest = args.dest or getattr(args, "to_space", None)
+    if not raw_origin or not raw_dest:
+        print("ERROR: Specify origin and destination spaces (`./his path <origin> <dest>` or `--from <origin> --to <dest>`).", file=sys.stderr)
+        return 2
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
     decoded, sea_pieces = decode_spaces(live_map, map_json)
     space_idx, _sea_idx = get_space_lookup()
 
-    src, _ = resolve_space_name(args.origin, space_idx)
-    dst, _ = resolve_space_name(args.dest, space_idx)
+    src, _ = resolve_space_name(raw_origin, space_idx)
+    dst, _ = resolve_space_name(raw_dest, space_idx)
     if not src:
-        print(f"ERROR: Unknown origin space '{args.origin}'.", file=sys.stderr)
+        print(f"ERROR: Unknown origin space '{raw_origin}'.", file=sys.stderr)
         return 2
     if not dst:
-        print(f"ERROR: Unknown destination space '{args.dest}'.", file=sys.stderr)
+        print(f"ERROR: Unknown destination space '{raw_dest}'.", file=sys.stderr)
         return 2
 
     land_path, land_edges = find_shortest_land_path(decoded, src, dst, allow_passes=not args.no_passes)
@@ -1989,6 +2063,31 @@ def cmd_discards(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
+def _print_powers_table(tables: dict) -> None:
+    for p, pdata in (tables.get("powers") or {}).items():
+        print(f"=== {p} ===")
+        if pdata.get("keysChart"):
+            print("  Keys:   " + " | ".join(f"{k['keys']}k={k['cards']}c/{k['vp']}VP" for k in pdata["keysChart"]))
+        elif pdata.get("cardsRule"):
+            print(f"  Cards:  {pdata['cardsRule']}")
+        for r in pdata.get("rulers") or []:
+            note = f" ({r['note']})" if r.get("note") else ""
+            print(f"  Ruler:  {r['name']} — Admin {r['admin']}, CardBonus +{r['cardBonus']}{note}")
+
+
+def _print_protestant_track_table(tables: dict) -> None:
+    print("=== Protestant Spaces Track (Papal VP / Protestant VP) ===")
+    rows = tables.get("protestantSpacesTrack") or []
+    i = 0
+    while i < len(rows):
+        j = i
+        while j + 1 < len(rows) and rows[j + 1]["papacyVP"] == rows[i]["papacyVP"] and rows[j + 1]["protestantVP"] == rows[i]["protestantVP"]:
+            j += 1
+        rng = f"{rows[i]['spaces']}" if i == j else f"{rows[i]['spaces']}-{rows[j]['spaces']}"
+        print(f"  Spaces {rng:<6} -> Papacy {rows[i]['papacyVP']:>2} VP | Protestant {rows[i]['protestantVP']} VP")
+        i = j + 1
+
+
 def cmd_table(args: argparse.Namespace, ctx: CliContext) -> int:
     tables = load_tables_json()
     if not tables:
@@ -2020,7 +2119,7 @@ def cmd_table(args: argparse.Namespace, ctx: CliContext) -> int:
         print("Modifiers:   " + " ; ".join(ch.get("modifiers") or []))
         for r in ch.get("rows") or []:
             print(f"  {r['roll']:<10} VP=+{r['vp']}  {r['cards']}")
-    elif topic in ("newworld", "nw", "riches", "explore", "conquest"):
+    elif topic in ("newworld", "nw", "riches", "explore", "exploration", "explorations", "conquest", "conquests", "colony", "colonies"):
         nw = tables.get("newWorld") or {}
         print("=== New World Riches Table (2d6; +1 Colony/Potosi w/ Plantations) ===")
         print("  Roll   Inca        Aztec       Maya        Potosi      Colony")
@@ -2040,26 +2139,13 @@ def cmd_table(args: argparse.Namespace, ctx: CliContext) -> int:
         for row in pr.get("rows") or []:
             print(f"  {row['roll']:<4} {row['result']}")
     elif topic.startswith("prot"):
-        print("=== Protestant Spaces Track (Papal VP / Protestant VP) ===")
-        rows = tables.get("protestantSpacesTrack") or []
-        i = 0
-        while i < len(rows):
-            j = i
-            while j + 1 < len(rows) and rows[j + 1]["papacyVP"] == rows[i]["papacyVP"] and rows[j + 1]["protestantVP"] == rows[i]["protestantVP"]:
-                j += 1
-            rng = f"{rows[i]['spaces']}" if i == j else f"{rows[i]['spaces']}-{rows[j]['spaces']}"
-            print(f"  Spaces {rng:<6} -> Papacy {rows[i]['papacyVP']:>2} VP | Protestant {rows[i]['protestantVP']} VP")
-            i = j + 1
+        _print_protestant_track_table(tables)
+    elif topic in ("vp", "victory", "cards", "hand", "draw"):
+        _print_powers_table(tables)
+        print()
+        _print_protestant_track_table(tables)
     elif topic.startswith("pow") or topic.startswith("key") or topic.startswith("rul"):
-        for p, pdata in (tables.get("powers") or {}).items():
-            print(f"=== {p} ===")
-            if pdata.get("keysChart"):
-                print("  Keys:   " + " | ".join(f"{k['keys']}k={k['cards']}c/{k['vp']}VP" for k in pdata["keysChart"]))
-            elif pdata.get("cardsRule"):
-                print(f"  Cards:  {pdata['cardsRule']}")
-            for r in pdata.get("rulers") or []:
-                note = f" ({r['note']})" if r.get("note") else ""
-                print(f"  Ruler:  {r['name']} — Admin {r['admin']}, CardBonus +{r['cardBonus']}{note}")
+        _print_powers_table(tables)
     elif topic.startswith("lead"):
         print("=== Army & Naval Leaders (Battle / Command / Piracy) ===")
         by_owner: Dict[str, List[tuple]] = defaultdict(list)
@@ -2237,21 +2323,26 @@ def cmd_meta(args: argparse.Namespace, ctx: CliContext) -> int:
     if ctx.as_json:
         print(json.dumps(data, indent=2))
         return 0
+    slots = extract_meta_slots(data)
     if args.buttons:
         print("=== Buttons ===")
         for b in data.get("buttons") or []:
             print(f"  {b}")
     elif args.slots:
         q = norm_key(args.search or "")
-        print("=== Spawnable Palette Slots ===")
-        for s in data.get("pieceSlots") or []:
-            name = s.get("name") if isinstance(s, dict) else str(s)
-            if not q or q in norm_key(name):
-                print(f"  {name}")
+        matched = [(pname, sname) for pname, sname in slots if not q or q in norm_key(sname)]
+        multi_pal = len({p for p, _ in matched}) > 1
+        print(f"=== Spawnable Palette Slots ({len(matched)}) ===")
+        if not matched:
+            print("  (no matching slots)")
+        else:
+            for pname, sname in matched:
+                prefix = f"[{pname}] " if multi_pal else ""
+                print(f"  {prefix}{sname}")
     else:
         print("Maps:   ", ", ".join(m.get("name", "") for m in (data.get("maps") or [])))
         print("Buttons:", len(data.get("buttons") or []), "(pass --buttons to list)")
-        print("Slots:  ", len(data.get("pieceSlots") or []), "(pass --slots [--search ...] to list)")
+        print("Slots:  ", len(slots), "(pass --slots [--search ...] to list)")
     return 0
 
 
@@ -2338,6 +2429,9 @@ def cmd_audit_cards(args: argparse.Namespace, ctx: CliContext) -> int:
     hand_total = sum(int((hands.get(p) or {}).get("count", 0)) for p in MAJOR_POWERS)
     by_deck = {d["name"]: d for d in decks}
 
+    active_fws = extract_foreign_wars(maps.get("Map"), maps.get("Power Cards"))
+    fw_card_ids = {fw["cardId"] for fw in active_fws if fw.get("cardId")}
+
     played_homes = []
     for p in (maps.get("Power Cards") or {}).get("pieces") or []:
         props = p.get("properties") or {}
@@ -2346,6 +2440,8 @@ def cmd_audit_cards(args: argparse.Namespace, ctx: CliContext) -> int:
 
     loose_map_cards = []
     for p in (maps.get("Map") or {}).get("pieces") or []:
+        if p.get("id") in fw_card_ids:
+            continue
         props = p.get("properties") or {}
         if not p.get("deck") and (str(props.get("Card")) == "1" or str(props.get("Home")) == "1"):
             loose_map_cards.append((p.get("name"), p.get("location"), (p.get("x"), p.get("y")), p.get("id")))
@@ -2353,6 +2449,7 @@ def cmd_audit_cards(args: argparse.Namespace, ctx: CliContext) -> int:
     in_play_main = (
         hand_total
         + len(played_homes)
+        + len(active_fws)
         + len(loose_map_cards)
         + int((by_deck.get("Cards") or {}).get("count", 0))
         + int((by_deck.get("Discard Pile") or {}).get("count", 0))
@@ -2369,6 +2466,10 @@ def cmd_audit_cards(args: argparse.Namespace, ctx: CliContext) -> int:
             "handCounts": {p: int((hands.get(p) or {}).get("count", 0)) for p in MAJOR_POWERS},
             "handTotal": hand_total,
             "playedHomeCards": [{"location": loc, "name": nm, "id": pid} for loc, nm, pid in played_homes],
+            "activeForeignWars": [
+                {"title": fw["title"], "targetPower": fw["targetPower"], "map": fw["map"], "zone": fw.get("zone"), "pos": fw["coords"], "id": fw["cardId"]}
+                for fw in active_fws
+            ],
             "looseMapCards": [{"name": nm, "location": loc, "pos": list(pos), "id": pid} for nm, loc, pos, pid in loose_map_cards],
             "inPlayMain": in_play_main,
             "futureMain": future_main,
@@ -2381,6 +2482,11 @@ def cmd_audit_cards(args: argparse.Namespace, ctx: CliContext) -> int:
     print(f"Played Home Cards on Power Cards ({len(played_homes)}):")
     for loc, nm, pid in played_homes:
         print(f"  {nm} @ {loc} (id={pid})")
+    if active_fws:
+        print(f"Active Foreign War Cards ({len(active_fws)}):")
+        for fw in active_fws:
+            loc_s = f"{fw['map']}/{fw['zone']}" if fw.get("zone") else fw["map"]
+            print(f"  {fw['title']} [{fw['targetPower']}] @ {loc_s} {tuple(fw['coords'])} (id={fw['cardId']})")
     if loose_map_cards:
         print(f"Loose Cards on Map outside decks ({len(loose_map_cards)}):")
         for nm, loc, pos, pid in loose_map_cards:
@@ -2391,7 +2497,7 @@ def cmd_audit_cards(args: argparse.Namespace, ctx: CliContext) -> int:
         if d.get("count", 0) > 0 or d.get("name") in ("Cards", "Discard Pile", "Removed From Game", "Diplomacy Deck"):
             print(f"  {d['map']}/{d['name']:<26} count={d['count']}")
 
-    print(f"Main deck + hands + played homes + discard + removed = {in_play_main} | future/variable decks = {future_main}")
+    print(f"Main deck + hands + played homes + active foreign wars + discard + removed = {in_play_main} | future/variable decks = {future_main}")
     return 0
 
 
@@ -2419,6 +2525,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_hnd = add_sub("hand", help="Inspect own private hand (card #, CP, category, text; pass --ids for VASSAL piece IDs).")
     p_hnd.add_argument("--side", default=None, help="Power hand to read (defaults to own role)")
     p_hnd.add_argument("--brief", action="store_true", help="Omit verbatim card text")
+    p_hnd.add_argument("--full-hand", action="store_true", help="Show full verbatim card text (default for `hand`; alias matching `sitrep --full-hand`)")
     p_hnd.add_argument("--ids", action="store_true", help="Include internal VASSAL piece IDs & right-click command menus")
     p_hnd.set_defaults(func=cmd_hand)
 
@@ -2441,7 +2548,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sp.add_argument("--controller", "--owner", "--power", dest="controller", default=None, help="Filter spaces by current political controller")
     p_sp.add_argument("--religion", default=None, help="Filter by religion (Catholic, Protestant, None)")
     p_sp.add_argument("--all-protestant", action="store_true", help="Shorthand for --religion Protestant")
-    p_sp.add_argument("--language", "--zone", dest="language", default=None, help="Filter spaces by language zone (German, French, English, Italian, Spanish)")
+    p_sp.add_argument("--language", "--zone", dest="language", default=None, help="Filter spaces by language zone (German, French, English, Italian, Spanish, Other/None)")
     p_sp.add_argument("--units", default=None, help="Filter to spaces containing units/leaders of this power")
     p_sp.add_argument("--unrest", action="store_true", help="Filter spaces currently in unrest")
     p_sp.add_argument("--forts", action="store_true", help="Filter to fortified spaces only")
@@ -2468,7 +2575,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice override")
     p_refo.add_argument("--cp", type=int, default=0, help="Manual CP cost override (auto-charges Publish Treatise / Burn Books bundles when omitted)")
     p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (2nd+ bundle attempts & event/translation bundles are already 0 CP)")
-    p_refo.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force/--free)")
+    p_refo.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force; add --free if 0 CP)")
     p_refo.add_argument("--force", action="store_true", help="Override eligibility, ownership, or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
 
@@ -2480,8 +2587,10 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_int.set_defaults(func=cmd_interceptors)
 
     p_path = add_sub("path", help="Find shortest land path and optional friendly/LOC path (with sea zones).")
-    p_path.add_argument("origin", help="Origin space name")
-    p_path.add_argument("dest", help="Destination space name")
+    p_path.add_argument("origin", nargs="?", default=None, help="Origin space name (or use --from)")
+    p_path.add_argument("dest", nargs="?", default=None, help="Destination space name (or use --to)")
+    p_path.add_argument("--from", dest="from_space", default=None, help="Origin space name alias")
+    p_path.add_argument("--to", dest="to_space", default=None, help="Destination space name alias")
     p_path.add_argument("--power", default=None, help="Also trace friendly/LOC path for this power")
     p_path.add_argument("--no-passes", action="store_true", help="Exclude mountain passes from shortest land path")
     p_path.set_defaults(func=cmd_path)

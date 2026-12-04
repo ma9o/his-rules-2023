@@ -279,3 +279,22 @@ def minor_power_spaces(minor: str, map_json: dict) -> Tuple[List[str], List[str]
             else:
                 non_keys.append(name)
     return sorted(keys), sorted(non_keys)
+
+
+def port_enemy_naval_units(sp: dict, power: str, diplo: DiplomacyState) -> List[dict]:
+    """
+    Return at-war enemy naval units currently occupying port `sp` for Rule 16.1 port-attack checks.
+    Counts squadrons/corsairs owned by (or loaned to) an at-war power, as well as naval units
+    belonging to allies of an at-war space controller.
+    """
+    p = normalize_power(power) or power
+    ctrl = str((sp or {}).get("controller") or "")
+    enemies = diplo.enemies_of(p)
+    ctrl_at_war = ctrl in enemies or (diplo.major_controller(ctrl) in enemies)
+    return [
+        nu
+        for nu in ((sp or {}).get("navalUnits") or [])
+        if (nu.get("owner") in enemies)
+        or (diplo.major_controller(nu.get("owner") or "") in enemies)
+        or (ctrl_at_war and bool(nu.get("owner")) and diplo.are_allied(ctrl, nu["owner"]))
+    ]

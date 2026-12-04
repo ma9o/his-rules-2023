@@ -228,6 +228,7 @@ class MockBridgeServer:
         self.eligible_sides: list[str] = ["England"]
         self.hand_counts = {"Ottoman": 4, "Hapsburgs": 5, "England": 0, "France": 2, "Papacy": 3, "Protestant": 4}
         self.dice_queue: list[list[int]] = []
+        self.meta_palettes: list[dict] | None = None
         self.locations_by_map: dict[str, list[dict]] = {
             "Power Cards": [
                 *[{"name": str(i), "zone": "New Testament", "x": 100 + i * 40, "y": 200} for i in range(7)],
@@ -327,7 +328,10 @@ class MockBridgeServer:
                 elif parsed.path == "/api/dialogs":
                     self._send(200, {"ok": True, "count": len(parent.dialogs), "dialogs": parent.dialogs})
                 elif parsed.path == "/api/meta":
-                    self._send(200, {"ok": True, "maps": [{"name": "Map"}], "buttons": ["End Turn"], "pieceSlots": [{"name": "Fortress"}]})
+                    if parent.meta_palettes is not None:
+                        self._send(200, {"ok": True, "maps": [{"name": "Map"}], "buttons": ["End Turn"], "palettes": parent.meta_palettes})
+                    else:
+                        self._send(200, {"ok": True, "maps": [{"name": "Map"}], "buttons": ["End Turn"], "pieceSlots": [{"name": "Fortress"}]})
                 elif parsed.path == "/api/locations":
                     mname = qs.get("map", "Map")
                     self._send(200, {"ok": True, "map": mname, "regions": parent.locations_by_map.get(mname, [])})
@@ -1230,10 +1234,11 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
             {"id": "c_save", "name": "Foul Weather", "basicName": "Foul Weather", "properties": {"CP": "2", "Home": "0", "Card": "1"}, "commands": []}
         ]
         try:
-            rc2, out2, err2 = _run_his(
-                ["--config", self.cfg_path, "next", "--passed", "Legal pass"],
-                env_extra={"HIS_ROLE": "France"},
-            )
+            with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+                rc2, out2, err2 = _run_his(
+                    ["--config", self.cfg_path, "next", "--passed", "Legal pass"],
+                    env_extra={"HIS_ROLE": "France"},
+                )
             self.assertEqual(rc2, 0, err2)
             rt = bridge_common.load_runtime(self.cfg_path, self.session)
             self.assertEqual(rt["activePower"], "Papacy")
@@ -5497,6 +5502,1034 @@ class TestStreamlinedHarnessActions(unittest.TestCase):
         self.assertEqual(rc_fr, 0, err_fr)
         rc_pl, _, err_pl = _run_his(["--config", self.cfg_path, "pool", "France"], {"HIS_ROLE": "France"})
         self.assertEqual(rc_pl, 0, err_pl)
+
+    def test_foreign_war_cli_lifecycle_and_readouts(self):
+        # 1. France plays #110 War in Persia --as event -> auto-stages card on Map with 4 Persians, -1 Card, War Winner 1VP reminder
+        self.bridge.eligible_sides = []
+        self.bridge.france_hand.append({
+            "id": "card_persia_110",
+            "name": "War in Persia",
+            "basicName": "War in Persia",
+            "image": "HIS-110.png",
+            "properties": {"Card": "1"},
+            "commands": [{"name": "Play as Event"}, {"name": "Play for CP"}],
+        })
+        self.bridge.pool_pieces.extend([
+            {"id": f"ind_p{i}", "basicName": "Independent 1", "name": "1 Independent regular", "location": "offboard", "properties": {"Type": "1 Independent regular"}}
+            for i in range(1, 6)
+        ])
+        self.bridge.pool_pieces.extend([
+            {"id": "ott_pool_4", "basicName": "Ottoman 4", "name": "4 Ottoman regulars", "location": "offboard"},
+            {"id": "ott_pool_1a", "basicName": "Ottoman 1", "name": "1 Ottoman regular", "location": "offboard"},
+            {"id": "ott_pool_1b", "basicName": "Ottoman 1", "name": "1 Ottoman regular", "location": "offboard"},
+            {"id": "ott_pool_2a", "basicName": "Ottoman 2", "name": "2 Ottoman regulars", "location": "offboard"},
+        ])
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.set_active_power(rt, "France", phase="action")
+        )
+        self.bridge.requests.clear()
+        rc_play, out_play, err_play = _run_his(
+            ["--config", self.cfg_path, "play", "War in Persia", "--as", "event"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_play, 0, err_play)
+        self.assertIn("Foreign War auto-staged on Map", out_play)
+        batch_reqs = [b for m, p, b in self.bridge.requests if p == "/api/batch"]
+        self.assertTrue(batch_reqs)
+        stage_actions = batch_reqs[-1]["actions"]
+        self.assertTrue(any(a.get("op") == "move" and a.get("pieceId") == "card_persia_110" and a.get("map") == "Map" for a in stage_actions))
+        self.assertTrue(any(a.get("op") == "spawn" and a.get("slot") == "-1 Card" and a.get("map") == "Power Cards" for a in stage_actions))
+        self.assertTrue(any(a.get("op") == "spawn" and a.get("slot") == "War Winner 1VP" and a.get("map") == "Map" for a in stage_actions))
+
+        # 2. Populate active War in Persia on Map + Ibrahim (uncaptured) + Ferdinand (captured) -> check status, forces, audit-cards
+        mx, my = board.FOREIGN_WAR_SPECS["persia"]["mapCoords"]
+        fx, fy = board.FOREIGN_WAR_SPECS["persia"]["friendlyCoords"]
+        ex, ey = board.FOREIGN_WAR_SPECS["persia"]["enemyCoords"]
+        vx, vy = board.FOREIGN_WAR_SPECS["persia"]["vpCoords"]
+        map_json = board.load_map_json()
+        ist = map_json["spaces"]["Istanbul"]
+        self.bridge.map_pieces.extend([
+            {"id": "ist_key_fw", "basicName": "Ottoman Key", "name": "N", "location": "Istanbul", "x": ist["x"], "y": ist["y"], "properties": {"Power": "Ottoman"}},
+            {"id": "ott_ist_4r", "basicName": "Ottoman 4", "name": "4 Ottoman regulars", "location": "Istanbul", "x": ist["x"], "y": ist["y"]},
+            {"id": "ott_ist_1c", "basicName": "Ottoman 1", "name": "1 Ottoman cavalry", "location": "Istanbul", "x": ist["x"], "y": ist["y"]},
+            {"id": "ldr_ibr_ist", "basicName": "Ibrahim", "name": "Ibrahim", "location": "Istanbul", "x": ist["x"], "y": ist["y"], "properties": {"Captured": "false"}},
+            {"id": "card_persia_110", "basicName": "War in Persia", "name": "War in Persia", "x": mx, "y": my, "properties": {"Card": "1"}},
+            {"id": "ww1_persia", "basicName": "War Winner 1VP", "name": "War Winner 1VP", "x": vx, "y": vy},
+            {"id": "ind_p1", "basicName": "Independent 1", "name": "1 Independent regular", "x": ex, "y": ey},
+            {"id": "ind_p2", "basicName": "Independent 1", "name": "1 Independent regular", "x": ex, "y": ey},
+            {"id": "ind_p3", "basicName": "Independent 1", "name": "1 Independent regular", "x": ex, "y": ey},
+            {"id": "ind_p4", "basicName": "Independent 1", "name": "1 Independent regular", "x": ex, "y": ey},
+        ])
+        self.bridge.pc_pieces.extend([
+            {"id": "mk_m1_ott", "basicName": "-1 Card", "name": "-1 Card", "zone": "Ottoman Bonus VP", "location": "Ottoman", "x": 945, "y": 680},
+            {"id": "ldr_ibr_pc_test", "basicName": "Suleiman", "name": "Suleiman", "zone": "Ottoman Bonus VP", "location": "Ottoman", "x": 900, "y": 680, "properties": {"Captured": "false"}},
+            {"id": "ldr_ferd_cap", "basicName": "Ferdinand", "name": "Ferdinand", "zone": "French Bonus VP", "location": "France", "x": 400, "y": 400, "properties": {"Captured": "true"}},
+        ])
+
+        rc_st, out_st, err_st = _run_his(["--config", self.cfg_path, "status"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_st, 0, err_st)
+        self.assertIn("ForeignWars=War in Persia", out_st)
+        self.assertIn("Captives=Ferdinand (@ France)", out_st)
+        self.assertNotIn("Suleiman", out_st.split("Captives=")[1].split("|")[0])
+
+        rc_ac, out_ac, err_ac = _run_his(["--config", self.cfg_path, "audit-cards"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_ac, 0, err_ac)
+        self.assertIn("Active Foreign War Cards (1):", out_ac)
+        self.assertIn("War in Persia", out_ac)
+
+        rc_fr, out_fr, err_fr = _run_his(["--config", self.cfg_path, "forces", "Ottoman"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_fr, 0, err_fr)
+        self.assertIn("Active Foreign Wars", out_fr)
+        self.assertIn("War in Persia", out_fr)
+
+        # 3. Ottoman diverts 4reg,1cav + Ibrahim from Istanbul -> War in Persia
+        rc_dv, out_dv, err_dv = _run_his(
+            ["--config", self.cfg_path, "foreign-war", "divert", "persia", "--from", "Istanbul:4reg,1cav", "--leader", "Ibrahim", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_dv, 0, err_dv)
+        dv_j = json.loads(out_dv)
+        self.assertEqual(dv_j["newFriendlyTotal"], 5)
+        self.assertEqual(dv_j["leader"], "Ibrahim")
+
+        # 4. Simulate 3/5 on Persia -> map land build BLOCKED (Rule 21.7), while `build persia` succeeds & honors Janissaries!
+        self.bridge.map_pieces.append({"id": "ott_fw_3r", "basicName": "Ottoman 3", "name": "3 Ottoman regulars", "x": fx, "y": fy})
+        self.bridge.map_pieces.append({"id": "ldr_ibr_fw", "basicName": "Ibrahim", "name": "Ibrahim", "x": fx, "y": fy, "properties": {"Captured": "false"}})
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.set_active_power(rt, "Ottoman", phase="action")
+        )
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(
+                rt, "Ottoman", "Janissaries", None, card_mode="event", free_build_kind="regular", free_build_remaining=4
+            )
+        )
+        rc_blk, _, err_blk = _run_his(
+            ["--config", self.cfg_path, "build", "Istanbul", "--units", "1reg"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_blk, 2)
+        self.assertIn("Rule 21.7", err_blk)
+
+        rc_bfw, out_bfw, err_bfw = _run_his(
+            ["--config", self.cfg_path, "build", "persia", "--units", "2reg", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_bfw, 0, err_bfw)
+        bfw_j = json.loads(out_bfw)
+        self.assertEqual(bfw_j["cpCost"], 0)
+        self.assertEqual(bfw_j["eventFreeUsed"], 2)
+        self.assertEqual(bfw_j["newFriendlyTotal"], 5)
+
+        # 5. Fight Foreign War --roll (1 CP): round 1 mixed units -> prompts losses; round 2 wipes Persians -> auto victory!
+        self.bridge.map_pieces.append({"id": "ott_fw_1c", "basicName": "Ottoman 1", "name": "1 Ottoman cavalry", "x": fx, "y": fy})
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Ottoman", "Test Card", 3)
+        )
+        self.bridge.dice_queue = [[6, 5, 2, 1, 3], [6, 1, 2, 3]]  # Ottoman 2 hits, Persians 1 hit (mixed 3r+1c -> asks choice)
+        rc_f1, out_f1, err_f1 = _run_his(
+            ["--config", self.cfg_path, "foreign-war", "fight", "persia", "--roll", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_f1, 0, err_f1)
+        f1 = json.loads(out_f1)
+        self.assertEqual(f1["cpCost"], 1)
+        self.assertEqual(f1["enemyLosses"], 2)
+        self.assertEqual(f1["friendlyLosses"], 1)
+        self.assertTrue(f1["friendlyNeedsChoice"])
+        self.assertFalse(f1["victoryResolved"])
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 1)
+
+        # Round 2: remove cavalry + 2 Persians to simulate post-round-1 state, then Ottoman rolls 2 hits -> auto victory!
+        self.bridge.map_pieces = [p for p in self.bridge.map_pieces if p["id"] not in ("ott_fw_1c", "ind_p3", "ind_p4")]
+        self.bridge.dice_queue = [[6, 5, 4, 2], [2, 3]]  # 2 Persian hits (eliminated!), 0 Ottoman hits -> auto-resolve victory!
+        self.bridge.requests.clear()
+        rc_f2, out_f2, err_f2 = _run_his(
+            ["--config", self.cfg_path, "foreign-war", "fight", "persia", "--roll", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_f2, 0, err_f2)
+        f2 = json.loads(out_f2)
+        self.assertTrue(f2["victoryResolved"])
+        self.assertEqual(f2["victory"]["returnTo"], "Istanbul")
+        vic_actions = [a for _, p, b in self.bridge.requests if p == "/api/batch" for a in b["actions"]]
+        self.assertTrue(any(a.get("op") == "move" and a.get("pieceId") == "ww1_persia" and a.get("zone") == "Ottoman Bonus VP" for a in vic_actions))
+        self.assertTrue(any(a.get("op") == "delete" and a.get("pieceId") == "mk_m1_ott" for a in vic_actions))
+        self.assertTrue(any(a.get("op") == "move" and a.get("pieceId") == "card_persia_110" and a.get("deck") == "Discard Pile" for a in vic_actions))
+
+    def test_main3x_override_fixes_e2e(self):
+        map_json = board.load_map_json()
+
+        # 1. Home Card --as discard: dry-run validates & shows Power Cards/French Ruler; event discard succeeds
+        #    without --override and NEVER sends the Home Card to Discard Pile!
+        bridge_common.update_impulse_runtime(
+            self.cfg_path,
+            self.session,
+            lambda rt: (
+                bridge_common.set_active_power(rt, "England", phase="action"),
+                bridge_common.record_impulse_card(rt, "England", "Mercenaries Demand Pay", None, card_mode="event"),
+            ),
+        )
+        rc_hd_dry, out_hd_dry, err_hd_dry = _run_his(
+            ["--config", self.cfg_path, "play", "Patron of the Arts", "--as", "discard", "--dry-run"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_hd_dry, 0, err_hd_dry)
+        self.assertIn("Power Cards/French Ruler", out_hd_dry)
+        self.assertIn("Validation: OK", out_hd_dry)
+
+        self.bridge.requests.clear()
+        rc_hd, out_hd, err_hd = _run_his(
+            ["--config", self.cfg_path, "play", "Patron of the Arts", "--as", "discard"],
+            {"HIS_ROLE": "France"},
+        )
+        self.assertEqual(rc_hd, 0, err_hd)
+        self.assertIn("Power Cards/French Ruler", out_hd)
+        move_reqs = [b for _, p, b in self.bridge.requests if p == "/api/pieces/move"]
+        self.assertEqual(len(move_reqs), 1)
+        self.assertEqual(move_reqs[0].get("map"), "Power Cards")
+        self.assertEqual(move_reqs[0].get("zone"), "French Ruler")
+        self.assertNotIn("deck", move_reqs[0])
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"], [])
+
+        # 2. Rule 16.1 Cagliari port sail + CP accounting with --override + naval battle leader formatting
+        #    + cross-power adjust override caller attribution!
+        cag = map_json["spaces"]["Cagliari"]
+        bc = map_json["seaZones"]["Barbary Coast"]
+        self.bridge.map_pieces.extend([
+            {"id": "war_oh_m3", "name": "At War", "basicName": "At War", "location": "Ottoman and Hapsburg", "zone": "MajorPowerDiplomacy", "properties": {}},
+            {"id": "hex_cag_m3", "name": "N", "basicName": "", "location": "Cagliari", "x": cag["x"], "y": cag["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "pap_cag_m3", "name": "Papal squadron", "basicName": "Papal squadron", "location": "Cagliari", "x": cag["x"], "y": cag["y"], "properties": {"ShipType": "Papal squadron", "Loan": "Hapsburg"}},
+            {"id": "ott_sq_m3", "name": "Ottoman squadron", "basicName": "Ottoman squadron", "location": "Barbary Coast", "zone": "Barbary Coast", "x": bc["x"], "y": bc["y"], "properties": {"ShipType": "Ottoman squadron"}},
+            {"id": "ldr_barb_m3", "name": "Barbarossa", "basicName": "Barbarossa", "location": "Barbary Coast", "zone": "Barbary Coast", "x": bc["x"], "y": bc["y"], "properties": {}},
+        ])
+        bridge_common.update_impulse_runtime(
+            self.cfg_path,
+            self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Ottoman"),
+                bridge_common.set_active_power(rt, "Ottoman", phase="action"),
+                bridge_common.record_impulse_card(rt, "Ottoman", "Charles Bourbon", 4, card_mode="cp"),
+                bridge_common.record_impulse_cp(rt, "Ottoman", 3),
+            ),
+        )
+        rc_sail, out_sail, err_sail = _run_his(
+            ["--config", self.cfg_path, "sail", "Barbary Coast", "Cagliari", "--all"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_sail, 0, err_sail)
+        self.assertIn("4/4", out_sail)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 4)
+
+        # Verify --override WITHOUT --free does NOT zero CP on sail!
+        bridge_common.update_impulse_runtime(
+            self.cfg_path,
+            self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Ottoman"),
+                bridge_common.record_impulse_card(rt, "Ottoman", "Charles Bourbon", 4, card_mode="cp"),
+                bridge_common.record_impulse_cp(rt, "Ottoman", 3),
+            ),
+        )
+        rc_sail_ov, out_sail_ov, err_sail_ov = _run_his(
+            ["--config", self.cfg_path, "sail", "Barbary Coast", "Cagliari", "--all", "--override", "test rule override"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_sail_ov, 0, err_sail_ov)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 4)
+
+        # Naval battle prints clean Barbarossa[B2/P1], never raw dict repr
+        self.bridge.map_pieces.extend([
+            {"id": "ott_sq_cag_b", "name": "Ottoman squadron", "basicName": "Ottoman squadron", "location": "Cagliari", "x": cag["x"], "y": cag["y"], "properties": {"ShipType": "Ottoman squadron"}},
+            {"id": "ldr_barb_cag_b", "name": "Barbarossa", "basicName": "Barbarossa", "location": "Cagliari", "x": cag["x"], "y": cag["y"], "properties": {}},
+        ])
+        rc_nb, out_nb, err_nb = _run_his(
+            ["--config", self.cfg_path, "battle", "Cagliari", "--naval", "--attacker", "Ottoman"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_nb, 0, err_nb)
+        self.assertIn("Barbarossa[B2/P1]", out_nb)
+        self.assertNotIn("{'id':", out_nb)
+
+        # Cross-power adjust --override attributes to caller (Ottoman), NOT target --power (Hapsburgs)!
+        self.bridge.requests.clear()
+        rc_adj_ov, out_adj_ov, err_adj_ov = _run_his(
+            ["--config", self.cfg_path, "adjust", "Cagliari", "--units", "-1sqdn", "--power", "Hapsburgs", "--override", "combat casualty"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_adj_ov, 0, err_adj_ov)
+        chat_msgs = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
+        self.assertTrue(any("[OVERRIDE Ottoman adjust] combat casualty" in m for m in chat_msgs), chat_msgs)
+        self.assertFalse(any("[OVERRIDE Hapsburgs adjust]" in m for m in chat_msgs), chat_msgs)
+
+        # 3. ./his meta --slots parses real VASSAL `palettes` schema
+        self.bridge.meta_palettes = [
+            {"name": "Pieces", "slots": ["Fortress", "Unrest", "Pirate Haven"]},
+            {"name": "HCMs/Leaders", "slots": ["Charles V"]},
+        ]
+        rc_m1, out_m1, err_m1 = _run_his(["--config", self.cfg_path, "meta"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc_m1, 0, err_m1)
+        self.assertIn("Slots:   4", out_m1)
+        rc_m2, out_m2, err_m2 = _run_his(["--config", self.cfg_path, "meta", "--slots", "--search", "Fort"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc_m2, 0, err_m2)
+        self.assertIn("Fortress", out_m2)
+        self.assertNotIn("Charles V", out_m2)
+
+        # 4. General space-marker primitive (`flip --marker` / `--remove-marker`), clean event `adjust +N`,
+        #    AND declarative free-build grant (`EVENT_CARD_SPECS`: e.g. #104 Trace Italienne)!
+        moh = map_json["spaces"]["Mohacs"]
+        self.bridge.map_pieces.append(
+            {"id": "hex_moh_ti", "name": "N", "basicName": "", "location": "Mohacs", "x": moh["x"], "y": moh["y"], "properties": {"Status": "2", "Unrest": "N"}}
+        )
+        self.bridge.pool_pieces.append(
+            {"id": "pool_hap_1_ti", "basicName": "Hapsburg 1", "name": "1 Hapsburg regular", "properties": {}}
+        )
+        self.bridge.extra_hands = {
+            "Protestant": [
+                {
+                    "id": "card_ti_104",
+                    "name": "Trace Italienne",
+                    "basicName": "Trace Italienne",
+                    "properties": {"CP": "2", "Home": "0", "Card": "1"},
+                    "cardText": "Add a fortress to any unfortified space.",
+                    "commands": [{"name": "Play for CP"}, {"name": "Play as Event"}],
+                }
+            ]
+        }
+        bridge_common.update_impulse_runtime(
+            self.cfg_path,
+            self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Protestant"),
+                bridge_common.set_active_power(rt, "Protestant", phase="action"),
+            ),
+        )
+        # `flip --marker Fortress` blocks already-fortified space (Vienna), succeeds on Mohacs & supports --remove-marker
+        rc_fm_blk, _, err_fm_blk = _run_his(
+            ["--config", self.cfg_path, "flip", "Vienna", "--marker", "Fortress"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_fm_blk, 2)
+        self.assertIn("already fortified", err_fm_blk)
+
+        self.bridge.requests.clear()
+        rc_fm_ok, out_fm_ok, err_fm_ok = _run_his(
+            ["--config", self.cfg_path, "flip", "Mohacs", "--marker", "fortress"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_fm_ok, 0, err_fm_ok)
+        self.assertIn("added marker 'Fortress'", out_fm_ok)
+        spn_reqs = [b for _, p, b in self.bridge.requests if p == "/api/pieces/spawn"]
+        self.assertEqual(len(spn_reqs), 1)
+        self.assertEqual(spn_reqs[0].get("slot"), "Fortress")
+        self.assertEqual(spn_reqs[0].get("region"), "Mohacs")
+
+        # Also works for any other palette marker (e.g. Pirate Haven) + `--remove-marker`
+        self.bridge.map_pieces.append(
+            {"id": "mk_ph_m3", "name": "Pirate Haven", "basicName": "Pirate Haven", "location": "Mohacs", "x": moh["x"], "y": moh["y"], "properties": {}}
+        )
+        self.bridge.requests.clear()
+        rc_fm_rm, out_fm_rm, err_fm_rm = _run_his(
+            ["--config", self.cfg_path, "flip", "Mohacs", "--remove-marker", "Pirate Haven"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_fm_rm, 0, err_fm_rm)
+        self.assertIn("removed marker(s) Pirate Haven", out_fm_rm)
+        del_reqs = [b for _, p, b in self.bridge.requests if p == "/api/pieces/delete"]
+        self.assertTrue(any("mk_ph_m3" in (d.get("pieceIds") or []) for d in del_reqs))
+
+        # Play Trace Italienne -> BOTH `adjust +1reg` AND `build 1reg` work cleanly at 0 CP with 0 overrides & Validation OK!
+        rc_ti2a, out_ti2a, err_ti2a = _run_his(
+            ["--config", self.cfg_path, "play", "Trace Italienne", "--as", "event"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_ti2a, 0, err_ti2a)
+        self.assertIn("flip <Space> --marker Fortress", out_ti2a)
+
+        rc_adj_ev, out_adj_ev, err_adj_ev = _run_his(
+            ["--config", self.cfg_path, "adjust", "Mohacs", "--units", "+1reg", "--power", "Hapsburgs", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_adj_ev, 0, err_adj_ev)
+        self.assertNotIn("WARN: Cross-power", err_adj_ev)
+        self.assertTrue(json.loads(out_adj_ev)["validation"]["ok"])
+
+        rc_ti2b, out_ti2b, err_ti2b = _run_his(
+            ["--config", self.cfg_path, "build", "Mohacs", "--units", "1reg", "--power", "Hapsburgs", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_ti2b, 0, err_ti2b)
+        ti2b_j = json.loads(out_ti2b)
+        self.assertEqual(ti2b_j["cpCost"], 0)
+        self.assertEqual(ti2b_j["eventFreeUsed"], 1)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"], [])
+
+        # 5. Winter phase auto-enables multi-hop winter return on `sail` without `--winter`, 0 overrides & no phase warning
+        tyr = map_json["seaZones"]["Tyrrhenian Sea"]
+        tunis = map_json["spaces"]["Tunis"]
+        self.bridge.map_pieces.extend([
+            {"id": "key_tun_m3", "name": "N", "basicName": "Ottoman Key", "location": "Tunis", "x": tunis["x"], "y": tunis["y"], "properties": {"Power": "Ottoman"}},
+            {"id": "ott_tyr_m3", "name": "Ottoman squadron", "basicName": "Ottoman squadron", "location": "Tyrrhenian Sea", "zone": "Tyrrhenian Sea", "x": tyr["x"], "y": tyr["y"], "properties": {"ShipType": "Ottoman squadron"}},
+        ])
+        bridge_common.update_impulse_runtime(
+            self.cfg_path,
+            self.session,
+            lambda rt: bridge_common.transition_runtime_phase(rt, "winter"),
+        )
+        rc_ws, out_ws, err_ws = _run_his(
+            ["--config", self.cfg_path, "sail", "Tyrrhenian Sea", "Tunis", "--all", "--free"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_ws, 0, err_ws)
+        self.assertIn("Winter Naval Return", out_ws)
+        self.assertNotIn("Phase check", err_ws)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"], [])
+
+        # 6. GM Action Phase cue mentioning Spring Deployment sets phase="action" (NOT "spring") + `load` resets runtime
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+            rc_gm_cue, _, err_gm_cue = _run_his(
+                [
+                    "--config", self.cfg_path, "send", "--to", "Ottoman",
+                    "[GM Rewind] Clean rewind to start of Turn 4 Action Phase! Hapsburgs corrected Spring Deployment to Mohacs. Take your fresh Turn 4 Impulse 1, then hand off via ./his next",
+                ],
+                {"HIS_ROLE": "GM"},
+            )
+            self.assertEqual(rc_gm_cue, 0, err_gm_cue)
+        rt_cue = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_cue["phase"], "action")
+        self.assertEqual(rt_cue["activePower"], "Ottoman")
+
+        bridge_common.update_impulse_runtime(
+            self.cfg_path,
+            self.session,
+            lambda rt: rt.__setitem__("barriers", {"b_stale": {"kind": "react", "waiting": ["France"]}}),
+        )
+        rc_ld, _, err_ld = _run_his(
+            ["--config", self.cfg_path, "load", "t4-rewind", "--phase", "action"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_ld, 0, err_ld)
+        rt_ld = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_ld["phase"], "action")
+        self.assertIsNone(rt_ld["activePower"])
+        self.assertEqual(rt_ld["barriers"], {})
+        self.assertEqual(rt_ld["batonHistory"], [])
+
+        # 7. CLI ergonomics: hand --full-hand, path --from --to, spaces --zone Other, table exploration/vp
+        rc_hfh, out_hfh, err_hfh = _run_his(["--config", self.cfg_path, "hand", "--full-hand"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_hfh, 0, err_hfh)
+        self.assertIn("Patron of the Arts", out_hfh)
+
+        rc_pf, out_pf, err_pf = _run_his(["--config", self.cfg_path, "path", "--from", "Paris", "--to", "Milan"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_pf, 0, err_pf)
+        self.assertIn("Path: Paris -> Milan", out_pf)
+
+        rc_zo, out_zo, err_zo = _run_his(["--config", self.cfg_path, "spaces", "--zone", "Other"], {"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_zo, 0, err_zo)
+        self.assertIn("Istanbul", out_zo)
+
+        rc_te, out_te, err_te = _run_his(["--config", self.cfg_path, "table", "exploration"], {"HIS_ROLE": "England"})
+        self.assertEqual(rc_te, 0, err_te)
+        self.assertIn("Exploration Table", out_te)
+
+        rc_tv, out_tv, err_tv = _run_his(["--config", self.cfg_path, "table", "vp"], {"HIS_ROLE": "Papacy"})
+        self.assertEqual(rc_tv, 0, err_tv)
+        self.assertIn("Protestant Spaces Track", out_tv)
+
+
+class TestParallelReligiousTrack(unittest.TestCase):
+    """End-to-end tests for post-France religious-only parallelization (Papacy/Protestant || Ottoman)."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.bridge.hand_counts = {
+            "Ottoman": 5,
+            "Hapsburgs": 5,
+            "England": 4,
+            "France": 4,
+            "Papacy": 4,
+            "Protestant": 4,
+        }
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        self._reset_runtime()
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def _reset_runtime(self, *, active_power="France", consec=0):
+        rt = {
+            "diplomacyOpen": False,
+            "diplomacyDone": [],
+            "diplomacyWarned60": False,
+            "consecutivePasses": consec,
+            "phase": "action",
+            "activePower": active_power,
+            "activeSince": time.time(),
+            "impulsePassers": [],
+            "batonHistory": [],
+            "watchRules": {},
+            "barriers": {},
+            "parallel": None,
+            "impulse": bridge_common.default_impulse_ledger(active_power),
+        }
+        bridge_common.save_runtime_atomic(self.cfg_path, rt)
+
+    def test_happy_path_parallel_religion_and_ottoman_both_join_orders(self):
+        delivered = []
+
+        def fake_deliver(items, **kwargs):
+            delivered.extend(items)
+            return []
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=fake_deliver):
+            # 1. France finishes -> opens parallel_check for Papacy & Protestant simultaneously
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Zwingli Dons Armor", 3, card_mode="cp"),
+            )
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "next", "Francis I marched to St. Dizier"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("@Papacy", out)
+            self.assertIn("parallel-check: Papacy, Protestant", out)
+            roles_woken = [r for r, _, _ in delivered]
+            self.assertEqual(roles_woken, ["Papacy", "Protestant"])
+            self.assertIn("[PARALLEL CHECK + YOUR IMPULSE]", delivered[0][2])
+            self.assertIn("[PARALLEL CHECK]", delivered[1][2])
+            self.assertIn("./his respond religious", delivered[0][2])
+
+            # 2. Papacy confirms religious AND already starts spending CP BEFORE Protestant replies!
+            rc_pr, out_pr, err_pr = _run_his(
+                ["--config", self.cfg_path, "respond", "religious"],
+                {"HIS_ROLE": "Papacy"},
+            )
+            self.assertEqual(rc_pr, 0, err_pr)
+            self.assertIn("waiting on Protestant", out_pr)
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: (
+                    bridge_common.record_impulse_card(rt, "Papacy", "Revolt of the Communeros", 2, card_mode="cp"),
+                    bridge_common.record_impulse_cp(rt, "Papacy", 1),
+                ),
+            )
+
+            # 3. Protestant confirms religious -> Ottoman launches in parallel AND Papacy's CP ledger is preserved!
+            delivered.clear()
+            rc_pt, out_pt, err_pt = _run_his(
+                ["--config", self.cfg_path, "respond", "--religious"],
+                {"HIS_ROLE": "Protestant"},
+            )
+            self.assertEqual(rc_pt, 0, err_pt)
+            self.assertIn("parallel mode ACTIVE", out_pt)
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0][0], "Ottoman")
+            self.assertIn("[PARALLEL IMPULSE]", delivered[0][2])
+            self.assertIn("Francis I marched to St. Dizier", delivered[0][2])
+
+            rt_par = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertIsNotNone(rt_par["parallel"])
+            self.assertEqual(bridge_common.get_impulse_ledger(rt_par, "Papacy")["cpSpent"], 1)
+            self.assertEqual(bridge_common.get_impulse_ledger(rt_par, "Papacy")["cpBudget"], 2)
+
+            # 4. Ottoman plays its own 5 CP card concurrently -> zero clobbering of Papacy's ledger!
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: (
+                    bridge_common.record_impulse_card(rt, "Ottoman", "Janissaries", 5, card_mode="cp"),
+                    bridge_common.record_impulse_cp(rt, "Ottoman", 3),
+                ),
+            )
+            rt_both = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(bridge_common.get_impulse_ledger(rt_both, "Papacy")["cpSpent"], 1)
+            self.assertEqual(bridge_common.get_impulse_ledger(rt_both, "Ottoman")["cpSpent"], 3)
+            self.assertEqual(bridge_common.get_impulse_ledger(rt_both, "Ottoman")["cpBudget"], 5)
+
+            # Session status & GM parallel status both show dual active lanes
+            rc_st, out_st, _ = _run_his(["--config", self.cfg_path, "session"], {"HIS_ROLE": "GM"})
+            self.assertEqual(rc_st, 0)
+            self.assertIn("Parallel mode:", out_st)
+            self.assertIn("Papacy", out_st)
+            self.assertIn("Ottoman", out_st)
+
+            # 5. Join Order A: Ottoman finishes FIRST -> holds at join barrier (GM NOT woken yet!)
+            delivered.clear()
+            rc_on, out_on, err_on = _run_his(
+                ["--config", self.cfg_path, "next", "Suleiman took Belgrade"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+            self.assertEqual(rc_on, 0, err_on)
+            self.assertIn("waiting on Papacy", out_on)
+            self.assertEqual(delivered, [])
+
+            # 6. Papacy finishes -> baton passes to Protestant (in religious lane), Ottoman stays done
+            rc_pn, out_pn, err_pn = _run_his(
+                ["--config", self.cfg_path, "next", "Burned Books in Bristol"],
+                {"HIS_ROLE": "Papacy"},
+            )
+            self.assertEqual(rc_pn, 0, err_pn)
+            self.assertIn("Baton passed -> @Protestant", out_pn)
+            self.assertEqual(delivered, [])  # No premature GM wakeup or spurious ON-DECK!
+
+            # 7. Protestant passes -> JOIN fires! Exact canonical order & consecutivePasses!
+            # Canonical order: Papacy (played) -> Protestant (passed=1) -> Ottoman (played=0) => consec=0!
+            rc_prn, out_prn, err_prn = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "Passed impulse"],
+                {"HIS_ROLE": "Protestant"},
+            )
+            self.assertEqual(rc_prn, 0, err_prn)
+            self.assertIn("Handed back to GM for Hapsburgs", out_prn)
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0][0], "GM")
+            gm_msg = delivered[0][2]
+            self.assertIn("Parallel impulses complete", gm_msg)
+            self.assertIn("Next: Hapsburgs (Human)", gm_msg)
+
+            rt_after = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertIsNone(rt_after["parallel"])
+            self.assertEqual(rt_after["activePower"], "Hapsburgs")
+            self.assertEqual(rt_after["consecutivePasses"], 0)
+            hist_powers = [e["power"] for e in rt_after["batonHistory"]]
+            self.assertEqual(hist_powers, ["France", "Papacy", "Protestant", "Ottoman"])
+
+            # 8. Join Order B: Protestant finishes FIRST, then Ottoman passes -> consec=2 (Prot + Ott)!
+            self._reset_runtime(active_power="France", consec=0)
+            delivered.clear()
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F2", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "France turn 2"], {"HIS_ROLE": "France"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Papacy"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "Card P2", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "Papacy turn 2"], {"HIS_ROLE": "Papacy"})
+
+            delivered.clear()
+            rc_pf, out_pf, err_pf = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "Prot passes"],
+                {"HIS_ROLE": "Protestant"},
+            )
+            self.assertEqual(rc_pf, 0, err_pf)
+            self.assertIn("waiting on Ottoman", out_pf)
+            self.assertEqual(delivered, [])
+
+            rc_of, out_of, err_of = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "Ottoman passes"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+            self.assertEqual(rc_of, 0, err_of)
+            self.assertIn("Handed back to GM for Hapsburgs", out_of)
+            rt_b = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertIsNone(rt_b["parallel"])
+            self.assertEqual(rt_b["consecutivePasses"], 2)  # Protestant passed + Ottoman passed
+            self.assertEqual([e["power"] for e in rt_b["batonHistory"]], ["France", "Papacy", "Protestant", "Ottoman"])
+
+    def test_sequential_opt_out_fail_closed_and_fast_papacy_races(self):
+        delivered = []
+
+        def fake_deliver(items, **kwargs):
+            delivered.extend(items)
+            return []
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=fake_deliver):
+            # 1. Ambiguous `respond pass` against parallel_check fails with clear error
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            rc_bad, _, err_bad = _run_his(["--config", self.cfg_path, "respond", "pass"], {"HIS_ROLE": "Protestant"})
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("./his respond religious", err_bad)
+
+            # 2. Protestant replies `sequential` -> barrier closes, Ottoman NOT woken, late Papacy reply is no-op
+            delivered.clear()
+            rc_seq, out_seq, err_seq = _run_his(
+                ["--config", self.cfg_path, "respond", "sequential", "Moving Schmalkaldic army"],
+                {"HIS_ROLE": "Protestant"},
+            )
+            self.assertEqual(rc_seq, 0, err_seq)
+            self.assertIn("resolved sequentially", out_seq)
+            self.assertEqual(delivered, [])
+            rt_s = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertIsNone(rt_s["parallel"])
+            self.assertNotIn(bridge_common.PARALLEL_CHECK_OWNER, rt_s["barriers"])
+
+            rc_late, out_late, err_late = _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Papacy"})
+            self.assertEqual(rc_late, 0, err_late)
+            self.assertIn("already closed", out_late)
+
+            # 3. Race: Papacy confirms religious AND finishes BEFORE Protestant replies -> Protestant confirms -> Ottoman still launches!
+            self._reset_runtime(active_power="France", consec=0)
+            delivered.clear()
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            # Intercept accidental `send --to GM "[RELIGIOUS]"` cleanly without waking GM
+            delivered.clear()
+            rc_sgm, out_sgm, err_sgm = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "GM", "[RELIGIOUS]"],
+                {"HIS_ROLE": "Papacy"},
+            )
+            self.assertEqual(rc_sgm, 0, err_sgm)
+            self.assertEqual(delivered, [])  # GM was NOT woken!
+
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "St Peters", 2, card_mode="cp"),
+            )
+            rc_pn, out_pn, err_pn = _run_his(["--config", self.cfg_path, "next", "St Peters +2"], {"HIS_ROLE": "Papacy"})
+            self.assertEqual(rc_pn, 0, err_pn)
+            self.assertIn("parallel-check still open", out_pn)
+            self.assertEqual(delivered[-1][0], "Protestant")
+            self.assertIn("Parallel check is still open", delivered[-1][2])
+
+            delivered.clear()
+            rc_pt, out_pt, err_pt = _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            self.assertEqual(rc_pt, 0, err_pt)
+            self.assertIn("parallel mode ACTIVE", out_pt)
+            self.assertEqual(delivered[0][0], "Ottoman")
+            rt_race = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(rt_race["parallel"]["religion"]["current"], "Protestant")
+            self.assertIn("Papacy", rt_race["parallel"]["outcomes"])
+
+            # 4. Race 2: Protestant confirms first, then Papacy passes via `--passed` -> auto-activates parallel mode!
+            self._reset_runtime(active_power="France", consec=0)
+            delivered.clear()
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            delivered.clear()
+            rc_pp, out_pp, err_pp = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "Papacy passes"],
+                {"HIS_ROLE": "Papacy"},
+            )
+            self.assertEqual(rc_pp, 0, err_pp)
+            self.assertEqual(delivered[0][0], "Ottoman")
+            self.assertIn("[PARALLEL IMPULSE]", delivered[0][2])
+            rt_auto = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(rt_auto["parallel"]["religion"]["current"], "Protestant")
+            self.assertEqual(rt_auto["parallel"]["ottoman"]["current"], "Ottoman")
+
+            # 5. Fail-closed: Papacy plays card & calls `next` WITHOUT confirming -> cancels parallel_check sequentially
+            self._reset_runtime(active_power="France", consec=0)
+            delivered.clear()
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "Army Card", 3, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "Marched in Italy"], {"HIS_ROLE": "Papacy"})
+            rt_fc = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertIsNone(rt_fc["parallel"])
+            self.assertNotIn(bridge_common.PARALLEL_CHECK_OWNER, rt_fc["barriers"])
+
+    def test_zero_cards_pass_cap_human_escalation_and_gm_cancel(self):
+        delivered = []
+
+        def fake_deliver(items, **kwargs):
+            delivered.extend(items)
+            return []
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=fake_deliver):
+            # 1. Papacy has 0 cards -> auto-skipped; only Protestant checked -> Ottoman launches immediately on 1 reply!
+            self.bridge.hand_counts["Papacy"] = 0
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            rc, out, err = _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            self.assertEqual(rc, 0, err)
+            self.assertIn("parallel-check: Protestant", out)
+            self.assertEqual([r for r, _, _ in delivered], ["Protestant"])
+
+            delivered.clear()
+            rc_pt, out_pt, err_pt = _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            self.assertEqual(rc_pt, 0, err_pt)
+            self.assertEqual([r for r, _, _ in delivered], ["Ottoman"])
+            self.bridge.hand_counts["Papacy"] = 4
+
+            # 2. Protestant has 0 cards -> only Papacy checked -> Papacy finishes -> Protestant auto-skipped & joins!
+            self._reset_runtime(active_power="France", consec=0)
+            self.bridge.hand_counts["Protestant"] = 0
+            delivered.clear()
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            rc, out, err = _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            self.assertEqual(rc, 0, err)
+            self.assertIn("parallel-check: Papacy", out)
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Papacy"})
+            _run_his(["--config", self.cfg_path, "next", "--passed", "--force", "Ott passes"], {"HIS_ROLE": "Ottoman"})
+            delivered.clear()
+            rc_pj, out_pj, err_pj = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "Pap passes"],
+                {"HIS_ROLE": "Papacy"},
+            )
+            self.assertEqual(rc_pj, 0, err_pj)
+            self.assertIn("Handed back to GM for Hapsburgs", out_pj)
+            rt_z = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(rt_z["consecutivePasses"], 3)  # Papacy + auto-skip Protestant + Ottoman
+            self.assertEqual([e["power"] for e in rt_z["batonHistory"]], ["France", "Papacy", "Protestant", "Ottoman"])
+            self.bridge.hand_counts["Protestant"] = 4
+
+            # 3. Ottoman has 0 cards -> skips parallel check completely!
+            self._reset_runtime(active_power="France", consec=0)
+            self.bridge.hand_counts["Ottoman"] = 0
+            delivered.clear()
+            rc_o0, out_o0, err_o0 = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "France passes"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_o0, 0, err_o0)
+            self.assertNotIn("parallel-check", out_o0)
+            self.assertEqual(delivered, [])
+            self.bridge.hand_counts["Ottoman"] = 5
+
+            # 4. consecutivePasses == 4 after France -> MUST stay sequential (6 passes could end phase before Ottoman!)
+            self._reset_runtime(active_power="France", consec=3)
+            delivered.clear()
+            rc_c4, out_c4, err_c4 = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "4th pass"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_c4, 0, err_c4)
+            self.assertNotIn("parallel-check", out_c4)
+
+            # 5. consecutivePasses == 3 after France -> parallel allowed; if Papacy+Prot+Ottoman all pass -> 6 passes END phase!
+            self._reset_runtime(active_power="France", consec=2)
+            delivered.clear()
+            rc_c3, out_c3, err_c3 = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "3rd pass"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_c3, 0, err_c3)
+            self.assertIn("parallel-check: Papacy, Protestant", out_c3)
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Papacy"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            _run_his(["--config", self.cfg_path, "next", "--passed", "--force", "Ott 6th pass"], {"HIS_ROLE": "Ottoman"})
+            _run_his(["--config", self.cfg_path, "next", "--passed", "--force", "Pap 4th pass"], {"HIS_ROLE": "Papacy"})
+            delivered.clear()
+            rc_end, out_end, err_end = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "Prot 5th pass"],
+                {"HIS_ROLE": "Protestant"},
+            )
+            self.assertEqual(rc_end, 0, err_end)
+            self.assertIn("Action Phase ended (6 consecutive passes)", out_end)
+            self.assertIn("6 consecutive passes", delivered[0][2])
+
+            # 6. Human escalation pauses ONLY Ottoman's lane; Papacy stays active! GM resume restores Ottoman!
+            self._reset_runtime(active_power="France", consec=0)
+            bridge_common.update_impulse_runtime(
+                self.cfg_path,
+                self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Card F", 2, card_mode="cp"),
+            )
+            _run_his(["--config", self.cfg_path, "next", "France done"], {"HIS_ROLE": "France"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Papacy"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            self.bridge.eligible_sides = []
+            rc_esc, out_esc, err_esc = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--include-human", "--dest", "Buda"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+            self.assertEqual(rc_esc, 0, err_esc)
+            self.assertIn("[ESCALATED TO GM]", out_esc)
+            rt_esc = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertTrue(rt_esc["parallel"]["ottoman"]["paused"])
+            self.assertFalse(rt_esc["parallel"]["religion"]["paused"])
+            self.assertEqual(rt_esc["parallel"]["religion"]["current"], "Papacy")
+
+            # GM resumes Ottoman
+            rc_res, _, err_res = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "Ottoman", "Hapsburgs declines to intercept — proceed!"],
+                {"HIS_ROLE": "GM"},
+            )
+            self.assertEqual(rc_res, 0, err_res)
+            rt_res = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertFalse(rt_res["parallel"]["ottoman"]["paused"])
+            self.assertIsNotNone(rt_res["parallel"]["ottoman"]["since"])
+
+            # 7. GM `./his parallel status` & `./his parallel cancel`
+            rc_ps, out_ps, _ = _run_his(["--config", self.cfg_path, "parallel", "status"], {"HIS_ROLE": "GM"})
+            self.assertEqual(rc_ps, 0)
+            self.assertIn("Religion lane:     current=Papacy", out_ps)
+            self.assertIn("Ottoman lane:      current=Ottoman", out_ps)
+            rc_pc, out_pc, _ = _run_his(["--config", self.cfg_path, "parallel", "cancel"], {"HIS_ROLE": "GM"})
+            self.assertEqual(rc_pc, 0)
+            self.assertIn("Cancelled parallel state", out_pc)
+            self.assertIsNone(bridge_common.load_runtime(self.cfg_path, self.session)["parallel"])
+
+            # 8. Opt-out `parallelReligion: false` disables parallel check
+            self.session["parallelReligion"] = False
+            bridge_common.atomic_write_json(self.cfg_path, self.session)
+            self._reset_runtime(active_power="France", consec=0)
+            delivered.clear()
+            rc_dis, out_dis, err_dis = _run_his(
+                ["--config", self.cfg_path, "next", "--passed", "--force", "France passes"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_dis, 0, err_dis)
+            self.assertNotIn("parallel-check", out_dis)
+            self.assertEqual(delivered, [])
+
+    def test_chat_watcher_parallel_watchdog_and_human_france_fast_done(self):
+        cfg = chat_watcher.WatcherConfig(
+            url=self.bridge.url,
+            panes=dict(self.session["panes"]),
+            human_power="Hapsburgs",
+            react_nudge_sec=30.0,
+            poll_nudge_sec=150.0,
+            turn_nudge_sec=150.0,
+            escalate_after_sec=45.0,
+        )
+        sent = []
+        sup = chat_watcher.SessionSupervisor(cfg, self.cfg_path, lambda targets, msg: sent.append((targets, msg)))
+
+        # 1. `parallel_check` uses fast react_nudge_sec (30s) with religious/sequential reply hint
+        now = time.time()
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        bridge_common.open_parallel_religion_check(
+            rt,
+            from_power="France",
+            rel_powers=["Papacy", "Protestant"],
+            consec_before_fork=0,
+            now=now - 40.0,
+        )
+        bridge_common.save_runtime_atomic(self.cfg_path, rt)
+        with (
+            mock.patch("chat_watcher.extract_pane_prompt_draft", return_value=None),
+            mock.patch("chat_watcher.is_pane_idle", return_value=True),
+        ):
+            sup.check_barrier_watchdog()
+        self.assertEqual(len(sent), 2)
+        self.assertIn("./his respond religious", sent[0][1])
+        self.assertIn("./his respond sequential", sent[0][1])
+
+        # 2. Dual-lane active-turn watchdog watches BOTH lanes, deferring only a lane that owns a live react barrier
+        sent.clear()
+        rt2 = bridge_common.load_runtime(self.cfg_path, self.session)
+        bridge_common.record_parallel_check_reply(rt2, "Papacy", "religious", now=now - 200.0)
+        bridge_common.record_parallel_check_reply(rt2, "Protestant", "religious", now=now - 200.0)
+        rt2["parallel"]["religion"]["since"] = now - 165.0
+        rt2["parallel"]["ottoman"]["since"] = now - 165.0
+        # Open a react barrier owned by Papacy -> Papacy defers to barrier watchdog, Ottoman still gets turn-nudged!
+        bridge_common.open_barrier(
+            rt2,
+            kind="react",
+            owner="Papacy",
+            label="Debate German",
+            order=["Protestant"],
+            timeout_sec=300.0,
+            now=now - 5.0,
+        )
+        bridge_common.save_runtime_atomic(self.cfg_path, rt2)
+        with (
+            mock.patch("chat_watcher.extract_pane_prompt_draft", return_value=None),
+            mock.patch("chat_watcher.is_pane_idle", return_value=True),
+        ):
+            sup.check_active_turn_watchdog()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], [("Ottoman", "test:2.1")])
+        self.assertIn("active action baton", sent[0][1])
+
+        # 3. Human playing France typing `/done` opens parallel_check & wakes Papacy + Protestant!
+        fr_session = {
+            "url": self.bridge.url,
+            "humanPower": "France",
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "Hapsburgs": "test:2.2",
+                "England": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+        }
+        fr_cfg_path = os.path.join(self.tmpdir.name, ".his-session-fr.json")
+        with open(fr_cfg_path, "w", encoding="utf-8") as f:
+            json.dump(fr_session, f)
+        bridge_common.save_runtime_atomic(
+            fr_cfg_path,
+            {
+                "diplomacyOpen": False,
+                "diplomacyDone": [],
+                "diplomacyWarned60": False,
+                "consecutivePasses": 0,
+                "phase": "action",
+                "activePower": "France",
+                "activeSince": time.time(),
+                "impulsePassers": [],
+                "batonHistory": [],
+                "watchRules": {},
+                "barriers": {},
+                "parallel": None,
+                "impulse": bridge_common.default_impulse_ledger("France"),
+            },
+        )
+        fr_wcfg = chat_watcher.WatcherConfig(
+            url=self.bridge.url,
+            panes=dict(fr_session["panes"]),
+            human_power="France",
+        )
+        delivered_fr = []
+        with mock.patch("chat_watcher.deliver_tmux", side_effect=lambda items, **kw: delivered_fr.extend(items) or []):
+            targets, formatted = chat_watcher.route_chat(
+                501,
+                "France",
+                "/done Marched Francis I to Lyon",
+                fr_wcfg,
+                config_path=fr_cfg_path,
+            )
+        self.assertEqual(targets, [("GM", "test:1.1")])
+        self.assertIn("FAST-PASSED @Papacy", formatted)
+        self.assertIn("parallel-check: Papacy, Protestant", formatted)
+        self.assertEqual([r for r, _, _ in delivered_fr], ["Papacy", "Protestant"])
+        self.assertIn("[PARALLEL CHECK + YOUR IMPULSE]", delivered_fr[0][2])
+        self.assertIn("[PARALLEL CHECK]", delivered_fr[1][2])
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from his_cli.infra import (
     _is_barrier_expired,
     advance_baton,
     any_pane_queue_has_items,
+    can_open_parallel_religion_check,
     deliver_tmux,
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
@@ -47,6 +48,8 @@ from his_cli.infra import (
     format_baton_recap,
     format_duration,
     format_on_deck_message,
+    format_parallel_check_messages,
+    get_active_power_entries,
     get_recent_baton_history,
     gm_queue_path_for,
     http_get_json,
@@ -57,8 +60,10 @@ from his_cli.infra import (
     load_session_optional,
     norm_key,
     normalize_role,
+    open_parallel_religion_check,
     pane_queue_has_items,
     parse_pane_spec,
+    post_act_silent,
     run_tmux,
     runtime_lock,
     sanitize_single_line,
@@ -98,6 +103,7 @@ ENGINE_NOISE_RE = re.compile(
 # Unsubmitted message prefixes our own harness sends to AI panes (for dropped-Enter recovery)
 HARNESS_MSG_PREFIXES: Tuple[str, ...] = (
     "[gm] ",
+    "[parallel ",
     "[react ",
     "[react escalation",
     "[response check ",
@@ -326,10 +332,13 @@ def _fast_handoff_human_turn(
         or None
     )
 
+    parallel_check_msgs: Dict[str, str] = {}
+    parallel_check_powers: List[str] = []
     try:
         with runtime_lock(config_path):
             session = load_session(config_path)
             on_deck_enabled = bool(session.get("onDeck"))
+            par_rel_enabled = bool(session.get("parallelReligion", True))
             rt = load_runtime(config_path, session)
             if rt.get("diplomacyOpen"):
                 return None, None, False
@@ -348,6 +357,52 @@ def _fast_handoff_human_turn(
                 skip_empty=True,
                 summary=fallback_summary,
             )
+            if (
+                not outcome.get("parallelJoined")
+                and not outcome.get("parallelWaiting")
+                and not outcome.get("parallelLane")
+                and not outcome.get("parallelAutoActivated")
+            ):
+                can_par, rel_powers = can_open_parallel_religion_check(
+                    phase=phase,
+                    from_power=human_p,
+                    next_power=outcome["nextPower"],
+                    phase_ended=outcome["phaseEnded"],
+                    consecutive_passes=outcome["consecutivePasses"],
+                    human_power=human_p,
+                    panes=cfg.panes,
+                    hand_counts=hand_counts,
+                    enabled=par_rel_enabled,
+                )
+                if can_par:
+                    consec_before = (
+                        outcome["consecBeforeReligion"]
+                        if outcome.get("consecBeforeReligion") is not None
+                        else outcome["consecutivePasses"]
+                    )
+                    open_parallel_religion_check(
+                        rt,
+                        from_power=human_p,
+                        rel_powers=rel_powers,
+                        consec_before_fork=consec_before,
+                        pre_skipped=outcome["skipped"],
+                        hand_counts=hand_counts,
+                    )
+                    rt["onDeckPower"] = None
+                    parallel_check_powers = rel_powers
+                    waiting_hist = (
+                        get_recent_baton_history(rt, for_power=rel_powers[1], limit=DEFAULT_BATON_RECAP_LIMIT)
+                        if len(rel_powers) > 1
+                        else None
+                    )
+                    parallel_check_msgs = format_parallel_check_messages(
+                        from_power=human_p,
+                        summary=outcome["summary"],
+                        rel_powers=rel_powers,
+                        skipped=outcome["skipped"],
+                        active_history=outcome.get("recentHistory") or [],
+                        waiting_history=waiting_hist,
+                    )
             if not cfg.dry_run:
                 save_runtime_atomic(config_path, rt)
     except Exception:
@@ -358,6 +413,41 @@ def _fast_handoff_human_turn(
     phase_ended = outcome["phaseEnded"]
     skipped = outcome["skipped"]
 
+    if outcome.get("parallelWaiting"):
+        wait_on = outcome["parallelWaiting"]
+        if not cfg.dry_run:
+            post_act_silent(
+                cfg.url,
+                human_p,
+                f"{human_p} finished parallel impulse (waiting on {wait_on} before advancing baton).",
+            )
+        return None, f"parallel impulse recorded; waiting on {wait_on}", True
+
+    if parallel_check_msgs:
+        first_rel = parallel_check_powers[0]
+        skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
+        act_txt = outcome.get("summary") or clean_extra or ("PASS" if passed else f"{human_p} completed {phase}.")
+        if not cfg.dry_run:
+            try:
+                post_act_silent(
+                    cfg.url,
+                    human_p,
+                    f"{act_txt}{skip_note} (religious-only parallel check opened for {', '.join(parallel_check_powers)} || Ottoman)",
+                )
+            except Exception:
+                pass
+            deliveries = [(role, cfg.panes[role], msg) for role, msg in parallel_check_msgs.items() if role in cfg.panes]
+            deliver_tmux(
+                deliveries,
+                enter_delay_sec=cfg.enter_delay_sec,
+                dry_run=False,
+                session_path=config_path,
+            )
+        note_bits = [f"parallel-check: {', '.join(parallel_check_powers)}"]
+        if skipped:
+            note_bits.append(f"auto-passed 0-card: {', '.join(skipped)}")
+        return first_rel, "; ".join(note_bits), True
+
     if phase_ended:
         note = f"{phase.upper()} ended" + (" (6 consecutive passes)" if phase == "action" else "")
         return None, note, True
@@ -366,12 +456,13 @@ def _fast_handoff_human_turn(
         return None, None, False
 
     skip_note = f" (auto-passed 0-card: {', '.join(skipped)})" if skipped else ""
+    join_note = " (parallel impulses complete)" if outcome.get("parallelJoined") else ""
     cue_tail = (
         "Your Spring Deployment!" if phase == "spring"
         else ("Your Declarations of War!" if phase == "dow" else "Your impulse!")
     )
     act_txt = outcome.get("summary") or clean_extra or ("PASS" if passed else f"{human_p} completed {phase}.")
-    chat_msg = f"@{next_power} {act_txt}{skip_note} {cue_tail}"
+    chat_msg = f"@{next_power} {act_txt}{join_note}{skip_note} {cue_tail}"
     if not cfg.dry_run:
         try:
             http_request_status("POST", cfg.url, "/api/chat", payload={"actor": human_p, "message": chat_msg})
@@ -546,9 +637,9 @@ class SessionSupervisor:
         for b in (cur_rt.get("barriers") or {}).values():
             if not _is_barrier_expired(b, now):
                 return True
-        act_p = cur_rt.get("activePower")
-        if act_p and act_p != "GM" and act_p in self.cfg.panes:
-            return True
+        for act_p, _since in get_active_power_entries(cur_rt):
+            if act_p and act_p != "GM" and act_p in self.cfg.panes:
+                return True
         return False
 
     def tick(self) -> None:
@@ -730,13 +821,35 @@ class SessionSupervisor:
             kind = str(b.get("kind") or "poll")
             label = str(b.get("label") or kind)
             age = now - created
-            nudge_threshold = self.cfg.react_nudge_sec if kind == "react" else self.cfg.poll_nudge_sec
+            nudge_threshold = (
+                self.cfg.react_nudge_sec
+                if kind in ("react", "parallel_check")
+                else self.cfg.poll_nudge_sec
+            )
 
             for role in list(b.get("pending") or []):
                 if role == "GM" or role not in self.cfg.panes:
                     continue
                 target = self.cfg.panes[role]
                 key = (owner, created, role)
+                if kind == "parallel_check":
+                    nudge_msg = (
+                        f"[WATCHDOG] Still waiting on your parallel religious-only check ('{label}') — "
+                        f"please reply via `./his respond religious` or `./his respond sequential` now."
+                    )
+                    esc_msg = (
+                        f"[WATCHDOG] {role} has not replied to parallel check '{label}' "
+                        f"after {format_duration(age)}. Inspect pane or run `./his parallel cancel`."
+                    )
+                else:
+                    nudge_msg = (
+                        f"[WATCHDOG] Still waiting on your reply to '{label}' — "
+                        f"please reply via `./his send --to {owner} ...` now."
+                    )
+                    esc_msg = (
+                        f"[WATCHDOG] {role} has not replied to {kind} '{label}' (owner={owner}) "
+                        f"after {format_duration(age)}. Inspect pane or run `./his {kind} flush`."
+                    )
                 self._supervise_pane(
                     role=role,
                     target=target,
@@ -747,14 +860,8 @@ class SessionSupervisor:
                     enter_retried=self._enter_retried,
                     nudged=self._nudged,
                     escalated=self._escalated,
-                    nudge_msg=(
-                        f"[WATCHDOG] Still waiting on your reply to '{label}' — "
-                        f"please reply via `./his send --to {owner} ...` now."
-                    ),
-                    esc_msg=(
-                        f"[WATCHDOG] {role} has not replied to {kind} '{label}' (owner={owner}) "
-                        f"after {format_duration(age)}. Inspect pane or run `./his {kind} flush`."
-                    ),
+                    nudge_msg=nudge_msg,
+                    esc_msg=esc_msg,
                     enter_log=f"[WATCHDOG] Detected unsubmitted harness prompt on {role} ({target}); sent Enter.",
                     nudge_log=f"[WATCHDOG] Nudged idle pane {role} on {kind} '{label}' ({format_duration(age)} elapsed).",
                     esc_log=f"[WATCHDOG] Escalated stalled {role} on {kind} '{label}' to GM.",
@@ -771,8 +878,8 @@ class SessionSupervisor:
         rt: Optional[dict] = None,
     ) -> None:
         """
-        Watch whoever currently holds the active baton (`runtime['activePower']`) when no
-        barrier or Diplomacy timer is active:
+        Watch whoever currently holds an active baton (single `activePower` or concurrent
+        parallel lanes) when not blocked on a barrier or Diplomacy timer:
           1. Dropped-Enter auto-recovery after 8s
           2. Single polite nudge if pane goes idle past `turn_nudge_sec`
           3. Escalation to GM if still stalled past `turn_nudge_sec + escalate_after_sec`
@@ -785,55 +892,76 @@ class SessionSupervisor:
 
         if cur_rt.get("diplomacyOpen"):
             return
-        # Defer to barrier watchdog while a react/poll barrier is active
-        for b in (cur_rt.get("barriers") or {}).values():
-            if not _is_barrier_expired(b, now):
+
+        # Identify which roles are currently deferred to the barrier watchdog:
+        # - any live GM poll defers all active turns
+        # - a live react barrier defers its owner (and in sequential mode, all active turns)
+        # - a live parallel_check barrier defers roles still pending in it
+        is_parallel = isinstance(cur_rt.get("parallel"), dict)
+        deferred_roles: Set[str] = set()
+        for owner, b in (cur_rt.get("barriers") or {}).items():
+            if _is_barrier_expired(b, now):
+                continue
+            bkind = str(b.get("kind") or "poll")
+            if bkind == "poll":
                 return
+            if bkind == "react":
+                if not is_parallel:
+                    return
+                if owner:
+                    deferred_roles.add(owner)
+            elif bkind == "parallel_check":
+                for p in (b.get("pending") or []):
+                    deferred_roles.add(p)
 
-        role = cur_rt.get("activePower")
-        since = cur_rt.get("activeSince")
-        if not role or role == "GM" or role not in self.cfg.panes or not since:
-            self._turn_nudged.clear()
-            self._turn_escalated.clear()
-            self._turn_enter_retried.clear()
+        entries = [
+            (role, since_f)
+            for role, since_f in get_active_power_entries(cur_rt)
+            if role and role != "GM" and role in self.cfg.panes and role not in deferred_roles
+        ]
+        if not entries:
+            if not deferred_roles:
+                self._turn_nudged.clear()
+                self._turn_escalated.clear()
+                self._turn_enter_retried.clear()
             return
 
-        since_f = float(since)
-        age = now - since_f
-        target = self.cfg.panes[role]
-        key = (role, since_f)
         phase = str(cur_rt.get("phase") or "action")
+        active_keys: Set[Tuple[str, float]] = set()
+        for role, since_f in entries:
+            age = now - since_f
+            target = self.cfg.panes[role]
+            key = (role, since_f)
+            active_keys.add(key)
 
-        recovered = self._supervise_pane(
-            role=role,
-            target=target,
-            key=key,
-            age=age,
-            now=now,
-            nudge_threshold=self.cfg.turn_nudge_sec,
-            enter_retried=self._turn_enter_retried,
-            nudged=self._turn_nudged,
-            escalated=self._turn_escalated,
-            nudge_msg=(
-                f"[WATCHDOG] You still hold the active {phase} baton ({format_duration(age)} elapsed) — "
-                f"please finish your turn and run `./his next` (or `./his send --to GM \"[PAUSE] ...\"`)."
-            ),
-            esc_msg=(
-                f"[WATCHDOG] {role} has held the active {phase} baton for {format_duration(age)} without calling `./his next`. "
-                f"Inspect pane {target} or intervene."
-            ),
-            enter_log=f"[WATCHDOG] Recovered dropped Enter on active-turn pane {role} ({target}).",
-            nudge_log=f"[WATCHDOG] Nudged idle active-turn pane {role} ({format_duration(age)} elapsed).",
-            esc_log=f"[WATCHDOG] Escalated stalled active-turn {role} to GM.",
-            extra_draft_prefixes=(f"@{role.lower()}",),
-        )
-        if recovered:
-            return
+            self._supervise_pane(
+                role=role,
+                target=target,
+                key=key,
+                age=age,
+                now=now,
+                nudge_threshold=self.cfg.turn_nudge_sec,
+                enter_retried=self._turn_enter_retried,
+                nudged=self._turn_nudged,
+                escalated=self._turn_escalated,
+                nudge_msg=(
+                    f"[WATCHDOG] You still hold the active {phase} baton ({format_duration(age)} elapsed) — "
+                    f"please finish your turn and run `./his next` (or `./his send --to GM \"[PAUSE] ...\"`)."
+                ),
+                esc_msg=(
+                    f"[WATCHDOG] {role} has held the active {phase} baton for {format_duration(age)} without calling `./his next`. "
+                    f"Inspect pane {target} or intervene."
+                ),
+                enter_log=f"[WATCHDOG] Recovered dropped Enter on active-turn pane {role} ({target}).",
+                nudge_log=f"[WATCHDOG] Nudged idle active-turn pane {role} ({format_duration(age)} elapsed).",
+                esc_log=f"[WATCHDOG] Escalated stalled active-turn {role} to GM.",
+                extra_draft_prefixes=(f"@{role.lower()}",),
+            )
 
-        # Prune stale keys
-        self._turn_nudged = {k: v for k, v in self._turn_nudged.items() if k == key}
-        self._turn_escalated = {k for k in self._turn_escalated if k == key}
-        self._turn_enter_retried = {k: v for k, v in self._turn_enter_retried.items() if k == key}
+        # Prune stale keys (keeping keys for deferred roles while their barrier runs)
+        self._turn_nudged = {k: v for k, v in self._turn_nudged.items() if k in active_keys or k[0] in deferred_roles}
+        self._turn_escalated = {k for k in self._turn_escalated if k in active_keys or k[0] in deferred_roles}
+        self._turn_enter_retried = {k: v for k, v in self._turn_enter_retried.items() if k in active_keys or k[0] in deferred_roles}
 
     def check_dialogs(self) -> None:
         now = time.monotonic()

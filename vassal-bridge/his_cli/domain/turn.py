@@ -10,18 +10,23 @@ from collections import Counter
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
+from his_cli.infra import MAJOR_POWERS, get_impulse_ledger, norm_key, normalize_power
 
 from .data import (
+    LAND_UNIT_RE,
     POWERS,
+    _resolve_leader_owner,
     card_meta_index,
     decode_spaces,
     infer_piece_owner,
+    is_leader_piece,
     is_schmalkaldic_active,
     load_tables_json,
+    piece_display_name,
     space_is_fortified,
 )
 from .diplomacy import DiplomacyState, extract_rulers
+from .foreign_war import extract_foreign_wars, is_foreign_war_card_title
 from .religion import extract_active_debaters
 from .validation import make_validation
 
@@ -86,7 +91,7 @@ def compute_turn_draw_counts(
             unreturned_homes.append(f"{nm or bn} @ {loc}")
             continue
         low = f"{bn} {nm}".lower()
-        if "-1 card" in low or "+1 card" in low or "fugger" in low or "persia" in low or "master of italy" in low:
+        if "-1 card" in low or "+1 card" in low or "fugger" in low or "master of italy" in low:
             loc_low = norm_key(loc)
             matched_p = None
             for mp in MAJOR_POWERS:
@@ -98,6 +103,14 @@ def compute_turn_draw_counts(
             if matched_p:
                 card_mods[matched_p].append(f"{bn or nm} ({loc})")
                 card_mod_delta[matched_p] += delta
+
+    # Rule 21.7: Active Foreign War cards (#92 Egypt, #93 Ireland, #110 Persia) on Map or Power Cards
+    for fw in extract_foreign_wars(live_map, power_cards_map):
+        tp = fw["targetPower"]
+        if tp in card_mods:
+            card_mods[tp].append(f"{fw['title']} (active on {fw['map']})")
+            if not fw.get("minusCardId"):
+                card_mod_delta[tp] -= 1
 
     rows: List[dict] = []
     for p in MAJOR_POWERS:
@@ -291,6 +304,17 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
         bn = str(p.get("basicName") or p.get("name") or "").strip()
         if not bn:
             continue
+        bn_low = bn.lower()
+        # Skip non-VP utility pieces that may temporarily sit in a Bonus VP box
+        if "-1 card" in bn_low or "+1 card" in bn_low or is_foreign_war_card_title(bn):
+            continue
+        if LAND_UNIT_RE.match(piece_display_name(p)):
+            continue
+        if is_leader_piece(p):
+            p_props = p.get("properties") or {}
+            _lname, lowner = _resolve_leader_owner(p, piece_display_name(p))
+            if str(p_props.get("Captured") or "").strip().lower() != "true" and (lowner == owner or infer_piece_owner(p) == owner):
+                continue
         m_neg = re.search(r"(-\d+)\s*VP", bn, re.IGNORECASE)
         m_pos = re.search(r"(\d+)\s*VP", bn, re.IGNORECASE)
         val = 0
@@ -298,19 +322,23 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
             val = int(m_neg.group(1))
         elif m_pos:
             val = int(m_pos.group(1))
-        elif "bible complete" in bn.lower():
+        elif "bible complete" in bn_low:
             val = 1
-        elif "phony war" in bn.lower():
+        elif "phony war" in bn_low:
             val = -1
-        elif "war winner 2" in bn.lower():
+        elif "war winner 2" in bn_low:
             val = 2
-        elif "war winner 1" in bn.lower() or "war winner" in bn.lower():
+        elif "war winner 1" in bn_low or "war winner" in bn_low:
             val = 1
-        elif any(k in bn.lower() for k in ("edward", "elizabeth", "thomas more", "servetus", "gonzaga", "st. lawrence", "mississippi", "great lakes", "pacific", "maya")):
-            val = 1
-        elif any(k in bn.lower() for k in ("amazon", "aztec", "inca")):
+        elif "edward" in bn_low:
+            val = 5
+        elif "elizabeth" in bn_low:
             val = 2
-        elif "circumnav" in bn.lower():
+        elif any(k in bn_low for k in ("thomas more", "servetus", "gonzaga", "st. lawrence", "mississippi", "great lakes", "pacific", "maya")):
+            val = 1
+        elif any(k in bn_low for k in ("amazon", "aztec", "inca")):
+            val = 2
+        elif "circumnav" in bn_low:
             val = 3
         bonus_vp[owner] += val
         bonus_items[owner].append(f"{bn}({val:+d})")
@@ -368,9 +396,11 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
                 parts["electorates"] = haps_electorates_clean
         elif power == "England":
             parts["protEng"] = prot_eng_clean // 2
-            if gp.get("EdwardBorn") and not any("edward" in x.lower() for x in bonus_items["England"]):
+            edward_born = str(gp.get("EdwardBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+            elizabeth_born = str(gp.get("ElizabethBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+            if edward_born and not any("edward" in x.lower() for x in bonus_items["England"]):
                 parts["heir"] = 5
-            elif gp.get("ElizabethBorn") and not any("elizabeth" in x.lower() for x in bonus_items["England"]):
+            elif elizabeth_born and not any("elizabeth" in x.lower() for x in bonus_items["England"]):
                 parts["heir"] = 2
         elif power == "France":
             parts["chateaux"] = int(gp.get("ChateauxVP") or 0)
@@ -870,6 +900,7 @@ def compute_sitrep_alerts(
     runtime: Optional[dict] = None,
     religion_map: Optional[dict] = None,
     tables: Optional[dict] = None,
+    foreign_wars: Optional[List[dict]] = None,
 ) -> List[str]:
     """Generate compact, high-signal alerts for `./his sitrep`."""
     alerts: List[str] = []
@@ -889,6 +920,20 @@ def compute_sitrep_alerts(
     if forces.get("unrestSpaces"):
         alerts.append("Home Unrest: " + ", ".join(forces["unrestSpaces"]))
 
+    for fw in foreign_wars or []:
+        if fw.get("targetPower") != power:
+            continue
+        if fw.get("mandatoryRebuild"):
+            alerts.append(
+                f"MANDATORY FOREIGN WAR REBUILD: {fw['title']} ({fw['friendlyTotal']}/{fw['requiredFriendly']} {power} units, "
+                f"deficit {fw['deficit']}) — rebuild onto card via `./his foreign-war build {fw['key']} --units ...` before map land builds"
+            )
+        else:
+            alerts.append(
+                f"Active Foreign War: {fw['title']} ({fw['friendlyTotal']}/{fw['requiredFriendly']} vs {fw['enemyTotal']} {fw['enemyLabel']}, "
+                f"dice {fw['friendlyDice']}v{fw['enemyDice']}; fight 1 CP via `./his foreign-war fight {fw['key']} --roll`)"
+            )
+
     if power in ("Papacy", "Protestant") and religion_map:
         debs = extract_active_debaters(
             {"Religion": religion_map},
@@ -905,7 +950,7 @@ def compute_sitrep_alerts(
         if uncomm:
             alerts.append(f"Uncommitted debaters ({len(uncomm)}): {', '.join(uncomm[:8])}")
 
-    imp = (runtime or {}).get("impulse") or {}
+    imp = get_impulse_ledger(runtime, power) if runtime is not None else {}
     if imp.get("power") == power and (imp.get("card") or imp.get("cpSpent")):
         bud = imp.get("cpBudget")
         spent = int(imp.get("cpSpent") or 0)

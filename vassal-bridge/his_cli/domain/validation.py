@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Set
 
-from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
+from his_cli.infra import MAJOR_POWERS, get_impulse_ledger, is_power_active, norm_key, normalize_power
 
 from .data import (
     LAND_UNIT_RE,
@@ -20,6 +20,7 @@ from .data import (
     is_leader_piece,
     is_naval_piece,
     is_schmalkaldic_active,
+    lookup_event_card_spec,
     normalize_unit_kind,
     piece_display_name,
     resolve_space_name,
@@ -30,6 +31,7 @@ from .diplomacy import (
     formation_command_cap,
     get_leader_rating,
     minor_power_spaces,
+    port_enemy_naval_units,
 )
 
 
@@ -82,7 +84,7 @@ def format_validation_lines(val: dict) -> List[str]:
 
 def validate_cp_posthoc(runtime: Optional[dict], power: str) -> List[str]:
     """Return a violation if `power` exceeded its active impulse card's CP budget."""
-    imp = (runtime or {}).get("impulse") or {}
+    imp = get_impulse_ledger(runtime, power) if runtime is not None else {}
     if imp.get("power") != power:
         return []
     budget = imp.get("cpBudget")
@@ -104,8 +106,13 @@ def validate_build_posthoc(
     runtime: Optional[dict] = None,
     sl_active: Optional[bool] = True,
     global_props: Optional[dict] = None,
+    foreign_wars: Optional[List[dict]] = None,
+    event_adjust: bool = False,
 ) -> dict:
-    """Post-hoc Rule 12 / Rule 21.6 validation for recruiting/adding units to a space."""
+    """
+    Post-hoc Rule 12 / Rule 21.6 validation for recruiting (`event_adjust=False`)
+    or event-driven unit adjustments (`event_adjust=True`, skipping CP-recruitment restrictions).
+    """
     violations: List[str] = []
     warnings: List[str] = []
     notes: List[str] = []
@@ -124,16 +131,56 @@ def validate_build_posthoc(
         violations.append("Rule 12: Ottoman cannot build mercenaries (use cavalry or regulars).")
     if p != "Ottoman" and k in ("cavalry", "corsair"):
         violations.append(f"Rule 12: Only Ottoman can build {k} units.")
-    if k == "corsair" and global_props is not None and "BarbaryPirates" in global_props:
+    if k == "corsair" and not event_adjust and global_props is not None and "BarbaryPirates" in global_props:
         bp = global_props.get("BarbaryPirates")
         if str(bp).strip().lower() in ("false", "0", "no", ""):
             violations.append("Rule 16.4: Ottoman cannot build corsairs until Barbary Pirates has been played.")
 
     if sp is None:
-        violations.extend(validate_cp_posthoc(runtime, p))
+        if not event_adjust:
+            violations.extend(validate_cp_posthoc(runtime, p))
         return make_validation(violations, warnings, notes)
 
     sp_name = sp["name"]
+    if k in ("squadron", "corsair") and not sp["ports"]:
+        violations.append(f"Rule 12: {k.title()}s can only be built in a port ({sp_name} is not a port).")
+
+    if event_adjust:
+        if not violations:
+            notes.append(f"event unit placement at {sp_name}")
+        return make_validation(violations, warnings, notes)
+
+    imp_rt = get_impulse_ledger(runtime, p) if runtime is not None else {}
+    ev_card_name = imp_rt.get("freeBuildCard") or (imp_rt.get("card") if imp_rt.get("cardMode") == "event" else None)
+    ev_spec = lookup_event_card_spec(ev_card_name)
+    ev_fb = ev_spec.get("freeBuild") or {}
+    fb_kind = imp_rt.get("freeBuildKind") or ev_fb.get("kind")
+    fb_rem = int(imp_rt.get("freeBuildRemaining") or 0)
+    ev_fb_matches_kind = (
+        (fb_kind == "regular" and k == "regular")
+        or (fb_kind == "mercenary" and k == "mercenary")
+        or (fb_kind == "naval" and k in ("squadron", "corsair"))
+    )
+    ev_fb_active = bool(
+        ev_fb
+        and ev_fb_matches_kind
+        and (fb_rem >= count or (imp_rt.get("cardMode") == "event" and imp_rt.get("card")))
+        and (ev_fb.get("anyPower") or imp_rt.get("power") == p)
+    )
+    allow_any_controlled = bool(
+        (ev_fb_active and ev_fb.get("anySpace"))
+        or (ev_spec.get("buildAnyControlled") and imp_rt.get("power") == p and imp_rt.get("cardMode") == "event")
+    )
+
+    if k in ("regular", "mercenary", "cavalry") and foreign_wars and not (ev_fb_active and ev_fb.get("anyPower")):
+        for fw in foreign_wars:
+            if fw.get("targetPower") == p and fw.get("mandatoryRebuild"):
+                violations.append(
+                    f"Rule 21.7: Active '{fw['title']}' has {fw['friendlyTotal']}/{fw['requiredFriendly']} {p} land units "
+                    f"(deficit {fw['deficit']}) — all new {p} land unit builds MUST be placed on the Foreign War card "
+                    f"via `./his foreign-war build {fw['key']} --units ...` until {fw['requiredFriendly']} is restored."
+                )
+
     ctrl = sp["controller"]
     is_ally_minor = bool(diplo and ctrl in MINOR_POWERS and diplo.major_controller(ctrl) == p)
     if ctrl != p and not is_ally_minor:
@@ -151,7 +198,11 @@ def validate_build_posthoc(
 
     if k in ("regular", "cavalry", "squadron", "corsair"):
         home = sp["home"]
-        home_ok = (home == p) or (home in MINOR_POWERS and diplo and diplo.major_controller(home) == p)
+        home_ok = (
+            (home == p)
+            or (home in MINOR_POWERS and diplo and diplo.major_controller(home) == p)
+            or allow_any_controlled
+        )
         if not home_ok and p == "Ottoman" and k == "corsair":
             # Rule 17 & 21.1: Once Barbary Pirates is active, Algiers and Pirate Haven ports
             # (Oran/Tripoli with a Pirate Haven marker) are legal Ottoman corsair build ports.
@@ -164,20 +215,8 @@ def validate_build_posthoc(
             )
             if is_pirate_port:
                 home_ok = True
-        if not home_ok and runtime:
-            # Card #76 Foreign Recruits: build in any friendly controlled space not under siege
-            # (including non-corsair Ottoman builds in Algiers or Pirate Havens).
-            imp = runtime.get("impulse") or {}
-            if (
-                imp.get("power") == p
-                and imp.get("cardMode") == "event"
-                and "foreign recruits" in norm_key(imp.get("card") or "")
-            ):
-                home_ok = True
         if not home_ok:
             violations.append(f"Rule 12: {k.title()}s must be built in a friendly controlled HOME space ({sp_name} is {home} home).")
-    if k in ("squadron", "corsair") and not sp["ports"]:
-        violations.append(f"Rule 12: {k.title()}s can only be built in a port ({sp_name} is not a port).")
 
     violations.extend(validate_cp_posthoc(runtime, p))
     if not violations:
@@ -317,7 +356,10 @@ def validate_move_posthoc(
                 violations.append(f"Rule 16.1: Naval units moved to non-port space {dest_space}.")
             ctrl = dst_sp["controller"]
             if ctrl != p and ctrl not in eff_diplo.allies_of(p):
-                violations.append(f"Rule 16.1: Naval units moved into non-allied port {dest_space} (controlled by {ctrl}).")
+                if port_enemy_naval_units(dst_sp, p, eff_diplo):
+                    notes.append(f"Rule 16.1 enemy-occupied port attack into {dest_space}")
+                else:
+                    violations.append(f"Rule 16.1: Naval units moved into non-allied port {dest_space} (controlled by {ctrl}).")
 
     violations.extend(validate_cp_posthoc(runtime, p))
     return make_validation(violations, warnings, notes)
@@ -350,7 +392,30 @@ def validate_play_posthoc(
         violations.append(f"Rule 11: Card '{title}' has category '{raw_cat}', not Mandatory.")
     elif mode_low == "discard":
         if cat == "home":
-            violations.append(f"Rule 11: Home card '{title}' cannot be voluntarily discarded in Action Phase.")
+            imp = get_impulse_ledger(runtime, p) if runtime is not None else {}
+            active_p = (runtime or {}).get("activePower")
+            has_barrier = any(
+                p in (b.get("waiting") or []) or p in (b.get("targets") or []) or p in (b.get("pending") or [])
+                for b in ((runtime or {}).get("barriers") or {}).values()
+                if isinstance(b, dict)
+            )
+            has_wartburg = any(
+                "wartburg" in norm_key(c.get("card") or "")
+                for c in (imp.get("combatCards") or [])
+                if isinstance(c, dict)
+            )
+            is_event_context = (
+                bool(active_p and not is_power_active(runtime, p))
+                or has_barrier
+                or has_wartburg
+                or (imp.get("cardMode") in ("event", "mandatory"))
+            )
+            if is_event_context:
+                notes.append(f"Rule 6.1: Home card '{title}' discarded onto Power Card (event/forced discard).")
+            else:
+                violations.append(
+                    f"Rule 11: Home card '{title}' cannot be voluntarily discarded in Action Phase (use only when forced/permitted by an event or rule)."
+                )
         elif cat == "mandatory":
             warnings.append(
                 f"Mandatory Event '{title}' discarded — valid only if forced/random discard or post-turn excess."

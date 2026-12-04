@@ -54,6 +54,18 @@ from his_cli.domain.data import (
     space_is_fortified,
 )
 from his_cli.domain.diplomacy import DiplomacyState, format_leader_badge
+from his_cli.domain.foreign_war import (
+    FOREIGN_WAR_SPECS,
+    extract_foreign_wars,
+    find_active_foreign_war,
+    is_foreign_war_card_title,
+    plan_foreign_war_build,
+    plan_foreign_war_divert,
+    plan_foreign_war_losses,
+    plan_foreign_war_start,
+    plan_foreign_war_victory,
+    resolve_foreign_war_spec,
+)
 from his_cli.domain.movement import (
     _select_land_formation,
     _select_naval_formation,
@@ -93,6 +105,7 @@ from his_cli.domain.units import (
     compute_power_forces,
     format_all_forces_lines,
     plan_build,
+    plan_unit_adjustment,
     plan_winter_cleanup,
 )
 from his_cli.domain.validation import (
@@ -1432,6 +1445,366 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         mplan = plan_march(fr_map, fr_pool_only4, self.map_json, "France", "Lyon", "Dijon", unit_spec="1reg", actor="France")
         self.assertEqual(mplan["movingCounts"], {"regular": 1})
         self.assertTrue(any("consolidated" in n for n in mplan["notes"]))
+
+    def test_foreign_war_domain_vp_audit_and_card_draw(self) -> None:
+        # 1. Spec resolution & title matching
+        self.assertEqual(resolve_foreign_war_spec("110")["key"], "persia")
+        self.assertEqual(resolve_foreign_war_spec("Revolt in Egypt")["key"], "egypt")
+        self.assertEqual(resolve_foreign_war_spec("irish")["key"], "ireland")
+        self.assertTrue(is_foreign_war_card_title("War in Persia"))
+        self.assertFalse(is_foreign_war_card_title("Patron of the Arts"))
+
+        # 2. Extract + repair active War in Persia misplaced on Power Cards/Ottoman Bonus VP
+        ist = self.map_json["spaces"]["Istanbul"]
+        edi = self.map_json["spaces"]["Edirne"]
+        bel = self.map_json["spaces"]["Belgrade"]
+        paris = self.map_json["spaces"]["Paris"]
+        pc_misplaced = {
+            "pieces": [
+                _piece("fw_persia", name="War in Persia", basic="War in Persia", zone="Ottoman Bonus VP", loc="Ottoman", x=1026, y=680),
+                _piece("ldr_ibrahim", name="Ibrahim", basic="Ibrahim", zone="Ottoman Bonus VP", loc="Ottoman", x=1026, y=680, props={"Captured": "false"}),
+                _piece("mk_minus1", name="-1 Card", basic="-1 Card", zone="Ottoman Bonus VP", loc="Ottoman", x=1026, y=680),
+                _piece("mk_ww2", name="War Winner 2VP", basic="War Winner 2VP", zone="Ottoman Bonus VP", loc="Ottoman", x=1026, y=680),
+                # England Edward VI & Elizabeth VP audit checks
+                _piece("mk_edw", name="Edward VI", basic="Edward VI", zone="English Bonus VP", loc="England", x=300, y=300),
+                _piece("ldr_ferd_cap", name="Ferdinand", basic="Ferdinand", zone="French Bonus VP", loc="France", x=400, y=400, props={"Captured": "true"}),
+            ]
+        }
+        live_base = {
+            "pieces": [
+                _piece("key_ist", name="N", basic="Ottoman Key", loc="Istanbul", x=ist["x"], y=ist["y"], props={"Power": "Ottoman"}),
+                _piece("key_edi", name="N", basic="Ottoman Key", loc="Edirne", x=edi["x"], y=edi["y"], props={"Power": "Ottoman"}),
+                _piece("key_bel", name="N", basic="Ottoman Key", loc="Belgrade", x=bel["x"], y=bel["y"], props={"Power": "Ottoman"}),
+                _piece("ott_4r_ist", name="4 Ottoman regulars", basic="Ottoman 4", loc="Istanbul", x=ist["x"], y=ist["y"]),
+                _piece("ott_1c_ist", name="1 Ottoman cavalry", basic="Ottoman 1", loc="Istanbul", x=ist["x"], y=ist["y"]),
+                # Besieged Belgrade: Ottoman 1r + Hapsburg 2r
+                _piece("ott_1r_bel", name="1 Ottoman regular", basic="Ottoman 1", loc="Belgrade", x=bel["x"], y=bel["y"]),
+                _piece("hap_2r_bel", name="2 Hapsburg regulars", basic="Hapsburg 2", loc="Belgrade", x=bel["x"], y=bel["y"]),
+                _piece("key_par", name="N", basic="French Key", loc="Paris", x=paris["x"], y=paris["y"], props={"Power": "France"}),
+                _piece("fr_2m_par", name="2 French mercenaries", basic="France 2", loc="Paris", x=paris["x"], y=paris["y"]),
+            ]
+        }
+        pool = [
+            _piece("ind_1", name="1 Independent regular", basic="Independent 1", loc="offboard"),
+            _piece("ind_2", name="1 Independent regular", basic="Independent 1", loc="offboard"),
+            _piece("ind_3", name="1 Independent regular", basic="Independent 1", loc="offboard"),
+            _piece("ind_4", name="1 Independent regular", basic="Independent 1", loc="offboard"),
+            _piece("ott_p4", name="4 Ottoman regulars", basic="Ottoman 4", loc="offboard"),
+            _piece("ott_p1", name="1 Ottoman regular", basic="Ottoman 1", loc="offboard"),
+            _piece("ott_p1b", name="1 Ottoman regular", basic="Ottoman 1", loc="offboard"),
+            _piece("fr_p1", name="1 French regular", basic="France 1", loc="offboard"),
+        ]
+
+        fws_pc = extract_foreign_wars(live_base, pc_misplaced)
+        self.assertEqual(len(fws_pc), 1)
+        self.assertEqual(fws_pc[0]["key"], "persia")
+        self.assertEqual(fws_pc[0]["map"], "Power Cards")
+        self.assertEqual([l["name"] for l in fws_pc[0]["leaders"]], ["Ibrahim"])
+        self.assertEqual(fws_pc[0]["minusCardId"], "mk_minus1")
+        self.assertIsNone(fws_pc[0]["warWinnerMarkerId"])  # never mistake War Winner 2VP on Power Cards!
+        self.assertTrue(fws_pc[0]["mandatoryRebuild"])
+
+        # Repair start relocates card + Ibrahim to Map, places 4 Persians + War Winner 1VP reminder, keeps existing -1 Card
+        st_plan = plan_foreign_war_start(live_base, pc_misplaced, pool, self.map_json, "persia", actor="GM")
+        moved_ids = {a["pieceId"] for a in st_plan["actions"] if a.get("op") == "move"}
+        spawn_slots = [a["slot"] for a in st_plan["actions"] if a.get("op") == "spawn"]
+        self.assertIn("fw_persia", moved_ids)
+        self.assertIn("ldr_ibrahim", moved_ids)
+        self.assertEqual(len(moved_ids & {"ind_1", "ind_2", "ind_3", "ind_4"}), 4)
+        self.assertIn("War Winner 1VP", spawn_slots)
+        self.assertNotIn("-1 Card", spawn_slots)  # already present
+
+        # 3. Active War in Persia properly staged on Map
+        mx, my = FOREIGN_WAR_SPECS["persia"]["mapCoords"]
+        fx, fy = FOREIGN_WAR_SPECS["persia"]["friendlyCoords"]
+        ex, ey = FOREIGN_WAR_SPECS["persia"]["enemyCoords"]
+        vx, vy = FOREIGN_WAR_SPECS["persia"]["vpCoords"]
+        live_staged = {
+            "pieces": list(live_base["pieces"]) + [
+                _piece("fw_persia", name="War in Persia", basic="War in Persia", x=mx, y=my),
+                _piece("ldr_ibrahim", name="Ibrahim", basic="Ibrahim", x=fx, y=fy, props={"Captured": "false"}),
+                _piece("ww1_rem", name="War Winner 1VP", basic="War Winner 1VP", x=vx, y=vy),
+                _piece("ind_1", name="1 Independent regular", basic="Independent 1", x=ex, y=ey),
+                _piece("ind_2", name="1 Independent regular", basic="Independent 1", x=ex, y=ey),
+                _piece("ind_3", name="1 Independent regular", basic="Independent 1", x=ex, y=ey),
+                _piece("ind_4", name="1 Independent regular", basic="Independent 1", x=ex, y=ey),
+            ]
+        }
+        pc_clean = {
+            "pieces": [
+                _piece("mk_minus1", name="-1 Card", basic="-1 Card", zone="Ottoman Bonus VP", loc="Ottoman", x=945, y=680),
+                _piece("mk_ww2", name="War Winner 2VP", basic="War Winner 2VP", zone="Ottoman Bonus VP", loc="Ottoman", x=1026, y=680),
+                _piece("mk_edw", name="Edward VI", basic="Edward VI", zone="English Bonus VP", loc="England", x=300, y=300),
+            ]
+        }
+        # Besieged Belgrade diversion is blocked; Istanbul diversion succeeds
+        div_bad = plan_foreign_war_divert(live_staged, pc_clean, pool, self.map_json, "persia", [("Belgrade", "1reg")])
+        self.assertFalse(div_bad["validation"]["ok"])
+        self.assertTrue(any("besieged" in v.lower() for v in div_bad["validation"]["violations"]))
+
+        div_ok = plan_foreign_war_divert(live_staged, pc_clean, pool, self.map_json, "persia", [("Istanbul", "4reg,1cav")])
+        self.assertTrue(div_ok["validation"]["ok"], div_ok["validation"]["violations"])
+        self.assertEqual(div_ok["newFriendlyTotal"], 5)
+
+        # Mandatory rebuild: Ottoman has 3/5 on Persia -> map land build BLOCKED, naval build ALLOWED, card build ALLOWED (up to 5)
+        live_3of5 = {
+            "pieces": list(live_staged["pieces"]) + [
+                _piece("ott_3r_fw", name="3 Ottoman regulars", basic="Ottoman 3", x=fx, y=fy),
+            ]
+        }
+        fws_3 = extract_foreign_wars(live_3of5, pc_clean)
+        self.assertTrue(fws_3[0]["mandatoryRebuild"])
+        self.assertEqual(fws_3[0]["deficit"], 2)
+        self.assertEqual(fws_3[0]["friendlyDice"], 4)  # 3 units + Ibrahim B1
+        self.assertEqual(fws_3[0]["enemyDice"], 4)
+
+        b_map_blk = plan_build(live_3of5, pool, self.map_json, "Ottoman", "Istanbul", "1reg", foreign_wars=fws_3)
+        self.assertFalse(b_map_blk["validation"]["ok"])
+        self.assertTrue(any("Rule 21.7" in v for v in b_map_blk["validation"]["violations"]))
+
+        pool_with_ship = pool + [_piece("ott_sq_p", name="Ottoman squadron", basic="Ottoman squadron", loc="offboard")]
+        b_nav_ok = plan_build(live_3of5, pool_with_ship, self.map_json, "Ottoman", "Istanbul", "1sqdn", foreign_wars=fws_3)
+        self.assertTrue(b_nav_ok["validation"]["ok"], b_nav_ok["validation"]["violations"])
+
+        b_fw_ok = plan_foreign_war_build(live_3of5, pc_clean, pool, self.map_json, "persia", "2reg")
+        self.assertTrue(b_fw_ok["validation"]["ok"], b_fw_ok["validation"]["violations"])
+        self.assertEqual(b_fw_ok["cpCost"], 4)
+        self.assertEqual(b_fw_ok["newFriendlyTotal"], 5)
+
+        b_fw_over = plan_foreign_war_build(live_3of5, pc_clean, pool, self.map_json, "persia", "3reg")
+        self.assertFalse(b_fw_over["validation"]["ok"])
+
+        # Losses & Victory cleanup (capital occupied by enemy -> falls back to friendly home key Edirne!)
+        loss_p = plan_foreign_war_losses(live_3of5, pc_clean, pool, self.map_json, "persia", friendly_spec="-1reg", enemy_delta=-2)
+        self.assertEqual(loss_p["friendlyRemaining"], 2)
+        self.assertEqual(loss_p["enemyRemaining"], 2)
+
+        live_ist_contested = {
+            "pieces": list(live_3of5["pieces"]) + [
+                _piece("hap_ist_inv", name="2 Hapsburg regulars", basic="Hapsburg 2", loc="Istanbul", x=ist["x"], y=ist["y"]),
+            ]
+        }
+        vic = plan_foreign_war_victory(live_ist_contested, pc_clean, self.map_json, "persia")
+        self.assertNotEqual(vic["returnTo"], "Istanbul")
+        self.assertEqual(self.map_json["spaces"][vic["returnTo"]]["home"], "Ottoman")
+        self.assertTrue(self.map_json["spaces"][vic["returnTo"]]["key"])
+        vic_explicit = plan_foreign_war_victory(live_ist_contested, pc_clean, self.map_json, "persia", return_to="Edirne")
+        self.assertEqual(vic_explicit["returnTo"], "Edirne")
+        self.assertTrue(any(a.get("op") == "move" and a.get("pieceId") == "ww1_rem" and a.get("zone") == "Ottoman Bonus VP" for a in vic["actions"]))
+        self.assertTrue(any(a.get("op") == "delete" and a.get("pieceId") == "mk_minus1" for a in vic["actions"]))
+        self.assertTrue(any(a.get("op") == "move" and a.get("pieceId") == "fw_persia" and a.get("deck") == "Discard Pile" for a in vic["actions"]))
+
+        # Ireland #93 boost by France using mercenaries (when Paris has only mercenaries)
+        ire_start = plan_foreign_war_start(
+            live_base,
+            {"pieces": []},
+            pool,
+            self.map_json,
+            "ireland",
+            card_piece_id="fw_ire_id",
+            boost_from="Paris",
+            boost_power="France",
+            actor="France",
+        )
+        self.assertEqual(ire_start["enemyTotal"], 4)
+        self.assertTrue(any("mercenary" in n for n in ire_start["notes"]))
+
+        # 4. VP Audit: Edward VI (+5), Elizabeth (+2), string "false" safety, and non-VP Bonus VP filtering
+        state_vp = {
+            "turn": {"turn": "4"},
+            "globalProperties": {
+                "OttomanVP": "6", "HapsburgVP": "0", "EnglandVP": "5",
+                "FranceVP": "2", "PapacyVP": "15", "ProtestantVP": "0",
+                "ProtestantSpaces": "0", "EdwardBorn": "false", "ElizabethBorn": "false",
+            },
+            "maps": {"Map": live_base, "Power Cards": pc_misplaced, "Religion": {"pieces": []}},
+        }
+        audit = compute_vp_audit(state_vp, self.map_json)
+        self.assertEqual(audit["breakdown"]["England"]["parts"]["bonusMarkers"], 5)
+        self.assertIn("Edward VI(+5)", audit["breakdown"]["England"]["bonusItems"])
+        self.assertNotIn("heir", audit["breakdown"]["England"]["parts"])
+        self.assertEqual(audit["breakdown"]["Ottoman"]["bonusItems"], ["War Winner 2VP(+2)"])
+
+        # Elizabeth = +2 VP
+        pc_eliz = {"pieces": [_piece("mk_eliz", name="Elizabeth", basic="Elizabeth", zone="English Bonus VP", loc="England", x=300, y=300)]}
+        state_vp_e = {**state_vp, "maps": {"Map": live_base, "Power Cards": pc_eliz, "Religion": {"pieces": []}}}
+        audit_e = compute_vp_audit(state_vp_e, self.map_json)
+        self.assertEqual(audit_e["breakdown"]["England"]["parts"]["bonusMarkers"], 2)
+
+        # 5. Card draw count: Foreign War applies -1 without double-subtracting when -1 Card marker exists,
+        #    and STILL applies -1 if -1 Card marker is missing!
+        from his_cli.domain.turn import compute_turn_draw_counts
+        draws_with_mk = compute_turn_draw_counts(live_staged, pc_clean, self.map_json, load_tables_json())
+        ott_row_1 = next(r for r in draws_with_mk["draws"] if r["power"] == "Ottoman")
+        self.assertEqual(ott_row_1["modifierDelta"], -1)
+
+        draws_no_mk = compute_turn_draw_counts(live_staged, {"pieces": []}, self.map_json, load_tables_json())
+        ott_row_2 = next(r for r in draws_no_mk["draws"] if r["power"] == "Ottoman")
+        self.assertEqual(ott_row_2["modifierDelta"], -1)
+
+    def test_main3x_override_bug_regressions(self):
+        # 1. Home Card --as discard: allowed cleanly in event/off-turn/barrier/Wartburg context; blocked voluntarily
+        home_card = {"title": "Patron of the Arts", "category": "Home", "cp": 5}
+        v_vol = validate_play_posthoc("France", home_card, "discard", [], runtime={"activePower": "France", "impulse": {}})
+        self.assertFalse(v_vol["ok"])
+        v_evt = validate_play_posthoc(
+            "France",
+            home_card,
+            "discard",
+            [],
+            runtime={"activePower": "England", "impulse": {"power": "England", "card": "Mercenaries Demand Pay", "cardMode": "event"}},
+        )
+        self.assertTrue(v_evt["ok"], v_evt["violations"])
+        self.assertEqual(v_evt["warnings"], [])
+        v_wart = validate_play_posthoc(
+            "Papacy",
+            {"title": "Papal Bull", "category": "Home", "cp": 4},
+            "discard",
+            [],
+            runtime={"activePower": "Papacy", "impulse": {"power": "Papacy", "combatCards": [{"power": "Protestant", "card": "The Wartburg"}]}},
+        )
+        self.assertTrue(v_wart["ok"], v_wart["violations"])
+
+        # 2. Rule 16.1 sailing into enemy-controlled port occupied by enemy naval units (Cagliari)
+        cag = self.map_json["spaces"]["Cagliari"]
+        bc = self.map_json["seaZones"]["Barbary Coast"]
+        cag_empty_map = {
+            "pieces": [
+                _piece("war_oh", name="At War", basic="At War", loc="Ottoman and Hapsburg", zone="MajorPowerDiplomacy"),
+                _piece("hex_cag", name="N", loc="Cagliari", x=cag["x"], y=cag["y"], props={"Status": "2", "Unrest": "N"}),
+                _piece("ott_sq1", name="Ottoman squadron", basic="Ottoman squadron", zone="Barbary Coast", loc="Barbary Coast", x=bc["x"], y=bc["y"], props={"ShipType": "Ottoman squadron"}),
+                _piece("ldr_barb", name="Barbarossa", basic="Barbarossa", zone="Barbary Coast", loc="Barbary Coast", x=bc["x"], y=bc["y"]),
+            ]
+        }
+        s_empty = plan_sail(cag_empty_map, self.map_json, "Ottoman", "Barbary Coast", "Cagliari", move_all=True)
+        self.assertFalse(s_empty["validation"]["ok"])
+
+        loaned_papal = _piece(
+            "pap_loan_cag",
+            name="Papal squadron",
+            basic="Papal squadron",
+            loc="Cagliari",
+            x=cag["x"],
+            y=cag["y"],
+            props={"ShipType": "Papal squadron", "Loan": "Hapsburg"},
+        )
+        cag_occ_map = {"pieces": list(cag_empty_map["pieces"]) + [loaned_papal]}
+        s_occ = plan_sail(cag_occ_map, self.map_json, "Ottoman", "Barbary Coast", "Cagliari", move_all=True)
+        self.assertTrue(s_occ["validation"]["ok"], s_occ["validation"]["violations"])
+        self.assertTrue(any("Rule 16.1" in n for n in s_occ["validation"]["notes"]))
+
+        # validate_move_posthoc also permits Rule 16.1 enemy-occupied port attack
+        vm_occ = validate_move_posthoc(cag_occ_map, self.map_json, "Ottoman", ["ott_sq1"], dest_space="Cagliari")
+        self.assertTrue(vm_occ["ok"], vm_occ["violations"])
+
+        # Winter return into enemy-occupied port remains blocked
+        s_occ_win = plan_sail(cag_occ_map, self.map_json, "Ottoman", "Barbary Coast", "Cagliari", move_all=True, winter=True)
+        self.assertFalse(s_occ_win["validation"]["ok"])
+
+        # 3. Loaned squadron removal hint in plan_unit_adjustment
+        dec_cag, _ = decode_spaces(cag_occ_map, self.map_json)
+        with self.assertRaises(ValueError) as ctx_loan:
+            plan_unit_adjustment(
+                dec_cag["Cagliari"],
+                None,
+                [],
+                "Papacy",
+                "squadron",
+                -1,
+                dest_payload={"map": "Map", "region": "Cagliari"},
+                actor="Ottoman",
+                eliminated_ships=True,
+            )
+        self.assertIn("use --power Hapsburgs", str(ctx_loan.exception))
+
+        # 4. Rule 19.3 multi-hop Winter naval return + nearest-port warning + Med-only Atlantic ban
+        tyr = self.map_json["seaZones"]["Tyrrhenian Sea"]
+        ec = self.map_json["seaZones"]["English Channel"]
+        bob = self.map_json["seaZones"]["Bay of Biscay"]
+        tunis = self.map_json["spaces"]["Tunis"]
+        ist = self.map_json["spaces"]["Istanbul"]
+        ant = self.map_json["spaces"]["Antwerp"]
+        sev = self.map_json["spaces"]["Seville"]
+        win_map = {
+            "pieces": [
+                _piece("key_tun", name="N", basic="Ottoman Key", loc="Tunis", x=tunis["x"], y=tunis["y"], props={"Power": "Ottoman"}),
+                _piece("key_ist", name="N", basic="Ottoman Key", loc="Istanbul", x=ist["x"], y=ist["y"], props={"Power": "Ottoman"}),
+                _piece("key_ant", name="N", basic="Hapsburg Key", loc="Antwerp", x=ant["x"], y=ant["y"], props={"Power": "Hapsburgs"}),
+                _piece("key_sev", name="N", basic="Hapsburg Key", loc="Seville", x=sev["x"], y=sev["y"], props={"Power": "Hapsburgs"}),
+                _piece("ott_tyr", name="Ottoman squadron", basic="Ottoman squadron", zone="Tyrrhenian Sea", loc="Tyrrhenian Sea", x=tyr["x"], y=tyr["y"], props={"ShipType": "Ottoman squadron"}),
+                _piece("hap_ec", name="Hapsburg squadron", basic="Hapsburg squadron", zone="English Channel", loc="English Channel", x=ec["x"], y=ec["y"], props={"ShipType": "Hapsburg squadron"}),
+                _piece("ven_bob", name="Venetian squadron", basic="Venetian squadron", zone="Bay of Biscay", loc="Bay of Biscay", x=bob["x"], y=bob["y"], props={"ShipType": "Venetian squadron", "Loan": "Hapsburg"}),
+            ]
+        }
+        sw_ott = plan_sail(win_map, self.map_json, "Ottoman", "Tyrrhenian Sea", "Tunis", move_all=True, winter=True)
+        self.assertTrue(sw_ott["validation"]["ok"], sw_ott["validation"]["violations"])
+        self.assertEqual(sw_ott["seaPath"], ["Tyrrhenian Sea", "Barbary Coast"])
+        self.assertEqual(sw_ott["validation"]["warnings"], [])
+
+        sw_ott_far = plan_sail(win_map, self.map_json, "Ottoman", "Tyrrhenian Sea", "Istanbul", move_all=True, winter=True)
+        self.assertTrue(sw_ott_far["validation"]["ok"])
+        self.assertTrue(any("Tunis" in w for w in sw_ott_far["validation"]["warnings"]))
+
+        sw_hap = plan_sail(win_map, self.map_json, "Hapsburgs", "English Channel", "Antwerp", move_all=True, winter=True)
+        self.assertTrue(sw_hap["validation"]["ok"], sw_hap["validation"]["violations"])
+        self.assertEqual(sw_hap["seaPath"], ["English Channel", "North Sea"])
+
+        sw_med = plan_sail(win_map, self.map_json, "Hapsburgs", "Bay of Biscay", "Seville", move_all=True, winter=True)
+        self.assertFalse(sw_med["validation"]["ok"])
+        self.assertTrue(any("Atlantic Ocean" in v for v in sw_med["validation"]["violations"]))
+
+        # Rule 19.1: plan_winter_cleanup removes Loan markers on squadrons (including Turn Track)
+        wc_plan = plan_winter_cleanup(cag_occ_map, [], self.map_json)
+        self.assertEqual(len(wc_plan["loanRemovals"]), 1)
+        self.assertTrue(
+            any(a.get("op") == "command" and a.get("pieceId") == "pap_loan_cag" and a.get("command") == "Remove Loan" for a in wc_plan["actions"])
+        )
+
+        # 5. Unified EVENT_CARD_SPECS + event_adjust validation (generalizes Trace Italienne, John Zapolya, etc.)
+        from his_cli.domain.data import lookup_event_card_spec
+
+        self.assertEqual(lookup_event_card_spec("Janissaries")["freeBuild"]["count"], 4)
+        self.assertEqual(lookup_event_card_spec("Janissaries Rebel"), {})  # exact match prevents false match
+        self.assertTrue(lookup_event_card_spec("Trace Italienne")["freeBuild"]["anyPower"])
+        self.assertTrue(lookup_event_card_spec("John Zapolya")["freeBuild"]["anySpace"])
+        self.assertTrue(lookup_event_card_spec("Calvin\u2019s Institutes")["refo"]["attempts"] == 5)
+
+        moh = self.map_json["spaces"]["Mohacs"]
+        moh_map = {
+            "pieces": [
+                _piece("hex_moh", name="N", loc="Mohacs", x=moh["x"], y=moh["y"], props={"Status": "2", "Unrest": "N"}),
+            ]
+        }
+        dec_moh, _ = decode_spaces(moh_map, self.map_json)
+        fw_def = [{"targetPower": "Hapsburgs", "mandatoryRebuild": True, "title": "War in Persia", "friendlyTotal": 2, "requiredFriendly": 5, "deficit": 3, "key": "persia"}]
+        v_norm = validate_build_posthoc(dec_moh["Mohacs"], "Hapsburgs", "regular", 1, foreign_wars=fw_def)
+        self.assertFalse(v_norm["ok"])
+        v_ti = validate_build_posthoc(
+            dec_moh["Mohacs"],
+            "Hapsburgs",
+            "regular",
+            1,
+            foreign_wars=fw_def,
+            runtime={"impulse": {"power": "Protestant", "card": "Trace Italienne", "cardMode": "event", "freeBuildKind": "regular", "freeBuildRemaining": 1, "freeBuildCard": "Trace Italienne"}},
+        )
+        self.assertTrue(v_ti["ok"], v_ti["violations"])
+        v_adj = validate_build_posthoc(
+            dec_moh["Mohacs"],
+            "Hapsburgs",
+            "regular",
+            1,
+            foreign_wars=fw_def,
+            event_adjust=True,
+        )
+        self.assertTrue(v_adj["ok"], v_adj["violations"])
+
+        # 6. filter_spaces --zone Other / None matches language-less spaces
+        other_sps = filter_spaces(dec_moh, language="Other")
+        none_sps = filter_spaces(dec_moh, language="None")
+        self.assertGreater(len(other_sps), 0)
+        self.assertEqual([s["name"] for s in other_sps], [s["name"] for s in none_sps])
+        self.assertIn("Istanbul", [s["name"] for s in other_sps])
+        self.assertNotIn("Paris", [s["name"] for s in other_sps])
 
 
 if __name__ == "__main__":

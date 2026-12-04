@@ -190,6 +190,15 @@ KEY_POWER_ZONES: Dict[str, Tuple[str, str]] = {
     "Papacy": ("Papacy Keys", "Papal Key"),
 }
 
+HOME_CARD_RULER_ZONES: Dict[str, str] = {
+    "Ottoman": "Ottoman Ruler",
+    "Hapsburgs": "Hapsburg Ruler",
+    "England": "English Ruler",
+    "France": "French Ruler",
+    "Papacy": "Pope",
+    "Protestant": "Protestant Ruler",
+}
+
 UNIT_KIND_ALIASES: Dict[str, str] = {
     "reg": "regular",
     "regular": "regular",
@@ -771,3 +780,158 @@ def decode_spaces(live_map: dict, map_json: dict) -> Tuple[Dict[str, dict], Dict
             "markers": markers,
         }
     return decoded, sea_pieces
+
+
+# ==================== Unified Event Card Capabilities Registry ====================
+
+EVENT_CARD_SPECS: Dict[str, dict] = {
+    # Home / Event CP, DOW, free-build, free-debate, and special-timing metadata.
+    # Keys are normalized title patterns; entries with `exact: True` require full-title equality
+    # (preventing e.g. `#82 Janissaries Rebel` from matching `#1 Janissaries`).
+    "janissaries": {
+        "exact": True,
+        "freeBuild": {"kind": "regular", "count": 4, "side": "Ottoman"},
+    },
+    "holy roman emperor": {
+        "cp": 5,
+        "cpHint": 'relocate Charles V via `./his leader "Charles V" --to <space> [--with Alva]`',
+    },
+    "six wives": {
+        "cpOnDow": 5,
+        "dowTargets": ("France", "Hapsburgs", "Scotland"),
+    },
+    "machiavelli": {
+        "cp": 2,
+        "dowTargets": "major",
+    },
+    "roxelana": {
+        "cp": 4,
+        "freeSuleimanAssault": True,
+    },
+    "foreign recruits": {
+        "cp": 4,
+        "buildAnyControlled": True,
+    },
+    "shipbuilding": {
+        "freeBuild": {"kind": "naval", "count": 4, "excludeSide": "Protestant"},
+    },
+    "trace italienne": {
+        "freeBuild": {"kind": "regular", "count": 1, "anySpace": True, "anyPower": True},
+        "eventHint": 'Place Fortress via `./his flip <Space> --marker Fortress` and +1 regular via `./his adjust <Space> --units +1reg --power <Controller>` (or `./his build` at 0 CP).',
+    },
+    "john zapolya": {
+        "freeBuild": {"kind": "regular", "count": 4, "anySpace": True, "anyPower": True},
+    },
+    "cloth prices fluctuate": {
+        "freeBuild": {"kind": "mercenary", "count": 1, "anySpace": True},
+    },
+    "pirate haven": {
+        "freeBuild": {"kind": "naval", "count": 2, "anySpace": True, "side": "Ottoman"},
+        "eventHint": 'Place marker via `./his flip <Oran|Tripoli> --marker "Pirate Haven"` and add 2 corsairs via `./his adjust` (or `./his build` at 0 CP).',
+    },
+    "spring preparations": {
+        "allowedPhases": ("action", "diplomacy", "spring"),
+        "freeBuild": {"kind": "regular", "count": 1, "excludeSide": "Protestant"},
+    },
+    "venetian informant": {
+        "allowedPhases": ("action", "diplomacy", "spring"),
+    },
+    "here i stand": {
+        "offTurnPlay": True,
+    },
+    "wartburg": {
+        "autoCommitLuther": True,
+    },
+    # Free Theological Debates
+    "papal bull": {
+        "allowedPhases": ("action", "diplomacy", "spring"),
+        "freeDebate": True,
+    },
+    "leipzig debate": {
+        "freeDebate": True,
+    },
+    "thomas more": {
+        "freeDebate": True,
+        "freeDebateForPapacy": True,
+    },
+    "papal inquisition": {
+        "freeDebate": True,
+    },
+    "spanish inquisition": {
+        "freeDebate": True,
+        "freeDebateForPapacy": True,
+    },
+    # Multi-attempt Reformation / Counter-Reformation bundles
+    "95 theses": {
+        "refo": {"attempts": 5, "zone": "German", "bonusDice": 1, "dieMod": 0, "side": "Protestant"},
+    },
+    "calvin's institutes": {
+        "matchTokens": ("calvin", "institute"),
+        "refo": {"attempts": 5, "zone": "French", "bonusDice": 0, "dieMod": 1, "side": "Protestant"},
+    },
+    "defender of the faith": {
+        "refo": {"attempts": 3, "zone": "All", "bonusDice": 0, "dieMod": 0, "side": "Papacy"},
+    },
+    "mary defies": {
+        "refo": {"attempts": 3, "zone": "English", "bonusDice": 0, "dieMod": 0, "side": "Papacy"},
+    },
+    "erasmus": {
+        "refo": {"attempts": 4, "zone": "All", "bonusDice": 0, "dieMod": 0, "side": None},
+    },
+    "dissolution of the monasteries": {
+        "refo": {"attempts": 3, "zone": "English", "bonusDice": 0, "dieMod": 0, "side": "Protestant"},
+    },
+}
+
+
+def lookup_event_card_spec(title_or_info: Any) -> dict:
+    """Return declarative event capability metadata from `EVENT_CARD_SPECS`, or `{}` if unlisted."""
+    raw_title = (
+        title_or_info.get("title") or title_or_info.get("name") or ""
+        if isinstance(title_or_info, dict)
+        else (title_or_info or "")
+    )
+    tk = norm_key(str(raw_title))
+    if not tk:
+        return {}
+    if tk in EVENT_CARD_SPECS:
+        return EVENT_CARD_SPECS[tk]
+    for key, spec in EVENT_CARD_SPECS.items():
+        if spec.get("exact"):
+            continue
+        tokens = spec.get("matchTokens")
+        if tokens:
+            if all(t in tk for t in tokens):
+                return spec
+        elif key in tk:
+            return spec
+    return {}
+
+
+def resolve_refo_event_bundle(info: dict, mode: str) -> dict:
+    """Return multi-attempt Reformation/CR bundle metadata `{attempts, zone, bonusDice, dieMod, side}`."""
+    empty = {"attempts": 0, "zone": None, "bonusDice": 0, "dieMod": 0, "side": None}
+    if mode not in ("event", "mandatory"):
+        return empty
+    spec = lookup_event_card_spec(info)
+    if spec.get("refo"):
+        return dict(spec["refo"])
+    text_raw = str((info or {}).get("text") or "")
+    m_refo = re.search(r"makes?\s+(\d+)\s+(Counter[\s-]Reformation|Reformation)\s+attempts?", text_raw, re.IGNORECASE)
+    if not m_refo:
+        return empty
+    text_l = text_raw.lower()
+    zone = (
+        "German" if "german language zone" in text_l else
+        "French" if "french language zone" in text_l else
+        "English" if ("english language zone" in text_l or "english home spaces" in text_l) else
+        "All" if "all language zones" in text_l else None
+    )
+    is_cr = "counter" in m_refo.group(2).lower()
+    return {
+        "attempts": int(m_refo.group(1)),
+        "zone": zone,
+        "bonusDice": 0,
+        "dieMod": 0,
+        "side": "Papacy" if is_cr else "Protestant",
+    }

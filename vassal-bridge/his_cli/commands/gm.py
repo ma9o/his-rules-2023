@@ -294,6 +294,7 @@ def cmd_winter_cleanup(args: argparse.Namespace, ctx: CliContext) -> int:
     plan = plan_winter_cleanup(live_map, pool_pieces, map_json)
     major_allies = plan["majorAlliances"]
     piracy_markers = plan["piracyMarkers"]
+    loan_removals = plan.get("loanRemovals") or []
     cap_adds = plan["capitalAdds"]
     cap_skips = plan["capitalSkips"]
 
@@ -301,7 +302,8 @@ def cmd_winter_cleanup(args: argparse.Namespace, ctx: CliContext) -> int:
         if ctx.as_json:
             print(json.dumps({"dryRun": True, **plan}, indent=2))
             return 0
-        print("[DRY-RUN] Winter Cleanup (Rules 19.5-19.8):")
+        print("[DRY-RUN] Winter Cleanup (Rules 19.1, 19.5-19.8):")
+        print(f"  Remove Loaned Markers  ({len(loan_removals)}): " + (", ".join(f"{m['label']}@{m['location']}" for m in loan_removals) or "(none)"))
         print(f"  Remove Major Alliances ({len(major_allies)}): " + (", ".join(m["location"] for m in major_allies) or "(none)"))
         print(f"  Return Piracy Markers  ({len(piracy_markers)}): " + (", ".join(m["location"] for m in piracy_markers) or "(none)"))
         cap_desc = ", ".join(
@@ -327,7 +329,8 @@ def cmd_winter_cleanup(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     print("Winter Cleanup Complete:")
-    print(f"  Removed {len(major_allies)} major alliance(s) and returned {len(piracy_markers)} piracy marker(s) to Power Cards.")
+    loan_s = f", removed {len(loan_removals)} loan marker(s)" if loan_removals else ""
+    print(f"  Removed {len(major_allies)} major alliance(s), returned {len(piracy_markers)} piracy marker(s) to Power Cards{loan_s}.")
     print(f"  Placed +1 regular in: {', '.join(c['capital'] for c in cap_adds) or '(none)'}.")
     if cap_skips:
         print(f"  Notes/Skipped: {'; '.join(cap_skips)}")
@@ -1303,7 +1306,21 @@ def cmd_load(args: argparse.Namespace, ctx: CliContext) -> int:
     if args.side:
         payload["side"] = normalize_role(args.side) or args.side
     resp = http_post_json(ctx.base_url, "/api/game/load", payload)
-    update_impulse_runtime(ctx.session_path, ctx.session, clear_baton_history)
+
+    def _reset_on_load(rt: dict) -> None:
+        raw_phase = getattr(args, "phase", None)
+        transition_runtime_phase(
+            rt,
+            phase=(str(raw_phase).strip().lower() if raw_phase else None),
+            clear_passes=True,
+            clear_impulse=True,
+            clear_active=True,
+            clear_history=True,
+        )
+        rt["barriers"] = {}
+        rt["pendingNewWorldDraw"] = None
+
+    update_impulse_runtime(ctx.session_path, ctx.session, _reset_on_load)
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
         return 0
@@ -1366,7 +1383,7 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_nw.add_argument("--charted", action="store_true", help="With --launch explore: force '0: Charts Available' side.")
     p_nw.add_argument("--uncharted", action="store_true", help="With --launch explore: force '-1: Uncharted' side.")
     p_nw.add_argument("--free", action="store_true", help="With --launch: do not charge impulse CP ledger.")
-    p_nw.add_argument("--override", default=None, help="With --launch: audited card/rule override reason (implies --force/--free).")
+    p_nw.add_argument("--override", default=None, help="With --launch: audited card/rule override reason (implies --force; add --free if 0 CP).")
     p_nw.add_argument("--force", action="store_true", help="With --launch: override phase / 1-per-turn / event guardrails.")
     p_nw.add_argument("--dry-run", action="store_true", help="With --launch: preview without mutating VASSAL.")
     p_nw.add_argument("--riches", action="store_true", help="Phase 2 Card Draw: roll New World Riches (Rule 20.4) + Raiders.")
@@ -1407,4 +1424,5 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_load = add_sub("load", help="[GM] Load a .vsav checkpoint from savesDir (e.g. `./his load t3-action`).")
     p_load.add_argument("name", help="Checkpoint name or explicit path")
     p_load.add_argument("--side", default=None, help="Seated side to assume on load")
+    p_load.add_argument("--phase", default=None, help="Optional phase to set in .his-runtime.json after load (e.g. action, spring, winter)")
     p_load.set_defaults(func=cmd_load)

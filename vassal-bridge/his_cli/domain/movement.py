@@ -34,7 +34,7 @@ from .data import (
     sea_zone_move_payload,
     space_is_fortified,
 )
-from .diplomacy import DiplomacyState, formation_command_cap, get_leader_rating
+from .diplomacy import DiplomacyState, formation_command_cap, get_leader_rating, port_enemy_naval_units
 from .units import (
     _consolidate_map_counters_for_change,
     _flip_cmd_for_kind,
@@ -84,8 +84,12 @@ def filter_spaces(
             continue
         if electorate is not None and bool(sp["electorate"]) != electorate:
             continue
-        if lang_k and norm_key(sp["language"] or "") != lang_k:
-            continue
+        if lang_k:
+            if lang_k in ("other", "none", "neutral", "nonchristian", "non-christian"):
+                if sp["language"]:
+                    continue
+            elif norm_key(sp["language"] or "") != lang_k:
+                continue
         if port is not None and bool(sp["ports"]) != port:
             continue
         if unit_c:
@@ -1719,18 +1723,23 @@ def plan_sail(
 ) -> dict:
     """
     Validate and plan a 1-step naval move (Port <-> Sea Zone or Sea Zone <-> Adjacent Sea Zone),
-    or Rule 19.3 Winter naval return (`winter=True`, Sea Zone -> friendly port).
+    or Rule 19.3 Winter naval return (`winter=True`, Sea Zone -> nearest friendly port across 1+ sea zones).
     Automatically includes allied minor-power squadrons (and loaned squadrons via `infer_piece_owner`).
-    Catches HIS non-adjacent sea pairs (Ionian<->Tyrrhenian, Barbary Coast<->Atlantic, Black Sea<->Aegean).
+    Catches HIS non-adjacent sea pairs (Ionian<->Tyrrhenian, Barbary Coast<->Atlantic, Black Sea<->Aegean)
+    and enforces Rule 16.1 enemy-occupied port attack rules.
     """
     canon_p, eff_actor, decoded, sea_pieces, diplo, _, src_sp, src_sea, dst_sp, dst_sea = _resolve_move_endpoints(
         live_map, map_json, power, origin, dest,
         allow_sea=True, check_identical=False, actor=actor,
         origin_err="Unknown naval origin '{0}'.", dest_err="Unknown naval destination '{0}'.",
     )
-    route_err = _naval_route_issue(decoded, map_json.get("seaZones") or {}, src_sp, src_sea, dst_sp, dst_sea)
-    if route_err:
-        raise ValueError(route_err[1])
+    sea_zones_meta = map_json.get("seaZones") or {}
+    if not winter:
+        route_err = _naval_route_issue(decoded, sea_zones_meta, src_sp, src_sea, dst_sp, dst_sea)
+        if route_err:
+            raise ValueError(route_err[1])
+    elif dst_sp and not decoded[dst_sp]["ports"]:
+        raise ValueError(f"Space {dst_sp} is not a port.")
 
     src_canon = src_sp or src_sea
     assert src_canon is not None
@@ -1746,37 +1755,131 @@ def plan_sail(
 
     violations: List[str] = []
     warnings: List[str] = []
+    notes: List[str] = []
+    sea_path: List[str] = []
+    med_only = _has_med_only_naval(chosen_ships, form["leaders"])
+
     if canon_p == "Protestant":
         msg = "Rule 11.1: Protestant cannot take Naval Move actions."
         violations.append(msg)
         warnings.append(msg)
-    if winter and not dst_sp:
-        msg = f"Rule 19.3: Winter naval return must end in a friendly port (not sea zone {dst_sea})."
-        violations.append(msg)
-        warnings.append(msg)
-    if dst_sea == "Atlantic Ocean" and _has_med_only_naval(chosen_ships, form["leaders"]):
-        msg = "Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!"
-        violations.append(msg)
-        warnings.append(msg)
-    if dst_sp:
-        ctrl = decoded[dst_sp]["controller"]
-        if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
-            msg = f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!"
+
+    if winter:
+        if not dst_sp:
+            msg = f"Rule 19.3: Winter naval return must end in a friendly port (not sea zone {dst_sea})."
             violations.append(msg)
             warnings.append(msg)
+        else:
+            # Rule 19.3: Multi-hop BFS over adjacent sea zones from origin to destination port.
+            def _bfs_sea_paths(forbid_atlantic: bool) -> Dict[str, List[str]]:
+                starts: List[str] = [src_sea] if src_sea else list(decoded[src_sp]["ports"])
+                paths: Dict[str, List[str]] = {}
+                q: deque = deque()
+                for s0 in starts:
+                    if forbid_atlantic and s0 == "Atlantic Ocean":
+                        continue
+                    if s0 not in paths:
+                        paths[s0] = [s0]
+                        q.append(s0)
+                while q:
+                    cur = q.popleft()
+                    for nxt in (sea_zones_meta.get(cur) or {}).get("adjacent") or []:
+                        if forbid_atlantic and nxt == "Atlantic Ocean":
+                            continue
+                        if nxt not in paths:
+                            paths[nxt] = paths[cur] + [nxt]
+                            q.append(nxt)
+                return paths
+
+            paths_legal = _bfs_sea_paths(forbid_atlantic=med_only)
+            best_path: Optional[List[str]] = None
+            for border_sz in decoded[dst_sp]["ports"]:
+                cand = paths_legal.get(border_sz)
+                if cand is not None and (best_path is None or len(cand) < len(best_path)):
+                    best_path = cand
+
+            if best_path is None:
+                if med_only:
+                    paths_any = _bfs_sea_paths(forbid_atlantic=False)
+                    if any(border_sz in paths_any for border_sz in decoded[dst_sp]["ports"]):
+                        msg = "Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!"
+                        violations.append(msg)
+                        warnings.append(msg)
+                    else:
+                        raise ValueError(f"Port {dst_sp} is not reachable by sea from {src_canon}.")
+                else:
+                    raise ValueError(f"Port {dst_sp} is not reachable by sea from {src_canon}.")
+            else:
+                sea_path = list(best_path)
+
+            ctrl = decoded[dst_sp]["controller"]
+            if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
+                msg = f"Rule 19.3: Winter naval return port {dst_sp} is controlled by non-allied power {ctrl}!"
+                violations.append(msg)
+                warnings.append(msg)
+            elif best_path is not None:
+                # Advisory Rule 19.3 nearest-port check among ports controlled by canon_p (or allied minor).
+                dst_hops = len(best_path)
+                min_hops: Optional[int] = None
+                nearest_ports: List[str] = []
+                for cand_sp_name, cand_sp in decoded.items():
+                    if not cand_sp["ports"]:
+                        continue
+                    c_ctrl = cand_sp["controller"]
+                    if c_ctrl != canon_p and diplo.major_controller(c_ctrl) != canon_p:
+                        continue
+                    cand_best: Optional[int] = None
+                    for bsz in cand_sp["ports"]:
+                        if bsz in paths_legal:
+                            h = len(paths_legal[bsz])
+                            if cand_best is None or h < cand_best:
+                                cand_best = h
+                    if cand_best is None:
+                        continue
+                    if min_hops is None or cand_best < min_hops:
+                        min_hops = cand_best
+                        nearest_ports = [cand_sp_name]
+                    elif cand_best == min_hops:
+                        nearest_ports.append(cand_sp_name)
+                if min_hops is not None and dst_hops > min_hops:
+                    warnings.append(
+                        f"Rule 19.3: {dst_sp} is {dst_hops} sea-zone hop(s) from {src_canon}, "
+                        f"but closer friendly port(s) exist at {min_hops} hop(s): {', '.join(sorted(nearest_ports))}."
+                    )
+    else:
+        if dst_sea == "Atlantic Ocean" and med_only:
+            msg = "Rule 16.1: Andrea Doria / Genoese / Venetian naval units may NEVER enter the Atlantic Ocean!"
+            violations.append(msg)
+            warnings.append(msg)
+        if dst_sp:
+            ctrl = decoded[dst_sp]["controller"]
+            if ctrl != canon_p and not diplo.are_allied(canon_p, ctrl):
+                enemy_ships = port_enemy_naval_units(decoded[dst_sp], canon_p, diplo)
+                if enemy_ships:
+                    notes.append(
+                        f"Rule 16.1 enemy-occupied port attack into {dst_sp} ({len(enemy_ships)} enemy naval unit(s) present — "
+                        "naval battle occurs; attacker must retreat to an enemy-free sea zone after combat per Rule 16.2 Step 9)"
+                    )
+                else:
+                    msg = f"Rule 16.1: Sailing into port {dst_sp} controlled by non-allied power {ctrl}!"
+                    violations.append(msg)
+                    warnings.append(msg)
 
     target_spec = _naval_target_spec(decoded, map_json, dst_sp, dst_sea)
     mode_lbl = "Winter naval return" if winter else "naval unit(s)"
+    path_s = f" via {' -> '.join(sea_path)}" if len(sea_path) > 1 else ""
+    base_notes = [f"{len(chosen_ships)} {mode_lbl} {src_canon} -> {dst_sp or dst_sea}{path_s}"] + notes
     val = make_validation(
         violations=violations,
         warnings=[w for w in warnings if w not in violations],
-        notes=[f"{len(chosen_ships)} {mode_lbl} {src_canon} -> {dst_sp or dst_sea}"] if not violations else [],
+        notes=base_notes if not violations else [],
     )
     return {
         "mode": "winter" if winter else "action",
         "power": canon_p,
         "origin": src_canon,
         "dest": dst_sp or dst_sea,
+        "seaPath": sea_path,
         "shipsMoved": len(chosen_ships),
         "shipKinds": dict(Counter(s["kind"] for s in chosen_ships)),
         "leadersMoved": form["leaders"],

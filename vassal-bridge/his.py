@@ -9,7 +9,7 @@ by modular command handlers under `his_cli/commands/`:
                    discards, table [leaders], debaters, pool, piece, dialogs,
                    meta, screenshot, vp-audit, winter-check, audit-cards
   - Military:      march, transport, sail, deploy, build, intercept, avoid,
-                   retreat, battle, assault, piracy, adjust
+                   retreat, battle, assault, piracy, adjust, foreign-war/fw
   - Actions:       play, draw, retrieve, capture-key, flip, leader, diplo-mark,
                    activate-minor, track, sort-stacks/tidy/sort, debate,
                    debater, jesuit, chateau, pregnancy, command, move, spawn,
@@ -17,8 +17,8 @@ by modular command handlers under `his_cli/commands/`:
   - GM tools:      deal, deal-turn, transfer-random, purge-diplomacy, deck,
                    winter-cleanup, new-world [--launch|--riches], turn,
                    turn-advance, undo, save, load
-  - Orchestration: session, init, tag, bootstrap, send, diplomacy, poll, react,
-                   respond, watch, next, flush-gm, memory, strategy, reset
+  - Orchestration: session, init, tag, bootstrap, send, diplomacy, poll, parallel,
+                   react, respond, watch, next, flush-gm, memory, strategy, reset
 
 Auto-detects caller identity from `HIS_ROLE` or `$TMUX_PANE` + `.his-session.json`,
 enforces fog-of-war & GM-only guardrails, and namespaces log cursors per role.
