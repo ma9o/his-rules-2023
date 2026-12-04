@@ -152,6 +152,28 @@ def validate_build_posthoc(
     if k in ("regular", "cavalry", "squadron", "corsair"):
         home = sp["home"]
         home_ok = (home == p) or (home in MINOR_POWERS and diplo and diplo.major_controller(home) == p)
+        if not home_ok and p == "Ottoman" and k == "corsair":
+            # Rule 17 & 21.1: Once Barbary Pirates is active, Algiers and Pirate Haven ports
+            # (Oran/Tripoli with a Pirate Haven marker) are legal Ottoman corsair build ports.
+            is_pirate_port = (
+                norm_key(sp_name) == "algiers"
+                or any(
+                    "pirate" in str(m.get("label") or "").lower() and "haven" in str(m.get("label") or "").lower()
+                    for m in (sp.get("markers") or [])
+                )
+            )
+            if is_pirate_port:
+                home_ok = True
+        if not home_ok and runtime:
+            # Card #76 Foreign Recruits: build in any friendly controlled space not under siege
+            # (including non-corsair Ottoman builds in Algiers or Pirate Havens).
+            imp = runtime.get("impulse") or {}
+            if (
+                imp.get("power") == p
+                and imp.get("cardMode") == "event"
+                and "foreign recruits" in norm_key(imp.get("card") or "")
+            ):
+                home_ok = True
         if not home_ok:
             violations.append(f"Rule 12: {k.title()}s must be built in a friendly controlled HOME space ({sp_name} is {home} home).")
     if k in ("squadron", "corsair") and not sp["ports"]:
@@ -397,6 +419,7 @@ def validate_debate_posthoc(
     *,
     cp_cost: int = 0,
     runtime: Optional[dict] = None,
+    round2: bool = False,
 ) -> dict:
     """Post-hoc Rule 18.5 validation for a Theological Debate."""
     violations: List[str] = []
@@ -412,20 +435,28 @@ def validate_debate_posthoc(
 
     att_name = str((attacker or {}).get("name") or "attacker")
     def_name = str((defender or {}).get("name") or "defender")
-    if (attacker or {}).get("committed"):
+    att_is_his_luther = (p == "Protestant" and z_norm == "german" and norm_key(att_name) == "luther")
+    if (attacker or {}).get("committed") and not round2 and not att_is_his_luther:
         violations.append(f"Rule 18.5: Attacking debater '{att_name}' must be uncommitted.")
-    if (attacker or {}).get("excommunicated"):
+    if (attacker or {}).get("excommunicated") and not att_is_his_luther:
         violations.append(f"Rule 18.5: Excommunicated debater '{att_name}' cannot initiate a debate.")
     if (defender or {}).get("excommunicated") and z_norm != "german":
         violations.append("Rule 21.1: Excommunicated Luther can only substitute in German zone debates.")
 
     expected_rel = {"german": "Lutheran", "french": "Calvinist", "english": "Anglican"}.get(z_norm)
-    if p == "Papacy" and expected_rel and (defender or {}).get("religion") and defender.get("religion") != expected_rel:
+    def_is_r2_bullinger = bool(round2 and p == "Papacy" and norm_key(def_name) == "bullinger")
+    att_is_r2_bullinger = bool(round2 and p == "Protestant" and norm_key(att_name) == "bullinger")
+    if p == "Papacy" and expected_rel and (defender or {}).get("religion") and defender.get("religion") != expected_rel and not def_is_r2_bullinger:
         violations.append(f"Rule 18.5: Defender '{def_name}' ({defender.get('religion')}) does not match {lang_zone} zone ({expected_rel}).")
-    elif p == "Protestant" and (defender or {}).get("religion") and defender.get("religion") != "Catholic":
-        violations.append(f"Rule 18.5: Papal defender '{def_name}' must be Catholic.")
+    elif p == "Protestant":
+        if (defender or {}).get("religion") and defender.get("religion") != "Catholic":
+            violations.append(f"Rule 18.5: Papal defender '{def_name}' must be Catholic.")
+        if expected_rel and (attacker or {}).get("religion") and attacker.get("religion") != expected_rel and not att_is_r2_bullinger:
+            violations.append(f"Rule 18.5: Attacker '{att_name}' ({attacker.get('religion')}) does not match {lang_zone} zone ({expected_rel}).")
 
     for deb in (attacker or {}, defender or {}):
+        if deb.get("committed"):
+            continue
         eff = (deb.get("meta") or {}).get("debateEffect") or {}
         if eff.get("ignoreLossOn56") or norm_key(deb.get("name") or "") == "campeggio":
             warnings.append("Campeggio active: if Papacy loses, roll 1d6 (5-6 ignores result).")

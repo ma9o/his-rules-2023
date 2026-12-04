@@ -285,6 +285,9 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
         owner = bonus_zone_map.get(zn)
         if not owner:
             continue
+        if "DebateVal" in (p.get("properties") or {}):
+            # Burned/disgraced debaters are tallied below via extract_active_debaters.
+            continue
         bn = str(p.get("basicName") or p.get("name") or "").strip()
         if not bn:
             continue
@@ -339,7 +342,11 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
 
     burnt_vp = 0
     disgraced_vp = 0
-    for deb in extract_active_debaters({"Religion": rel_map}, include_offboard=False, include_excomm_luther=False):
+    for deb in extract_active_debaters(
+        {"Religion": rel_map, "Power Cards": pc_map},
+        include_offboard=False,
+        include_excomm_luther=False,
+    ):
         if deb["status"] == "burned":
             burnt_vp += int(deb["val"])
         elif deb["status"] == "disgraced":

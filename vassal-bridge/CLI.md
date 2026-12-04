@@ -284,7 +284,7 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 | `./his bootstrap` | `./his bootstrap --window <win> --harness <claude\|codex\|agy\|Power=harness,...> [--gm-pane P] [--human P] [--human-name N] [--saves-dir saves] [--memory-dir .his-memories] [--agy-cmd ...] [--codex-cmd ...] [--claude-cmd ...] [--boot-wait 25] [--on-deck] [--with-strategy] [--poll-ready] [--no-brief] [--note "..."] [--enter-delay S] [--dry-run]` |
 | `./his init` | `./his init --pane ROLE=TARGET ... [--human P] [--human-name N] [--saves-dir saves] [--memory-dir ...] [--on-deck] [--no-verify] [--no-tag]` |
 | `./his tag` | Re-apply color-coded tmux pane badges and refresh `paneIds`/harnesses. |
-| `./his diplomacy` | `./his diplomacy open [--minutes 5 \| --seconds N]` / `./his diplomacy close [--no-checkpoint]` |
+| `./his diplomacy` | `./his diplomacy open [--minutes 10 \| --seconds N]` / `./his diplomacy close [--no-checkpoint]` |
 | `./his poll` | `./his poll --to <Powers\|all> [--label "..."] [--interrupt-on-action] [--timeout 600] [--stdin] [--enter-delay S] [--dry-run] ("..." \| status \| cancel \| flush)` |
 | `./his flush-gm` | Deliver deferred GM or Diplomacy AI messages queued while typing (alias: `flush-queues`). `[--enter-delay S] [--dry-run]` |
 | `./his turn-advance` | `./his turn-advance --to <N> [--execute] [--no-debaters] [--no-reset] [--no-checkpoint] [--summary "..."]`<br>Guided Turn `N -> N+1`: checkpoint, `turn next`, debaters, turn deck, purge `(D)`, `deal-turn`, `reset --with-strategy`. |

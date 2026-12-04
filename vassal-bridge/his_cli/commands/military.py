@@ -16,6 +16,7 @@ from his_cli.domain import (
     compute_naval_battle,
     compute_naval_casualties,
     compute_piracy_combat,
+    piracy_roll_dice,
     decode_spaces,
     format_leader_badge,
     get_space_lookup,
@@ -61,6 +62,7 @@ from .context import (
     emit_override_audit,
     enforce_power_ownership,
     fetch_commands_by_id,
+    filter_noop_free_audit,
     format_cp_summary,
     is_gm_caller,
     load_runtime_optional,
@@ -461,12 +463,13 @@ def cmd_transport(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Execute or dry-run a Rule 16.1 1-step naval move between ports and sea zones."""
+    """Execute or dry-run a Rule 16.1 1-step naval move (or Rule 19.3 `--winter` return to port)."""
     resolved = _resolve_power_and_actor(args, ctx)
     if resolved is None:
         return 2
     power, actor = resolved
     force, is_free, override_reason = resolve_override(args, ctx)
+    is_winter = bool(getattr(args, "winter", False))
 
     map_json = load_map_json()
     live_map = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer})
@@ -475,7 +478,13 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
         ctx, power, what="sail", diplo=diplo, allow_allied_minor=True,
         force=force, explicit_actor=getattr(args, "actor", None),
     )
-    cp_power = diplo.major_controller(power) if power not in MAJOR_POWERS else power
+    if power not in MAJOR_POWERS:
+        cp_power = diplo.major_controller(power)
+    elif ctx.caller_role in MAJOR_POWERS and ctx.caller_role != power and diplo.are_allied(power, ctx.caller_role):
+        # Allied major sailing a loaned squadron explicitly via --power <Lender> still bills caller's impulse
+        cp_power = ctx.caller_role
+    else:
+        cp_power = power
 
     leaders = _parse_leaders_arg(args.leaders)
     try:
@@ -490,6 +499,7 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
             unit_type=args.type,
             leader_names=leaders,
             move_all=bool(args.all),
+            winter=is_winter,
             actor=actor,
         )
     except ValueError as e:
@@ -500,18 +510,29 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
     prev_moved = set(imp_pre.get("navalMovedIds") or []) if imp_pre.get("power") == cp_power else set()
     move_ids = list(plan.get("moveIds") or [])
-    sail_cp = 0 if is_free else (1 if (not prev_moved or any(pid in prev_moved for pid in move_ids)) else 0)
+    base_sail_cp = 0 if is_winter else (1 if (not prev_moved or any(pid in prev_moved for pid in move_ids)) else 0)
+    sail_cp = 0 if is_free else base_sail_cp
 
     if args.dry_run:
         if ctx.as_json:
             print(json.dumps({**plan, "cpCost": sail_cp}, indent=2))
         else:
-            print(f"[DRY-RUN] Sail {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}, leaders={plan['leadersMoved']}, {sail_cp} CP)")
+            mode_tag = "Winter Naval Return" if is_winter else "Sail"
+            print(f"[DRY-RUN] {mode_tag} {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}, leaders={plan['leadersMoved']}, {sail_cp} CP)")
+            if not is_winter:
+                print("  Note: 1 CP Naval Move moves all unmoved ships 1 space each — subsequent legs in this impulse auto-cost 0 CP (no --free needed).")
             print_validation_lines(plan["validation"])
         return 0
 
     pre_blockers: List[str] = []
-    ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="sail", force=force)
+    ph_blk = check_phase_and_turn_block(
+        ctx,
+        rt_pre,
+        allowed_phases=("winter",) if is_winter else ("action",),
+        require_active=(not is_winter),
+        what=("winter naval return" if is_winter else "sail"),
+        force=force,
+    )
     if ph_blk:
         pre_blockers.append(ph_blk)
     if not force and not is_gm_caller(ctx) and plan["validation"]["violations"]:
@@ -522,7 +543,7 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
     if pre_blockers:
         return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
 
-    if getattr(args, "react", False) and ctx.session_path and ctx.session:
+    if getattr(args, "react", False) and not is_winter and ctx.session_path and ctx.session:
         ann = getattr(args, "announce", "") or f"{power} sails {plan['shipsMoved']} ship(s): {plan['origin']} -> {plan['dest']}."
         lbl = getattr(args, "label", "") or f"{power} sail {plan['origin']}->{plan['dest']}"
         rc_r, outcome_r = check_reactions(
@@ -546,14 +567,15 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
             return 0
 
     post_batch(ctx, plan["actions"], actor=actor)
-    emit_override_audit(ctx, "sail", override_reason, power=cp_power)
+    sail_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=base_sail_cp)
+    emit_override_audit(ctx, "sail", sail_audit, power=cp_power)
 
     cp_summary = ""
     cp_warn: Optional[str] = None
 
     def _upd_sail(rt: dict) -> Tuple[dict, Optional[str]]:
         if sail_cp > 0:
-            imp, w = record_impulse_cp(rt, cp_power, sail_cp)
+            imp, w = record_impulse_cp(rt, cp_power, sail_cp, clear_naval_move=False)
             imp["navalMovedIds"] = list(move_ids)
             return imp, w
         imp = rt.get("impulse")
@@ -568,10 +590,11 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
         rt["impulse"] = imp
         return imp, None
 
-    upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _upd_sail)
-    if upd_res:
-        imp, cp_warn = upd_res
-        cp_summary = format_cp_summary(imp)
+    if not is_winter:
+        upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _upd_sail)
+        if upd_res:
+            imp, cp_warn = upd_res
+            cp_summary = format_cp_summary(imp)
 
     val = dict(plan["validation"])
     if cp_warn:
@@ -582,9 +605,12 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
         print(json.dumps({**plan, "cpCost": sail_cp, "cpWarning": cp_warn, "validation": val}, indent=2))
         return 0
     ldr_s = f", leaders={[format_leader_badge(x) for x in plan['leadersMoved']]}" if plan["leadersMoved"] else ""
-    cp_lbl = f", {sail_cp} CP" if sail_cp else ", 0 CP (same Naval Move)"
-    print(f"Sailed {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}{ldr_s}{cp_lbl}){cp_summary}.")
-    print("  Note: 1 CP Naval Move moves ALL your naval units 1 space each (Rule 16.1).")
+    if is_winter:
+        print(f"Winter Naval Return {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}{ldr_s}, 0 CP).")
+    else:
+        cp_lbl = f", {sail_cp} CP" if sail_cp else ", 0 CP (same Naval Move)"
+        print(f"Sailed {power}: {plan['origin']} -> {plan['dest']} ({plan['shipsMoved']} ship(s) {plan['shipKinds']}{ldr_s}{cp_lbl}){cp_summary}.")
+        print("  Note: 1 CP Naval Move moves ALL your naval units 1 space each (Rule 16.1; subsequent unmoved legs auto-cost 0 CP).")
     print_validation_lines(val)
     return 0
 
@@ -703,6 +729,7 @@ def cmd_build(args: argparse.Namespace, ctx: CliContext) -> int:
         reg = map_json["spaces"][canon_sp].get("vassalRegion") or canon_sp
         commands_by_id = fetch_commands_by_id(ctx.base_url, "Map", ctx.viewer, locations=reg)
 
+    rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     try:
         plan = plan_build(
             live_map,
@@ -715,40 +742,72 @@ def cmd_build(args: argparse.Namespace, ctx: CliContext) -> int:
             commands_by_id=commands_by_id,
             sl_active=sl_active,
             global_props=gp,
+            runtime=rt_pre,
         )
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
+    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+    fb_kind = imp_pre.get("freeBuildKind") if imp_pre.get("power") == cp_power else None
+    fb_rem = int(imp_pre.get("freeBuildRemaining") or 0) if imp_pre.get("power") == cp_power else 0
+    fb_card = imp_pre.get("freeBuildCard") if imp_pre.get("power") == cp_power else None
+    event_free_used = 0
+    if fb_kind == "regular" and fb_rem > 0:
+        if all(it["kind"] == "regular" for it in plan["items"]):
+            tot_reg = sum(int(it["count"]) for it in plan["items"])
+            if tot_reg <= fb_rem:
+                event_free_used = tot_reg
+    elif fb_kind == "naval" and fb_rem > 0:
+        if all(it["kind"] in ("squadron", "corsair") for it in plan["items"]):
+            tot_nav = sum(int(it["count"]) * (2 if it["kind"] == "squadron" else 1) for it in plan["items"])
+            if tot_nav <= fb_rem:
+                event_free_used = tot_nav
+
+    base_build_cp = 0 if event_free_used > 0 else int(plan["cpCost"])
+    charge_build_cp = 0 if is_free else base_build_cp
+
     if args.dry_run:
         if ctx.as_json:
-            print(json.dumps(plan, indent=2))
+            print(json.dumps({**plan, "cpCost": charge_build_cp, "eventFreeUsed": event_free_used}, indent=2))
         else:
             it_s = ", ".join(f"{x['count']} {x['kind']} ({x['cpCost']} CP)" for x in plan["items"])
-            print(f"[DRY-RUN] Build {power} at {plan['space']}: {it_s} | total={plan['cpCost']} CP ({len(plan['actions'])} ops)")
+            ev_s = f" [{fb_card} free event build]" if event_free_used > 0 else ""
+            print(f"[DRY-RUN] Build {power} at {plan['space']}: {it_s} | total={charge_build_cp} CP{ev_s} ({len(plan['actions'])} ops)")
             print_validation_lines(plan["validation"])
         return 0
 
-    rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     pre_blockers: List[str] = []
     ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="build", force=force)
     if ph_blk:
         pre_blockers.append(ph_blk)
     if not force and not is_gm_caller(ctx) and plan["validation"]["violations"]:
         pre_blockers.extend(plan["validation"]["violations"])
-    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, int(plan["cpCost"]), free=is_free, force=force)
+    cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, charge_build_cp, free=is_free, force=force)
     if cp_blk:
         pre_blockers.append(cp_blk)
     if pre_blockers:
         return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
 
     post_batch(ctx, plan["actions"], actor=actor)
-    emit_override_audit(ctx, "build", override_reason, power=cp_power)
+    build_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=base_build_cp)
+    emit_override_audit(ctx, "build", build_audit, power=cp_power)
 
     cp_summary = ""
     val = dict(plan["validation"])
-    if not is_free:
-        upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, plan["cpCost"]))
+    if event_free_used > 0:
+        def _dec_free_build(rt: dict) -> Tuple[dict, Optional[str]]:
+            imp = rt.get("impulse")
+            if isinstance(imp, dict) and imp.get("power") == cp_power:
+                imp["freeBuildRemaining"] = max(0, int(imp.get("freeBuildRemaining") or 0) - event_free_used)
+                if imp["freeBuildRemaining"] == 0:
+                    imp["freeBuildKind"] = None
+                rt["impulse"] = imp
+            return imp or default_impulse_ledger(cp_power), None
+
+        update_impulse_runtime(ctx.session_path, ctx.session, _dec_free_build)
+    elif charge_build_cp > 0:
+        upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, charge_build_cp))
         if upd:
             imp, cp_warn = upd
             cp_summary = format_cp_summary(imp)
@@ -757,11 +816,16 @@ def cmd_build(args: argparse.Namespace, ctx: CliContext) -> int:
                 val["ok"] = False
 
     if ctx.as_json:
-        print(json.dumps({**plan, "validation": val}, indent=2))
+        print(json.dumps({**plan, "cpCost": charge_build_cp, "eventFreeUsed": event_free_used, "validation": val}, indent=2))
         return 0
 
     it_s = ", ".join(f"{x['count']} {x['kind']}" for x in plan["items"])
-    print(f"Built {power} at {plan['space']}: {it_s} ({plan['cpCost']} CP){cp_summary}")
+    if event_free_used > 0:
+        rem_after = max(0, fb_rem - event_free_used)
+        cp_lbl = f"0 CP — {fb_card} event, {rem_after} free left"
+    else:
+        cp_lbl = f"{charge_build_cp} CP"
+    print(f"Built {power} at {plan['space']}: {it_s} ({cp_lbl}){cp_summary}")
     print_validation_lines(val)
     return 0
 
@@ -1268,7 +1332,16 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
-    assault_cp = 0 if is_free else 1
+    imp_cur = (rt_cur.get("impulse") or {}) if rt_cur else {}
+    is_roxelana_free = bool(
+        cp_power == "Ottoman"
+        and imp_cur.get("power") == "Ottoman"
+        and imp_cur.get("cardMode") == "event"
+        and "roxelana" in norm_key(imp_cur.get("card") or "")
+        and any("suleiman" in str(l).lower() for l in (info.get("attForces") or {}).get("leaders") or [])
+    )
+    base_assault_cp = 0 if is_roxelana_free else 1
+    assault_cp = 0 if is_free else base_assault_cp
     if args.roll:
         pre_blockers: List[str] = []
         ph_blk = check_phase_and_turn_block(ctx, rt_cur, allowed_phases=("action",), require_active=True, what="assault", force=force)
@@ -1344,7 +1417,8 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
             "fortFalls": falls,
             "postRollGate": post_gate,
         }
-        emit_override_audit(ctx, "assault", override_reason, power=cp_power)
+        assault_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=base_assault_cp)
+        emit_override_audit(ctx, "assault", assault_audit, power=cp_power)
         if assault_cp > 0:
             upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, assault_cp))
             if upd:
@@ -1489,14 +1563,18 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
                 return 0
 
         anti_dice = int(info["antiPiracyDice"])
-        pir_dice = int(info["piracyDice"])
         d_anti: List[int] = []
         h_anti = 0
         if anti_dice > 0:
             def_actor = target if target in MAJOR_POWERS else "GM"
             d_anti = roll_vassal_dice(ctx.base_url, count=anti_dice, actor=def_actor, label=f"Anti-Piracy in {info['seaZone']} ({target})")["dice"]
             h_anti = sum(1 for x in d_anti if x >= 5)
-        surviving_dice = max(0, pir_dice - h_anti)
+        surviving_corsairs = max(0, int(info["corsairs"]) - h_anti)
+        surviving_dice = piracy_roll_dice(
+            surviving_corsairs,
+            int(info.get("targetPortCount") or 0),
+            int(info.get("piracyBonus") or 0),
+        )
         d_pir: List[int] = []
         h_pir = 0
         if surviving_dice > 0:
@@ -1571,7 +1649,10 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
     print(f"=== Ottoman Piracy: {info['seaZone']} vs {target} ===")
     print(f"  Anti-Piracy ({target}): {info['antiPiracyDice']}d6 ({', '.join(info['antiPiracySources']) or 'none'})")
     ldrs = ", ".join(f"{l['name']}(+{l['piracy']})" for l in info["ottomanLeaders"]) or "none"
-    print(f"  Ottoman Piracy: {info['corsairs']} corsair(s) | leaders={ldrs} => {info['piracyDice']}d6 | Piracy VP={info['currentPiracyVP']}/10")
+    print(
+        f"  Ottoman Piracy: {info['corsairs']} corsair(s) | {info.get('targetPortCount', 0)} {target} port(s) "
+        f"| leaders={ldrs} => {info['piracyDice']}d6 | Piracy VP={info['currentPiracyVP']}/10"
+    )
     if roll_res:
         elim_s = f" [{corsairs_eliminated} corsair(s) sent to Turn Track]" if corsairs_eliminated else (f" (eliminate {roll_res['antiHits']} corsair(s))" if roll_res["antiHits"] else "")
         mk_s = " [Piracy marker placed]" if marker_placed else ""
@@ -1672,12 +1753,16 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
             actor=actor,
             eliminated_ships=eff_elim,
             commands_by_id=commands_by_id,
+            decoded_map=decoded if sp_name else None,
+            excluded_map_ids=(used_pool_ids | used_removed_ids),
         )
         for act in sub_plan["actions"]:
             if act.get("op") == "move" and act.get("map") == "Map" and act.get("pieceId"):
                 used_pool_ids.add(act["pieceId"])
             elif act.get("pieceId") and (act.get("map") == "Land/Naval Units" or act.get("op") == "command"):
                 used_removed_ids.add(act["pieceId"])
+        for tid in sub_plan.get("touchedMapIds") or ():
+            used_pool_ids.add(tid)
         plans.append({**sub_plan, "delta": delta_v})
         all_actions.extend(sub_plan["actions"])
 
@@ -1774,18 +1859,19 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_tr.add_argument("--dry-run", action="store_true", help="Preview plan without mutating VASSAL.")
     p_tr.set_defaults(func=cmd_transport)
 
-    p_sl = add_sub("sail", help="Rule 16.1 1-step naval move (Port <-> Sea or Sea <-> Sea) with --units and optional --react.")
+    p_sl = add_sub("sail", help="Rule 16.1 1-step naval move (Port <-> Sea or Sea <-> Sea; auto-includes allied minor/loaned ships) or Rule 19.3 --winter return.")
     p_sl.add_argument("origin", help="Origin port or sea zone.")
     p_sl.add_argument("dest", help="Adjacent destination port or sea zone.")
     p_sl.add_argument("--units", default=None, help="Naval unit spec e.g. '2sqdn,1cor' (uniform grammar).")
     p_sl.add_argument("--count", type=int, default=None, help="Legacy: number of naval units to move (prefer --units).")
     p_sl.add_argument("--type", default=None, help="Legacy: filter by 'squadron' or 'corsair' (prefer --units).")
     p_sl.add_argument("--leaders", default=None, help="Comma-separated naval leader(s) e.g. 'Barbarossa'.")
-    p_sl.add_argument("--all", action="store_true", help="Move all own naval units and naval leaders in origin.")
+    p_sl.add_argument("--all", action="store_true", help="Move all own/loaned/allied-minor naval units and naval leaders in origin.")
+    p_sl.add_argument("--winter", action="store_true", help="Validate as Rule 19.3 Winter naval return from sea zone to friendly port (0 CP, allowed in winter phase).")
     p_sl.add_argument("--power", default=None, help="Moving power (auto-detected).")
     p_sl.add_argument("--actor", default=None, help="Actor attribution / override.")
     _add_react_flags(p_sl)
-    p_sl.add_argument("--free", action="store_true", help="Do not charge CP in impulse ledger.")
+    p_sl.add_argument("--free", action="store_true", help="Do not charge CP in impulse ledger (subsequent legs of unmoved ships in the same 1-CP Naval Move & --winter returns are already 0 CP).")
     p_sl.add_argument("--force", action="store_true", help="Override adjacency / port / turn-order guardrails.")
     _add_override_flag(p_sl)
     p_sl.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")

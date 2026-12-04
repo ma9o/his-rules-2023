@@ -84,6 +84,7 @@ from .context import (
     emit_rule_warnings,
     enforce_power_ownership,
     extract_hand_card_info,
+    filter_noop_free_audit,
     format_runtime_status_lines,
     is_gm_caller,
     load_runtime_optional,
@@ -812,9 +813,10 @@ def cmd_forces(args: argparse.Namespace, ctx: CliContext) -> int:
     diplo = DiplomacyState.from_map(live_map)
     all_forces = compute_all_forces(decoded, sea_pieces, diplo)
 
-    filter_power = normalize_power(args.power) if args.power else None
-    if args.power and not filter_power:
-        print(f"ERROR: Unknown power '{args.power}'.", file=sys.stderr)
+    raw_power = args.power or getattr(args, "power_pos", None)
+    filter_power = normalize_power(raw_power) if raw_power else None
+    if raw_power and not filter_power:
+        print(f"ERROR: Unknown power '{raw_power}'.", file=sys.stderr)
         return 2
 
     if filter_power:
@@ -1051,14 +1053,25 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         for p in (live_map.get("pieces") or [])
         if not p.get("deck")
     )
+    augsburg_confession = any(
+        "augsburg confession" in f"{p.get('basicName') or ''} {p.get('name') or ''}".lower()
+        for p in (live_map.get("pieces") or [])
+        if not p.get("deck")
+    )
     is_counter = bool(args.counter)
     attempt_name = "Counter Reformation (Rule 18.4)" if is_counter else "Reformation (Rule 18.3)"
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+    has_active_bundle_pre = int(imp_pre.get("refoAttemptsRemaining") or 0) > 0
     preview_bonus = (
         int(imp_pre.get("refoBonusDice") or 0)
-        if (not is_counter and int(imp_pre.get("refoAttemptsRemaining") or 0) > 0)
+        if (not is_counter and has_active_bundle_pre)
+        else 0
+    )
+    preview_die_mod = (
+        int(imp_pre.get("refoDieMod") or 0)
+        if (not is_counter and has_active_bundle_pre)
         else 0
     )
 
@@ -1072,16 +1085,28 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             if norm_key(scan_zone) != "all" and norm_key(sp_obj["language"]) != norm_key(scan_zone):
                 continue
             info = analyze_refo_space(
-                sp_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, tzone
+                sp_name,
+                decoded,
+                map_json,
+                is_counter,
+                english_ruler,
+                papal_ruler,
+                scot_eng_ally,
+                printing_press,
+                tzone,
+                augsburg_confession=augsburg_confession,
+                att_die_mod=preview_die_mod,
             )
             if not info["eligible"]:
                 continue
             att = info["catholicDice"] if is_counter else (info["protestantTotalDice"] + preview_bonus)
             dfn = info["protestantTotalDice"] if is_counter else info["catholicDice"]
-            prob = exact_refo_win_prob(att, dfn, info["attackerWinsTies"])
+            eff_mod = int(info.get("attDieMod") or 0)
+            prob = exact_refo_win_prob(att, dfn, info["attackerWinsTies"], att_die_mod=eff_mod)
             info["attDice"] = att
             info["defDice"] = dfn
             info["eventBonusDice"] = preview_bonus
+            info["eventDieMod"] = eff_mod
             info["winProb"] = round(prob * 100.0, 1)
             rows.append(info)
 
@@ -1089,7 +1114,14 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         if ctx.as_json:
             print(json.dumps(rows, indent=2))
             return 0
-        eb_s = f" | Event/Bible=+{preview_bonus}d6" if preview_bonus else ""
+        eb_parts: List[str] = []
+        if preview_bonus:
+            eb_parts.append(f"Event=+{preview_bonus}d6")
+        if preview_die_mod and not is_counter:
+            eb_parts.append(f"Bible/Institutes={preview_die_mod:+d} DRM")
+        if augsburg_confession and is_counter:
+            eb_parts.append("AugsburgConfession=-1 DRM")
+        eb_s = (" | " + " | ".join(eb_parts)) if eb_parts else ""
         print(f"=== {attempt_name} Scan | Zone={scan_zone} | Papal={papal_ruler} | Eng={english_ruler}{eb_s} ({len(rows)} eligible) ===")
         if not rows:
             print("  (no eligible spaces found)")
@@ -1106,8 +1138,9 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
                 tags.append("EngHome")
             tag_s = f" ({', '.join(tags)})" if tags else ""
             tie_s = "tie=ATT" if r["attackerWinsTies"] else "tie=DEF"
+            mod_s = f" {r['attDieMod']:+d}/die" if r.get("attDieMod") else ""
             print(
-                f"  {r['space']:<15} {r['language'] or '-':<8} {att_lbl} {r['attDice']}d6 vs {def_lbl} {r['defDice']}d6 "
+                f"  {r['space']:<15} {r['language'] or '-':<8} {att_lbl} {r['attDice']}d6{mod_s} vs {def_lbl} {r['defDice']}d6 "
                 f"({r['winProb']:5.1f}%, {tie_s}){tag_s}"
             )
         return 0
@@ -1117,8 +1150,19 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: Unknown space '{args.space}'.", file=sys.stderr)
         return 2
 
+    preview_tzone = args.target_zone or (imp_pre.get("refoTargetZone") if has_active_bundle_pre else None)
     info = analyze_refo_space(
-        sp_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, args.target_zone
+        sp_name,
+        decoded,
+        map_json,
+        is_counter,
+        english_ruler,
+        papal_ruler,
+        scot_eng_ally,
+        printing_press,
+        preview_tzone,
+        augsburg_confession=augsburg_confession,
+        att_die_mod=preview_die_mod,
     )
 
     want_roll = bool(getattr(args, "roll", False) or getattr(args, "apply", False))
@@ -1134,6 +1178,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         if ctx.as_json:
             out_info = dict(info)
             out_info["eventBonusDice"] = preview_bonus
+            out_info["eventDieMod"] = int(info.get("attDieMod") or 0)
             out_info["protestantBonusDice"] = prot_bonus
             out_info["protestantTotalDice"] = prot_total
             print(json.dumps(out_info, indent=2))
@@ -1151,12 +1196,12 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         for s in info["protestantSources"]:
             print(f"  {s}")
         if preview_bonus:
-            print(f"  +{preview_bonus} active Event/Bible bonus")
+            print(f"  +{preview_bonus} active Event bonus die")
         print(f"Papacy:      {info['catholicDice']}d6")
         for s in info["catholicSources"]:
             print(f"  {s}")
         print(f"Ties/Auto:   {info['tieRule']}")
-        print(f"Context:     English ruler={english_ruler} | Papal ruler={papal_ruler} | PrintingPress={printing_press}")
+        print(f"Context:     English ruler={english_ruler} | Papal ruler={papal_ruler} | PrintingPress={printing_press} | AugsburgConfession={augsburg_confession}")
         if info["ignoredAdjacent"]:
             print("Ignored adj: " + ", ".join(info["ignoredAdjacent"]))
         print("Tip:         Run with `--roll` (and optional `--debater-bonus <Name>`) to roll & flip automatically (use `--no-apply` to roll only).")
@@ -1192,20 +1237,39 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
 
-    eff_tzone = "English" if att_side == "England" else (
-        args.target_zone or (imp_pre.get("refoTargetZone") if imp_pre.get("power") == att_side else None)
-    )
-    if eff_tzone != args.target_zone:
-        info = analyze_refo_space(
-            sp_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, eff_tzone
-        )
+    def _bundle_matches_side(imp_obj: dict) -> bool:
+        if int(imp_obj.get("refoAttemptsRemaining") or 0) <= 0:
+            return False
+        b_side = imp_obj.get("refoBundleSide")
+        if b_side:
+            return b_side == att_side
+        if imp_obj.get("power") == att_side:
+            return True
+        return (is_counter and att_side == "Papacy") or (not is_counter and att_side == "Protestant")
+
+    bundle_matches = _bundle_matches_side(imp_pre)
+    rem_attempts = int(imp_pre.get("refoAttemptsRemaining") or 0) if bundle_matches else 0
+    is_cross_power_bundle = bool(rem_attempts > 0 and imp_pre.get("power") and imp_pre.get("power") != att_side)
+    imp_bonus_dice = int(imp_pre.get("refoBonusDice") or 0) if (not is_counter and rem_attempts > 0) else 0
+    imp_die_mod = int(imp_pre.get("refoDieMod") or 0) if (not is_counter and rem_attempts > 0) else 0
+    bundle_deb_name = str(imp_pre.get("refoDebater") or "").strip() if rem_attempts > 0 else ""
+
+    if att_side == "England":
+        eff_tzone = "English"
+    elif args.target_zone:
+        eff_tzone = args.target_zone
+    elif rem_attempts > 0 and imp_pre.get("refoTargetZone"):
+        eff_tzone = imp_pre.get("refoTargetZone")
+    else:
+        # Rule 18.1: Publish Treatise / Burn Books targets a single language zone; default to target space's zone.
+        eff_tzone = decoded[sp_name].get("language") or None
 
     pre_blockers: List[str] = []
     ph_blk = check_phase_and_turn_block(
         ctx,
         rt_pre,
         allowed_phases=("action",),
-        require_active=True,
+        require_active=(not is_cross_power_bundle),
         what=("Counter-Reformation" if is_counter else "Reformation"),
         force=force,
     )
@@ -1221,10 +1285,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         if not cranmer_on_map:
             pre_blockers.append("Rule 18.1: England may only Publish Treatise when Cranmer is on the Map (pass --override to force).")
 
-    if not info["eligible"] and not force:
-        err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
-        pre_blockers.append(f"{sp_name} is INELIGIBLE — {err_msg}")
-
     if rt_pre is not None and not force:
         if imp_pre.get("power") == att_side and sp_name in (imp_pre.get("refoSpaces") or []):
             emit_rule_warnings([f"Rule 18.3 check: {sp_name} was already targeted by a Reformation/CR attempt this impulse."])
@@ -1235,8 +1295,14 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     deb_st_peters_cp = False
     deb_match: Optional[dict] = None
     deb_notes: List[str] = []
+    active_bundle_deb: Optional[str] = bundle_deb_name or None
+
     if deb_bonus:
-        if att_side == "England" and not force and norm_key(deb_bonus) not in ("cranmer", "latimer", "wishart", "knox"):
+        if bundle_deb_name and norm_key(bundle_deb_name) != norm_key(deb_bonus) and not force:
+            pre_blockers.append(
+                f"Rule 18.2: Only one debater bonus may be used per religious action/event (already using {bundle_deb_name}; pass --override to force)."
+            )
+        elif att_side == "England" and not force and norm_key(deb_bonus) not in ("cranmer", "latimer", "wishart", "knox"):
             pre_blockers.append(
                 f"Rule 18.2: England may only allocate Cranmer, Latimer, Wishart, or Knox for Publish Treatise (got '{deb_bonus}'; pass --override to force)."
             )
@@ -1247,38 +1313,85 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
                 include_offboard=False,
                 include_excomm_luther=False,
             )
-            ev_deb = evaluate_refo_debater_bonus(deb_bonus, sp_name, is_counter, decoded, debs)
+            same_bundle_deb = bool(bundle_deb_name and norm_key(bundle_deb_name) == norm_key(deb_bonus))
+            ev_deb = evaluate_refo_debater_bonus(
+                deb_bonus, sp_name, is_counter, decoded, debs, allow_committed=same_bundle_deb
+            )
             if not ev_deb["ok"]:
                 if not force:
                     pre_blockers.append(str(ev_deb["error"]))
             else:
-                deb_dice = int(ev_deb["dice"])
-                deb_extra_attempts = int(ev_deb["extraAttempts"])
-                deb_unrest_on_fail = bool(ev_deb.get("unrestOnFail"))
-                deb_st_peters_cp = bool(ev_deb.get("stPetersCp"))
-                deb_match = ev_deb["debater"]
-                deb_notes = list(ev_deb["notes"])
+                if int(ev_deb["extraAttempts"]) > 0 and rem_attempts > 0 and not force:
+                    pre_blockers.append(
+                        f"Rule 18.2: {ev_deb['debater']['name']} (+1 attempt) must be committed when starting a Publish Treatise / Burn Books action (not mid-bundle or during Events/Translations)."
+                    )
+                else:
+                    deb_dice = int(ev_deb["dice"])
+                    deb_extra_attempts = int(ev_deb["extraAttempts"])
+                    deb_unrest_on_fail = bool(ev_deb.get("unrestOnFail"))
+                    deb_st_peters_cp = bool(ev_deb.get("stPetersCp"))
+                    deb_match = ev_deb["debater"]
+                    deb_notes = list(ev_deb["notes"])
+                    active_bundle_deb = deb_match["name"]
+                    if ev_deb.get("targetZone") and not args.target_zone:
+                        eff_tzone = ev_deb["targetZone"]
+    elif bundle_deb_name:
+        rel_state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion"})
+        debs = extract_active_debaters(
+            rel_state.get("maps") or {},
+            include_offboard=False,
+            include_excomm_luther=False,
+        )
+        ev_deb = evaluate_refo_debater_bonus(
+            bundle_deb_name, sp_name, is_counter, decoded, debs, allow_committed=True
+        )
+        if ev_deb["ok"] and int(ev_deb["dice"]) > 0:
+            deb_dice = int(ev_deb["dice"])
+            deb_notes = [f"Carried over {bundle_deb_name}: " + "; ".join(ev_deb["notes"])]
+
+    info = analyze_refo_space(
+        sp_name,
+        decoded,
+        map_json,
+        is_counter,
+        english_ruler,
+        papal_ruler,
+        scot_eng_ally,
+        printing_press,
+        eff_tzone,
+        augsburg_confession=augsburg_confession,
+        att_die_mod=imp_die_mod,
+    )
+
+    if not info["eligible"] and not force:
+        err_msg = info["eligibilityError"] or "space is not eligible for Reformation/Counter-Reformation"
+        pre_blockers.append(f"{sp_name} is INELIGIBLE — {err_msg}")
 
     # Determine bundle CP & remaining attempt count
-    rem_attempts = int(imp_pre.get("refoAttemptsRemaining") or 0) if (
-        imp_pre.get("power") == att_side
-        or (not is_counter and att_side == "Protestant" and int(imp_pre.get("refoAttemptsRemaining") or 0) > 0)
-    ) else 0
-    imp_bonus_dice = int(imp_pre.get("refoBonusDice") or 0) if rem_attempts > 0 else 0
     carlstadt_active = bool(deb_unrest_on_fail or (rem_attempts > 0 and imp_pre.get("carlstadtActive")))
     tetzel_active = bool(deb_st_peters_cp or (rem_attempts > 0 and imp_pre.get("tetzelActive")))
 
     started_bundle = False
+    base_action_cp = 3 if att_side == "England" else 2
+    if cp_arg > 0:
+        base_eff_cp = cp_arg
+    elif is_gm_caller(ctx) or rem_attempts > 0:
+        base_eff_cp = 0
+    else:
+        base_eff_cp = base_action_cp
+
     if is_free:
         eff_cp = 0
     elif cp_arg > 0:
         eff_cp = cp_arg
+        if rem_attempts == 0 and cp_arg == base_action_cp:
+            started_bundle = True
     elif is_gm_caller(ctx):
         eff_cp = 0
     elif rem_attempts > 0:
         eff_cp = 0
     else:
-        eff_cp = 3 if att_side == "England" else 2
+        eff_cp = base_action_cp
         started_bundle = True
 
     cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
@@ -1290,6 +1403,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
 
     att_dice = (info["catholicDice"] if is_counter else info["protestantTotalDice"]) + extra_dice + deb_dice + imp_bonus_dice
     def_dice = info["protestantTotalDice"] if is_counter else info["catholicDice"]
+    eff_die_mod = int(info.get("attDieMod") or 0)
 
     committed_deb: Optional[str] = None
     if deb_match is not None and not deb_match.get("committed"):
@@ -1308,7 +1422,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     if def_dice > 0:
         d_def = roll_vassal_dice(ctx.base_url, count=def_dice, actor=def_side, label=f"{lbl} — {def_side}")["dice"]
 
-    hi_att = max(d_att) if d_att else 0
+    hi_att_raw = max(d_att) if d_att else 0
+    hi_att = (hi_att_raw + eff_die_mod) if d_att else 0
     hi_def = max(d_def) if d_def else 0
     att_wins = (def_dice == 0 and att_dice > 0) or (hi_att > hi_def) or (hi_att == hi_def and info["attackerWinsTies"] and att_dice > 0)
 
@@ -1322,11 +1437,16 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             imp, w = record_impulse_cp(rt, att_side, eff_cp)
         else:
             imp = rt.get("impulse")
-            if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != att_side):
-                imp = default_impulse_ledger(att_side)
-            imp["power"] = att_side
-        if sp_name not in imp.setdefault("refoSpaces", []):
-            imp["refoSpaces"].append(sp_name)
+            if is_cross_power_bundle and isinstance(imp, dict):
+                # Preserve active power's impulse card/CP budget during cross-power event attempts
+                pass
+            else:
+                if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != att_side):
+                    imp = default_impulse_ledger(att_side)
+                imp["power"] = att_side
+        if not is_cross_power_bundle:
+            if sp_name not in imp.setdefault("refoSpaces", []):
+                imp["refoSpaces"].append(sp_name)
         cur_rem = int(imp.get("refoAttemptsRemaining") or 0)
         if cur_rem > 0:
             new_rem = max(0, cur_rem - 1) + deb_extra_attempts
@@ -1339,12 +1459,24 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             imp["carlstadtActive"] = True
         if deb_st_peters_cp:
             imp["tetzelActive"] = True
+        if active_bundle_deb:
+            imp["refoDebater"] = active_bundle_deb
         if new_rem == 0:
             imp["refoBonusDice"] = 0
+            imp["refoDieMod"] = 0
+            imp["refoTargetZone"] = None
+            imp["refoBundleSide"] = None
+            imp["refoBundleSource"] = None
+            imp["refoDebater"] = None
             imp["carlstadtActive"] = False
             imp["tetzelActive"] = False
-        if eff_tzone and not imp.get("refoTargetZone"):
-            imp["refoTargetZone"] = eff_tzone
+        else:
+            if eff_tzone and not imp.get("refoTargetZone"):
+                imp["refoTargetZone"] = eff_tzone
+            if not imp.get("refoBundleSide"):
+                imp["refoBundleSide"] = att_side
+            if not imp.get("refoBundleSource"):
+                imp["refoBundleSource"] = "action" if started_bundle else "event"
         attempts_left_after = new_rem
         rt["impulse"] = imp
         return imp, w
@@ -1352,7 +1484,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _rec_refo)
     if upd_res:
         imp, _ = upd_res
-        if imp.get("cpBudget") is not None:
+        if imp.get("power") == att_side and imp.get("cpBudget") is not None:
             cp_summary = f" | Impulse CP: {imp['cpSpent']}/{imp['cpBudget']} ({imp['cpBudget'] - imp['cpSpent']} left)"
 
     applied = False
@@ -1377,7 +1509,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             gp = state.get("globalProperties") or {}
             sl_active = is_schmalkaldic_active(gp, diplo)
             deployed_elec, elec_note = deploy_electorate_if_needed(ctx.base_url, live_map, sp_obj, sl_active)
-    elif (not att_wins) and carlstadt_active and do_apply and pid and not sp_obj.get("unrest"):
+    elif (not att_wins) and carlstadt_active and do_apply and pid and not sp_obj.get("unrest") and norm_key(sp_obj.get("language") or "") == "german":
         unrest_cmd = "Unrest"
         try:
             detail = http_get_json(ctx.base_url, "/api/piece", {"id": pid, "viewer": ctx.viewer})
@@ -1398,7 +1530,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
 
         tetzel_stp_plan = advance_st_peters_cp(ctx, state, 1, actor="Papacy")
 
-    emit_override_audit(ctx, "refo", override_reason, power=att_side)
+    refo_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=base_eff_cp)
+    emit_override_audit(ctx, "refo", refo_audit, power=att_side)
 
     post_rt = load_runtime(ctx.session_path, ctx.session) if (ctx.session_path and ctx.session) else None
     val = validate_refo_posthoc(
@@ -1414,20 +1547,33 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     next_eligible: List[dict] = []
     if attempts_left_after > 0:
         scan_zone = eff_tzone or info.get("language") or "All"
-        targeted_set = set(((post_rt or {}).get("impulse") or {}).get("refoSpaces") or [sp_name])
+        post_imp = (post_rt or {}).get("impulse") or {}
+        targeted_set = set(post_imp.get("refoSpaces") or []) | {sp_name}
+        next_bonus_dice = int(post_imp.get("refoBonusDice") or 0) if not is_counter else 0
+        next_die_mod = int(post_imp.get("refoDieMod") or 0) if not is_counter else 0
         for cand_name, cand_obj in sorted(decoded.items()):
             if cand_name in targeted_set or not cand_obj["christian"]:
                 continue
             if norm_key(scan_zone) != "all" and norm_key(cand_obj["language"]) != norm_key(scan_zone):
                 continue
             cinfo = analyze_refo_space(
-                cand_name, decoded, map_json, is_counter, english_ruler, papal_ruler, scot_eng_ally, printing_press, scan_zone
+                cand_name,
+                decoded,
+                map_json,
+                is_counter,
+                english_ruler,
+                papal_ruler,
+                scot_eng_ally,
+                printing_press,
+                scan_zone,
+                augsburg_confession=augsburg_confession,
+                att_die_mod=next_die_mod,
             )
             if not cinfo["eligible"]:
                 continue
-            catt = cinfo["catholicDice"] if is_counter else cinfo["protestantTotalDice"]
+            catt = cinfo["catholicDice"] if is_counter else (cinfo["protestantTotalDice"] + next_bonus_dice)
             cdef = cinfo["protestantTotalDice"] if is_counter else cinfo["catholicDice"]
-            cprob = round(exact_refo_win_prob(catt, cdef, cinfo["attackerWinsTies"]) * 100.0, 1)
+            cprob = round(exact_refo_win_prob(catt, cdef, cinfo["attackerWinsTies"], att_die_mod=int(cinfo.get("attDieMod") or 0)) * 100.0, 1)
             next_eligible.append({"space": cand_name, "winProb": cprob, "attDice": catt, "defDice": cdef})
         next_eligible.sort(key=lambda r: (-r["winProb"], -(r["attDice"] - r["defDice"]), r["space"]))
         next_eligible = next_eligible[:5]
@@ -1435,17 +1581,21 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     result_obj = {
         "space": sp_name,
         "counter": is_counter,
+        "targetZone": eff_tzone,
         "attSide": att_side,
         "defSide": def_side,
         "attDice": att_dice,
         "defDice": def_dice,
+        "attDieMod": eff_die_mod,
         "attRolls": d_att,
         "defRolls": d_def,
+        "attHighRaw": hi_att_raw,
         "attHigh": hi_att,
         "defHigh": hi_def,
         "attackerWinsTies": info["attackerWinsTies"],
         "attackerWins": att_wins,
         "committedDebater": committed_deb,
+        "activeBundleDebater": active_bundle_deb,
         "debaterNotes": deb_notes,
         "attemptsRemaining": attempts_left_after,
         "applied": applied,
@@ -1462,13 +1612,20 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     rem_s = f" | {attempts_left_after} attempt(s) left in bundle" if attempts_left_after > 0 else ""
-    print(f"=== {lbl} ({att_side} {att_dice}d6 vs {def_side} {def_dice}d6){cp_summary}{rem_s} ===")
+    mod_hdr = f" [{eff_die_mod:+d}/die]" if eff_die_mod else ""
+    print(f"=== {lbl} ({att_side} {att_dice}d6{mod_hdr} vs {def_side} {def_dice}d6){cp_summary}{rem_s} ===")
     if committed_deb:
         note_str = "; ".join(deb_notes) if deb_notes else f"+{deb_dice}d6"
         print(f"  Committed {committed_deb} ({note_str})")
+    elif deb_notes:
+        print(f"  Debater:    {'; '.join(deb_notes)}")
     if imp_bonus_dice:
-        print(f"  Event/Bible bonus: +{imp_bonus_dice}d6")
-    print(f"  {att_side:<10}: {d_att} (high={hi_att})")
+        print(f"  Event bonus: +{imp_bonus_dice}d6")
+    if eff_die_mod:
+        src_lbl = "Augsburg Confession" if (is_counter and augsburg_confession) else "Full Bible / Calvin's Institutes"
+        print(f"  Die Mod:    {eff_die_mod:+d} to each {att_side} die ({src_lbl})")
+    hi_s = f"high={hi_att_raw}{eff_die_mod:+d}={hi_att}" if eff_die_mod else f"high={hi_att}"
+    print(f"  {att_side:<10}: {d_att} ({hi_s})")
     print(f"  {def_side:<10}: {d_def} (high={hi_def})" if def_dice > 0 else f"  {def_side:<10}: 0d6 (automatic win!)")
     if att_wins:
         verb = f"CONVERTED to {target_rel}!" if applied else f"SUCCEEDS! Run `./his flip {sp_name} --religion {target_rel}` (--no-apply skipped flip)."
@@ -1968,7 +2125,8 @@ def cmd_debaters(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def cmd_pool(args: argparse.Namespace, ctx: CliContext) -> int:
     data = http_get_json(ctx.base_url, "/api/map", {"name": "Land/Naval Units", "viewer": ctx.viewer, "search": args.search or ""})
-    power_filter = normalize_power(args.power) if args.power else None
+    raw_pool_power = args.power or getattr(args, "power_pos", None)
+    power_filter = normalize_power(raw_pool_power) if raw_pool_power else None
     pieces = data.get("pieces") or []
 
     p_variants: Set[str] = set()
@@ -2253,6 +2411,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sit.set_defaults(func=cmd_sitrep)
 
     p_frc = add_sub("forces", help="Compact board overview of all on-map armies, leaders, sieges, and port/sea fleets.")
+    p_frc.add_argument("power_pos", nargs="?", default=None, help="Optional power name to filter (same as --power/--side)")
     p_frc.add_argument("--power", "--side", dest="power", default=None, help="Filter to a single power (default: all powers + minors)")
     p_frc.add_argument("--all", action="store_true", help="Show all powers (default)")
     p_frc.set_defaults(func=cmd_forces)
@@ -2279,10 +2438,10 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sp = add_sub("space", aliases=["spaces"], help="Inspect 1+ named spaces/seas OR filter spaces across the map.")
     p_sp.add_argument("names", nargs="*", help="Space or sea zone name(s), comma- or space-separated (accent-insensitive)")
     p_sp.add_argument("--home", default=None, help="Filter by home power (e.g. Venice, England, Hapsburgs)")
-    p_sp.add_argument("--controller", default=None, help="Filter spaces by current political controller")
+    p_sp.add_argument("--controller", "--owner", "--power", dest="controller", default=None, help="Filter spaces by current political controller")
     p_sp.add_argument("--religion", default=None, help="Filter by religion (Catholic, Protestant, None)")
     p_sp.add_argument("--all-protestant", action="store_true", help="Shorthand for --religion Protestant")
-    p_sp.add_argument("--language", default=None, help="Filter spaces by language zone (German, French, English, Italian, Spanish)")
+    p_sp.add_argument("--language", "--zone", dest="language", default=None, help="Filter spaces by language zone (German, French, English, Italian, Spanish)")
     p_sp.add_argument("--units", default=None, help="Filter to spaces containing units/leaders of this power")
     p_sp.add_argument("--unrest", action="store_true", help="Filter spaces currently in unrest")
     p_sp.add_argument("--forts", action="store_true", help="Filter to fortified spaces only")
@@ -2308,7 +2467,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--actor", default=None, help="Actor attribution / override")
     p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice override")
     p_refo.add_argument("--cp", type=int, default=0, help="Manual CP cost override (auto-charges Publish Treatise / Burn Books bundles when omitted)")
-    p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger")
+    p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (2nd+ bundle attempts & event/translation bundles are already 0 CP)")
     p_refo.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force/--free)")
     p_refo.add_argument("--force", action="store_true", help="Override eligibility, ownership, or per-impulse space/debater guardrails")
     p_refo.set_defaults(func=cmd_refo)
@@ -2358,6 +2517,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_deb.set_defaults(func=cmd_debaters)
 
     p_pool = add_sub("pool", help="List Land/Naval Units force pool counters and piece IDs.")
+    p_pool.add_argument("power_pos", nargs="?", default=None, help="Optional power name to filter (same as --power/--side)")
     p_pool.add_argument("--power", "--side", dest="power", default=None, help="Filter by power (e.g. Ottoman, Hapsburgs, France)")
     p_pool.add_argument("--search", default=None, help="Substring filter")
     p_pool.set_defaults(func=cmd_pool)
@@ -2387,7 +2547,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_ss.add_argument("--region", default=None, help="Focus around a named region")
     p_ss.add_argument("--zone", default=None, help="Focus around a named zone")
     p_ss.add_argument("--max-size", type=int, default=1600, help="Max image dimension in px (default: 1600)")
-    p_ss.add_argument("--save-to", default=None, help="Output PNG path (default: saves/screenshot-<ts>.png)")
+    p_ss.add_argument("--save-to", "--out", dest="save_to", default=None, help="Output PNG path (default: saves/screenshot-<ts>.png)")
     p_ss.set_defaults(func=cmd_screenshot)
 
     p_vp = add_sub("vp-audit", help="Recompute exact per-power VP from live board, diff VASSAL counters & check victory triggers.")

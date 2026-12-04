@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
 
@@ -430,6 +430,157 @@ def _solve_exact_subset(items: List[dict], target: int, *, allow_flip: bool = Fa
     return [dict(ordered[i], flipped=fl) for i, fl in ans[2]]
 
 
+def _consolidate_map_counters_for_change(
+    decoded_map: Optional[Dict[str, dict]],
+    pool_land: List[dict],
+    power: str,
+    *,
+    exclude_space: Optional[str] = None,
+    exclude_kind: Optional[str] = None,
+    excluded_ids: Optional[Set[str]] = None,
+    actor: str = "GM",
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+    try_solve: Callable[[List[dict]], Any],
+) -> Tuple[Any, List[dict], List[str], Set[str]]:
+    """
+    Fallback making-change when `Land/Naval Units` has enough total strength (e.g. 4s/6s)
+    but lacks small denominations (1s/2s): greedily consolidate small counters in OTHER
+    spaces of the same `(power, kind)` into larger pool counters (preserving exact space
+    totals and kinds) until `try_solve(cur_pool)` succeeds.
+    Returns `(solution_or_None, pre_actions, notes, touched_piece_ids)`.
+    """
+    if not decoded_map:
+        return None, [], [], set()
+    cmds_map = commands_by_id or {}
+    excl_ids = set(excluded_ids or ())
+    cur_pool: List[dict] = [dict(x, inSpace=False) for x in pool_land]
+
+    groups: Dict[Tuple[str, str], List[dict]] = {}
+    regions: Dict[str, str] = {}
+    for sp_name, sp in sorted(decoded_map.items()):
+        regions[sp_name] = sp.get("vassalRegion") or sp_name
+        for u in sp.get("landUnits") or []:
+            if u.get("owner") != power or u.get("id") in excl_ids:
+                continue
+            uk = normalize_unit_kind(u.get("kind") or "") or "regular"
+            if exclude_space and sp_name == exclude_space and (exclude_kind is None or uk == exclude_kind):
+                continue
+            cnt = int(u.get("count") or 0)
+            if cnt <= 0 or _flip_alt_count(str(u.get("basicName") or ""), cnt) is not None:
+                continue
+            groups.setdefault((sp_name, uk), []).append({
+                "id": u["id"],
+                "count": cnt,
+                "kind": uk,
+                "label": u.get("label") or f"{cnt} {power} {uk}",
+            })
+
+    pre_actions: List[dict] = []
+    notes: List[str] = []
+    touched_ids: Set[str] = set()
+
+    for _step in range(12):
+        # Collect one representative pool counter per denomination >= 2 (major-power non-flippable)
+        big_by_denom: Dict[int, dict] = {}
+        for c in cur_pool:
+            if c.get("altCount") is not None or c["count"] < 2:
+                continue
+            big_by_denom.setdefault(int(c["count"]), c)
+        if not big_by_denom:
+            break
+
+        best: Optional[Tuple[tuple, str, str, dict, List[dict]]] = None
+        for (sp_name, uk), grp in groups.items():
+            if len(grp) < 2:
+                continue
+            for denom, p_big in sorted(big_by_denom.items()):
+                smaller = [g for g in grp if g["count"] < denom]
+                if len(smaller) < 2 or sum(g["count"] for g in smaller) < denom:
+                    continue
+                # Find subset of `smaller` summing to `denom`, preferring subsets that free 1s then 2s
+                dp: Dict[int, Tuple[Tuple[int, int, int], Tuple[int, ...]]] = {0: ((0, 0, 0), ())}
+                for idx, g in enumerate(smaller):
+                    w = g["count"]
+                    nxt_dp = dict(dp)
+                    for s, ((neg1, neg2, cnt_p), picked) in dp.items():
+                        ns = s + w
+                        if ns > denom:
+                            continue
+                        cand_score = (neg1 - (1 if w == 1 else 0), neg2 - (1 if w == 2 else 0), cnt_p + 1)
+                        cur = nxt_dp.get(ns)
+                        if cur is None or cand_score < cur[0]:
+                            nxt_dp[ns] = (cand_score, picked + (idx,))
+                    dp = nxt_dp
+                hit = dp.get(denom)
+                if not hit or len(hit[1]) < 2:
+                    continue
+                subset = [smaller[i] for i in hit[1]]
+                rank = (
+                    min(x["count"] for x in subset),
+                    -sum(1 for x in subset if x["count"] == 1),
+                    -sum(1 for x in subset if x["count"] == 2),
+                    len(subset),
+                    sp_name,
+                    uk,
+                )
+                if best is None or rank < best[0]:
+                    best = (rank, sp_name, uk, p_big, subset)
+
+        if best is None:
+            break
+
+        _, sp_name, uk, p_big, subset = best
+        sub_ids = {x["id"] for x in subset}
+        for u in subset:
+            pre_actions.extend(
+                build_pool_return_actions(
+                    u["id"],
+                    u["count"],
+                    uk,
+                    actor,
+                    available_cmds=cmds_map.get(u["id"]),
+                    snap=False,
+                )
+            )
+            touched_ids.add(u["id"])
+        if p_big["kind"] != uk:
+            fcmd = _flip_cmd_for_kind(p_big["count"], uk, cmds_map.get(p_big["id"]) or p_big.get("cmds"))
+            if fcmd:
+                pre_actions.append({"op": "command", "pieceId": p_big["id"], "command": fcmd, "actor": actor})
+        pre_actions.append({"op": "move", "pieceId": p_big["id"], "map": "Map", "region": regions[sp_name], "actor": actor})
+        touched_ids.add(p_big["id"])
+
+        cur_pool = [c for c in cur_pool if c["id"] != p_big["id"]]
+        for u in subset:
+            cur_pool.append({
+                "id": u["id"],
+                "count": u["count"],
+                "altCount": None,
+                "kind": "regular",
+                "label": u["label"],
+                "cmds": [],
+                "inSpace": False,
+            })
+
+        grp_now = [g for g in groups[(sp_name, uk)] if g["id"] not in sub_ids]
+        grp_now.append({
+            "id": p_big["id"],
+            "count": p_big["count"],
+            "kind": uk,
+            "label": p_big.get("label") or f"{p_big['count']} {power} {uk}",
+        })
+        groups[(sp_name, uk)] = grp_now
+
+        denoms_str = "+".join(str(x["count"]) for x in subset)
+        notes.append(f"Change: consolidated {denoms_str} {power} {uk} -> {p_big['count']} in {sp_name}")
+
+        sol = try_solve(cur_pool)
+        if sol is not None:
+            return sol, pre_actions, notes, touched_ids
+
+    return None, [], [], set()
+
+
 def build_pool_return_actions(
     piece_id: str,
     count: int,
@@ -487,6 +638,8 @@ def plan_unit_adjustment(
     actor: str,
     eliminated_ships: bool = False,
     commands_by_id: Optional[Dict[str, List[str]]] = None,
+    decoded_map: Optional[Dict[str, dict]] = None,
+    excluded_map_ids: Optional[Set[str]] = None,
 ) -> dict:
     """
     Build an atomic `/api/batch` action plan to add (`delta > 0`) or remove (`delta < 0`)
@@ -619,9 +772,30 @@ def plan_unit_adjustment(
             chosen_add = []
             chosen_remove = pure_rem
 
+    change_pre_actions: List[dict] = []
+    change_notes: List[str] = []
+    change_touched_ids: Set[str] = set()
+
     if chosen_add is None or chosen_remove is None:
         combined = in_space + pool_land
         final_stack = _solve_exact_subset(combined, target_total, allow_flip=True)
+        if final_stack is None and decoded_map:
+            sol, c_acts, c_notes, c_ids = _consolidate_map_counters_for_change(
+                decoded_map,
+                pool_land,
+                p,
+                exclude_space=space_decoded["name"],
+                exclude_kind=k,
+                excluded_ids=excluded_map_ids,
+                actor=actor,
+                commands_by_id=cmds_map,
+                try_solve=lambda pl: _solve_exact_subset(in_space + pl, target_total, allow_flip=True),
+            )
+            if sol is not None:
+                final_stack = sol
+                change_pre_actions = c_acts
+                change_notes = c_notes
+                change_touched_ids = c_ids
         if final_stack is None:
             pool_sum = sum(x["count"] for x in pool_land)
             raise ValueError(
@@ -633,7 +807,7 @@ def plan_unit_adjustment(
         chosen_add = [x for x in final_stack if not x.get("inSpace")]
         chosen_flip = [x for x in final_stack if x.get("inSpace") and x.get("flipped")]
 
-    actions = []
+    actions = list(change_pre_actions)
     for flp in chosen_flip:
         actions.append({"op": "command", "pieceId": flp["id"], "command": "Flip", "actor": actor})
 
@@ -667,6 +841,8 @@ def plan_unit_adjustment(
         "removed": [f"{x['count']} ({x['id']})" for x in chosen_remove],
         "added": [f"{x['altCount'] if x.get('flipped') else x['count']} ({x['id']})" for x in chosen_add],
         "flipped": [f"{x['count']}->{x['altCount']} ({x['id']})" for x in chosen_flip],
+        "changeNotes": change_notes,
+        "touchedMapIds": sorted(change_touched_ids),
         "actions": actions,
     }
 
@@ -822,7 +998,10 @@ def plan_key_capture(
     else:
         if hex_piece is not None:
             ctrl_cmd = (POWERS.get(target_power) or {}).get("controlCommand")
-            if ctrl_cmd:
+            # Key-space underlying markers (e.g. Metz/Milan/Florence) are religion/unrest-only
+            # markers with no 'Independent' control command: returning the occupying Major Power
+            # Key marker already reverts control to sp["home"].
+            if ctrl_cmd and target_power != sp["home"]:
                 actions.append({"op": "command", "pieceId": hex_piece["id"], "command": ctrl_cmd, "actor": actor})
                 notes.append(f"Set base hex marker ({hex_piece['id']}) -> {target_power}")
             if key_was_protestant and not hex_already_protestant:
@@ -959,6 +1138,8 @@ def plan_winter_cleanup(
                     1,
                     dest_payload={"map": "Map", "region": reg},
                     actor=power,
+                    decoded_map=decoded,
+                    excluded_map_ids=used_pool,
                 )
             except ValueError:
                 cap_skips.append(f"{cap} (no 1-{adj} regular free or making-change swap available — make change manually)")
@@ -967,6 +1148,8 @@ def plan_winter_cleanup(
             for act in adj_plan["actions"]:
                 if act.get("op") == "move" and act.get("map") == "Map":
                     used_pool.add(act["pieceId"])
+            for tid in adj_plan.get("touchedMapIds") or ():
+                used_pool.add(tid)
             actions.extend(adj_plan["actions"])
             cap_adds.append({
                 "power": power,
@@ -1000,6 +1183,7 @@ def plan_build(
     commands_by_id: Optional[Dict[str, List[str]]] = None,
     sl_active: Optional[bool] = True,
     global_props: Optional[dict] = None,
+    runtime: Optional[dict] = None,
 ) -> dict:
     """
     CP-aware recruitment planner supporting multi-type unit specs (e.g. `2reg,1merc` or `1sqdn`).
@@ -1025,6 +1209,7 @@ def plan_build(
 
     dest_payload = {"map": "Map", "region": sp["vassalRegion"]}
     rem_pool = list(pool_pieces)
+    used_map_ids: Set[str] = set()
     all_actions: List[dict] = []
     built_items: List[dict] = []
     total_cp = 0
@@ -1033,7 +1218,9 @@ def plan_build(
     all_notes: List[str] = []
 
     for kind, cnt in spec.items():
-        val = validate_build_posthoc(sp, canon_p, kind, cnt, diplo=diplo, sl_active=eff_sl, global_props=global_props)
+        val = validate_build_posthoc(
+            sp, canon_p, kind, cnt, diplo=diplo, runtime=runtime, sl_active=eff_sl, global_props=global_props
+        )
         for v in val["violations"]:
             if v not in all_violations:
                 all_violations.append(v)
@@ -1051,9 +1238,15 @@ def plan_build(
             dest_payload=dest_payload,
             actor=eff_actor,
             commands_by_id=commands_by_id,
+            decoded_map=decoded,
+            excluded_map_ids=used_map_ids,
         )
         used_ids = {a["pieceId"] for a in plan["actions"] if a.get("op") == "move" and a.get("map") == "Map"}
+        used_map_ids.update(plan.get("touchedMapIds") or ())
         rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_ids]
+        for cn in plan.get("changeNotes") or ():
+            if cn not in all_notes:
+                all_notes.append(cn)
         cp_cost = UNIT_BUILD_COSTS.get(kind, 2) * cnt
         total_cp += cp_cost
         all_actions.extend(plan["actions"])

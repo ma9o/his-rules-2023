@@ -19,6 +19,7 @@ from .combat import (
     compute_naval_casualties,
     compute_piracy_combat,
     compute_piracy_info,
+    piracy_roll_dice,
 )
 from .data import (
     KEY_POWER_ZONES,
@@ -265,6 +266,7 @@ __all__ = [
     "compute_assault",
     "compute_piracy_info",
     "compute_piracy_combat",
+    "piracy_roll_dice",
     # religion
     "TRANSLATION_DEBATERS",
     "unit_religious_camp",

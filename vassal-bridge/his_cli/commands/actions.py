@@ -76,6 +76,7 @@ from .context import (
     emit_rule_warnings,
     enforce_power_ownership,
     fetch_commands_by_id,
+    filter_noop_free_audit,
     format_cp_summary,
     is_gm_caller,
     load_runtime_optional,
@@ -107,23 +108,28 @@ TRACK_SPECS: Dict[str, dict] = {
 
 # ==================== Card Play & Hand Actions ====================
 
-def _refo_event_bundle(info: dict, mode: str) -> Tuple[int, Optional[str], int]:
-    """Return `(attempts, zone, bonus_dice)` for multi-attempt Reformation/CR Event cards."""
+def _refo_event_bundle(info: dict, mode: str) -> dict:
+    """Return multi-attempt Reformation/CR bundle metadata `{attempts, zone, bonusDice, dieMod, side}`."""
+    empty = {"attempts": 0, "zone": None, "bonusDice": 0, "dieMod": 0, "side": None}
     if mode not in ("event", "mandatory"):
-        return 0, None, 0
+        return empty
     title_k = norm_key(info.get("title") or "")
     if "95 theses" in title_k:
-        return 5, "German", 1
+        return {"attempts": 5, "zone": "German", "bonusDice": 1, "dieMod": 0, "side": "Protestant"}
     if "calvin" in title_k and "institute" in title_k:
-        return 5, "French", 1
+        return {"attempts": 5, "zone": "French", "bonusDice": 0, "dieMod": 1, "side": "Protestant"}
     if "defender of the faith" in title_k:
-        return 3, "All", 0
+        return {"attempts": 3, "zone": "All", "bonusDice": 0, "dieMod": 0, "side": "Papacy"}
+    if "mary defies" in title_k:
+        return {"attempts": 3, "zone": "English", "bonusDice": 0, "dieMod": 0, "side": "Papacy"}
+    if "erasmus" in title_k:
+        return {"attempts": 4, "zone": "All", "bonusDice": 0, "dieMod": 0, "side": None}
     if "dissolution of the monasteries" in title_k:
-        return 3, "English", 0
+        return {"attempts": 3, "zone": "English", "bonusDice": 0, "dieMod": 0, "side": "Protestant"}
     text_raw = str(info.get("text") or "")
-    m_refo = re.search(r"makes?\s+(\d+)\s+(?:Counter[\s-]Reformation|Reformation)\s+attempts?", text_raw, re.IGNORECASE)
+    m_refo = re.search(r"makes?\s+(\d+)\s+(Counter[\s-]Reformation|Reformation)\s+attempts?", text_raw, re.IGNORECASE)
     if not m_refo:
-        return 0, None, 0
+        return empty
     text_l = text_raw.lower()
     zone = (
         "German" if "german language zone" in text_l else
@@ -131,7 +137,14 @@ def _refo_event_bundle(info: dict, mode: str) -> Tuple[int, Optional[str], int]:
         "English" if ("english language zone" in text_l or "english home spaces" in text_l) else
         "All" if "all language zones" in text_l else None
     )
-    return int(m_refo.group(1)), zone, 0
+    is_cr = "counter" in m_refo.group(2).lower()
+    return {
+        "attempts": int(m_refo.group(1)),
+        "zone": zone,
+        "bonusDice": 0,
+        "dieMod": 0,
+        "side": "Papacy" if is_cr else "Protestant",
+    }
 
 
 def _auto_commit_luther_for_wartburg(ctx: CliContext) -> Optional[str]:
@@ -328,7 +341,12 @@ def execute_play_card(
         return 2, None
 
     title_k = norm_key(info.get("title") or "")
-    refo_attempts, refo_zone, refo_bonus_dice = _refo_event_bundle(info, eff_mode)
+    refo_bundle = _refo_event_bundle(info, eff_mode)
+    refo_attempts = int(refo_bundle["attempts"])
+    refo_zone = refo_bundle["zone"]
+    refo_bonus_dice = int(refo_bundle["bonusDice"])
+    refo_die_mod = int(refo_bundle["dieMod"])
+    refo_side = refo_bundle["side"]
     dow_target: Optional[str] = None
     if dow:
         dow_target = normalize_power(dow)
@@ -336,15 +354,20 @@ def execute_play_card(
             print(f"ERROR: Unknown --dow power '{dow}'.", file=sys.stderr)
             return 2, None
         if eff_mode != "event":
-            print("ERROR: `--dow <Power>` is only valid with `--as event` (e.g. `#3 Six Wives of Henry VIII`).", file=sys.stderr)
+            print("ERROR: `--dow <Power>` is only valid with `--as event` (e.g. `#3 Six Wives` or `#40 Machiavelli: The Prince`).", file=sys.stderr)
             return 2, None
-        if "six wives" in title_k and not eff_force and dow_target not in ("France", "Hapsburgs", "Scotland"):
-            emit_rule_warnings([f"Card #3 (Six Wives): expected --dow target France/Hapsburgs/Scotland (got '{dow_target}')."])
-        elif "six wives" not in title_k and not eff_force:
-            emit_rule_warnings([f"`--dow` is normally used with '#3 Six Wives of Henry VIII' (not '{info['title']}')."])
+        if "six wives" in title_k:
+            if not eff_force and dow_target not in ("France", "Hapsburgs", "Scotland"):
+                emit_rule_warnings([f"Card #3 (Six Wives): expected --dow target France/Hapsburgs/Scotland (got '{dow_target}')."])
+        elif "machiavelli" in title_k:
+            if not eff_force and (dow_target not in MAJOR_POWERS or dow_target == side):
+                emit_rule_warnings([f"Card #40 (Machiavelli: The Prince): expected another Major Power for --dow (got '{dow_target}')."])
+        elif not eff_force:
+            emit_rule_warnings([f"`--dow` is normally used with '#3 Six Wives of Henry VIII' or '#40 Machiavelli: The Prince' (not '{info['title']}')."])
 
     if dry_run and not react:
-        dow_s = f", DOW {dow_target} + 5 CP" if dow_target else ""
+        dow_cp_lbl = 2 if "machiavelli" in title_k else 5
+        dow_s = f", DOW {dow_target} + {dow_cp_lbl} CP" if dow_target else ""
         print(f"[DRY-RUN] {side}: '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP{dow_s}, id={pc['id']})")
         return 0, {"side": side, "mode": eff_mode, "info": info, "piece": pc, "chosenCmd": chosen_cmd, "dryRun": True}
 
@@ -433,8 +456,11 @@ def execute_play_card(
     )
     emit_override_audit(ctx, f"play --as {eff_mode}", override_reason, power=side, dry_run=bool(dry_run))
 
-    # Home cards that grant 5 CP after their special Event effect
+    # Event / Home cards that grant CP, DOW, free builds, or free debates
     event_seeded_cp: Optional[int] = None
+    free_build_kind: Optional[str] = None
+    free_build_remaining = 0
+    free_debate_unlocked = False
     dow_region: Optional[str] = None
     luther_note: Optional[str] = None
 
@@ -444,6 +470,23 @@ def execute_play_card(
         elif "six wives" in title_k and dow_target:
             event_seeded_cp = 5
             dow_region = _place_dow_war_marker(ctx, side, dow_target, actor=side)
+        elif "machiavelli" in title_k:
+            event_seeded_cp = 2
+            if dow_target:
+                dow_region = _place_dow_war_marker(ctx, side, dow_target, actor=side)
+        elif "roxelana" in title_k:
+            event_seeded_cp = 4
+        elif "foreign recruits" in title_k:
+            event_seeded_cp = 4
+        elif "janissaries" in title_k and side == "Ottoman":
+            free_build_kind = "regular"
+            free_build_remaining = 4
+        elif "shipbuilding" in title_k and side != "Protestant":
+            # 2 squadrons (= 4 naval-build units; Ottoman may sub 2 corsairs per squadron)
+            free_build_kind = "naval"
+            free_build_remaining = 4
+        elif any(k in title_k for k in ("leipzig debate", "papal bull", "thomas more", "papal inquisition", "spanish inquisition")):
+            free_debate_unlocked = True
     elif eff_mode == "response" and "wartburg" in title_k:
         luther_note = _auto_commit_luther_for_wartburg(ctx)
 
@@ -454,7 +497,9 @@ def execute_play_card(
             ctx.session,
             lambda rt: record_impulse_card(
                 rt, side, info["title"], cp_val, card_mode=eff_mode,
-                refo_attempts=refo_attempts, refo_zone=refo_zone, refo_bonus_dice=refo_bonus_dice,
+                refo_attempts=refo_attempts, refo_zone=refo_zone,
+                refo_bonus_dice=refo_bonus_dice, refo_die_mod=refo_die_mod,
+                refo_side=refo_side, refo_source="event" if refo_attempts > 0 else None,
             ),
         )
     elif eff_mode == "event":
@@ -463,7 +508,11 @@ def execute_play_card(
             ctx.session,
             lambda rt: record_impulse_card(
                 rt, side, info["title"], event_seeded_cp, card_mode="event",
-                refo_attempts=refo_attempts, refo_zone=refo_zone, refo_bonus_dice=refo_bonus_dice,
+                refo_attempts=refo_attempts, refo_zone=refo_zone,
+                refo_bonus_dice=refo_bonus_dice, refo_die_mod=refo_die_mod,
+                refo_side=refo_side, refo_source="event" if refo_attempts > 0 else None,
+                free_build_kind=free_build_kind,
+                free_build_remaining=free_build_remaining,
             ),
         )
     elif eff_mode in ("combat", "response"):
@@ -505,10 +554,19 @@ def execute_play_card(
             print(f"  Impulse CP budget initialized: {event_seeded_cp} CP")
     if luther_note:
         print(f"  {luther_note}")
+    if free_build_kind == "regular" and free_build_remaining > 0:
+        print(f"  Event unlocked: up to {free_build_remaining} free regular(s) in controlled home spaces (no --free needed)")
+    elif free_build_kind == "naval" and free_build_remaining > 0:
+        ott_extra = " (or up to 4 corsairs)" if side == "Ottoman" else ""
+        print(f"  Event unlocked: 2 free naval squadrons{ott_extra} in controlled home ports (no --free needed)")
+    if free_debate_unlocked:
+        print("  Event unlocked: free Theological Debate (0 CP — no --free needed)")
     if refo_attempts > 0:
         z_s = f" in {refo_zone} zone" if refo_zone else ""
         b_s = f" (+{refo_bonus_dice}d6)" if refo_bonus_dice else ""
-        print(f"  Event unlocked: {refo_attempts} free Reformation/CR attempt(s){z_s}{b_s}")
+        dm_s = f" ({refo_die_mod:+d} DRM in target zone)" if refo_die_mod else ""
+        who_s = f" ({refo_side})" if refo_side else ""
+        print(f"  Event unlocked: {refo_attempts} free Reformation/CR attempt(s){who_s}{z_s}{b_s}{dm_s}")
     for ln in resp.get("newLogLines") or []:
         print(f"  {ln}")
     print_validation_lines(val)
@@ -761,7 +819,20 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         return 2
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    ctrl_cp_cost = 0
+    raw_unrest_cp = 2 if (want_unrest_val is False and sp["unrest"]) else 0
+    raw_ctrl_cp = 0
+    if want_ctrl_val is not None and sp["controller"] != want_ctrl_val and not is_key_ctrl_transfer:
+        allies_pre = diplo.allies_of(want_ctrl_val)
+        has_friendly_in_pre = any(u["owner"] in allies_pre for u in sp["landUnits"])
+        if not has_friendly_in_pre:
+            adj_friendly_pre = any(
+                any(u["owner"] in allies_pre for u in decoded[adj]["landUnits"])
+                for adj in sp["roads"]
+                if adj in decoded
+            )
+            if adj_friendly_pre:
+                raw_ctrl_cp = 1
+    ctrl_cp_cost = 0 if is_free else raw_ctrl_cp
 
     key_val: Optional[dict] = None
     if is_key_ctrl_transfer and want_ctrl_val is not None:
@@ -801,18 +872,9 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
                 check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="control unfortified space", force=force)
                 if space_is_fortified(sp):
                     advisories.append(f"Rule 12.2 check: flipping control of fortified space {sp_name}.")
-                allies = diplo.allies_of(want_ctrl_val)
-                has_friendly_in = any(u["owner"] in allies for u in sp["landUnits"])
-                if not has_friendly_in and not is_free:
-                    adj_friendly = any(
-                        any(u["owner"] in allies for u in decoded[adj]["landUnits"])
-                        for adj in sp["roads"]
-                        if adj in decoded
-                    )
-                    if adj_friendly:
-                        ctrl_cp_cost = 1
-                        cp_power = diplo.major_controller(want_ctrl_val) if want_ctrl_val not in MAJOR_POWERS else want_ctrl_val
-                        check_cp_precondition(ctx, rt_pre, cp_power, 1, free=is_free, force=force)
+                if ctrl_cp_cost > 0:
+                    cp_power = diplo.major_controller(want_ctrl_val) if want_ctrl_val not in MAJOR_POWERS else want_ctrl_val
+                    check_cp_precondition(ctx, rt_pre, cp_power, ctrl_cp_cost, free=is_free, force=force)
         emit_rule_warnings(advisories)
 
     actions_done: List[str] = []
@@ -915,7 +977,8 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
                     imp, _ = upd_res
                     cp_summary = format_cp_summary(imp)
 
-    emit_override_audit(ctx, "flip", override_reason, power=actor)
+    flip_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=(raw_unrest_cp + raw_ctrl_cp))
+    emit_override_audit(ctx, "flip", flip_audit, power=actor)
     val = validate_flip_posthoc(
         sp,
         want_rel=want_rel_val,
@@ -1389,7 +1452,7 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
     if nt_completed:
         completion_banner = f"*** {spec['lang']} New Testament COMPLETE (6/6)! Immediately execute 6 Reformation attempts in the {spec['lang']} language zone (Rule 18.1). ***"
     elif bible_completed:
-        completion_banner = f"*** {spec['lang']} Full Bible COMPLETE (10/10)! Immediately execute 6 Reformation attempts in the {spec['lang']} language zone (+1 Protestant die roll modifier from now on) AND award +1 Bonus VP to Protestant (Rule 18.1)! ***"
+        completion_banner = f"*** {spec['lang']} Full Bible COMPLETE (10/10)! Immediately execute 6 Reformation attempts in the {spec['lang']} language zone (+1 die roll modifier on each Protestant die in {spec['lang']} zone for these 6 attempts) AND award +1 Bonus VP to Protestant (Rule 18.1)! ***"
 
     rollover_banner: Optional[str] = None
     if vp_gain > 0:
@@ -1446,7 +1509,8 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
         return print_blockers_and_fail(deb_blockers)
 
     res = post_batch(ctx, actions, actor=actor) if actions else {"ok": True, "noop": True}
-    emit_override_audit(ctx, f"track {key}", override_reason, power=eff_power)
+    track_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=raw_charge_cp)
+    emit_override_audit(ctx, f"track {key}", track_audit, power=eff_power)
     rt_for_val: Optional[dict] = None
     cp_warn: Optional[str] = None
     cp_summary = ""
@@ -1463,8 +1527,10 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
         if nt_completed or bible_completed:
             imp["refoAttemptsRemaining"] = int(imp.get("refoAttemptsRemaining") or 0) + 6
             imp["refoTargetZone"] = spec.get("lang")
+            imp["refoBundleSide"] = "Protestant"
+            imp["refoBundleSource"] = "translation"
             if bible_completed:
-                imp["refoBonusDice"] = max(int(imp.get("refoBonusDice") or 0), 1)
+                imp["refoDieMod"] = max(int(imp.get("refoDieMod") or 0), 1)
         rt["impulse"] = imp
         return imp, w, dict(rt)
 
@@ -1857,10 +1923,22 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
     imp_card_k = norm_key(imp_pre.get("card") or "")
     is_free_event_debate = (
-        imp_pre.get("power") == att_side
-        and imp_pre.get("cardMode") == "event"
-        and any(k in imp_card_k for k in ("leipzig debate", "papal bull"))
+        imp_pre.get("cardMode") == "event"
+        and (
+            (
+                imp_pre.get("power") == att_side
+                and any(
+                    k in imp_card_k
+                    for k in ("leipzig debate", "papal bull", "thomas more", "papal inquisition", "spanish inquisition")
+                )
+            )
+            or (
+                att_side == "Papacy"
+                and any(k in imp_card_k for k in ("thomas more", "spanish inquisition"))
+            )
+        )
     )
+    is_cross_power_event_debate = bool(is_free_event_debate and imp_pre.get("power") and imp_pre.get("power") != att_side)
     is_free = is_free_ov
     is_round2 = bool(getattr(args, "round2", False))
 
@@ -1878,7 +1956,14 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if not args.dry_run:
         if not force:
-            check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="debate", force=force)
+            check_phase_and_turn_block(
+                ctx,
+                rt_pre,
+                allowed_phases=("action",),
+                require_active=(not is_cross_power_event_debate),
+                what="debate",
+                force=force,
+            )
         if args.draw and pending_matches and not is_gm_caller(ctx) and not force:
             emit_rule_warnings([
                 f"Rule 18.5 check: debaters were already drawn this impulse ({pending.get('attacker')} vs {pending.get('defender')})."
@@ -1889,7 +1974,8 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
             if not req_def:
                 req_def = pending.get("defender")
 
-    eff_cp = 0 if (args.dry_run or is_free or is_round2 or is_free_event_debate) else 3
+    base_eff_cp = 0 if (args.dry_run or is_round2 or is_free_event_debate) else 3
+    eff_cp = 0 if is_free else base_eff_cp
     if not args.dry_run and eff_cp > 0 and not force:
         already_charged = bool(not args.draw and pending_matches and pending.get("cpCharged"))
         if not already_charged:
@@ -1909,16 +1995,60 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     att_rel = "Catholic" if att_side == "Papacy" else prot_rel
     def_rel = prot_rel if att_side == "Papacy" else "Catholic"
 
-    att_pool = [d for d in debaters if d["religion"] == att_rel and not d["committed"] and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
-    want_comm = norm_key(args.target).startswith("comm")
-    def_pool = [d for d in debaters if d["religion"] == def_rel and (d["committed"] == want_comm) and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
+    r1_names = {norm_key(x) for x in (imp_pre.get("lastDebateRound1") or [])}
+    r2_pool_notes: List[str] = []
+
+    def _round2_pool(rel_name: str, role_lbl: str) -> List[dict]:
+        # Rule 18.5 Step 7: Round 2 always draws from uncommitted pool first;
+        # only if no uncommitted debaters remain in this zone, fall back to committed pool.
+        uncomm = [
+            d for d in debaters
+            if d["religion"] == rel_name and not d["committed"] and not d["excommunicated"] and norm_key(d["name"]) not in excluded
+        ]
+        if uncomm:
+            return uncomm
+        comm_all = [
+            d for d in debaters
+            if d["religion"] == rel_name and d["committed"] and not d["excommunicated"] and norm_key(d["name"]) not in excluded
+        ]
+        comm_new = [d for d in comm_all if norm_key(d["name"]) not in r1_names]
+        if comm_new:
+            r2_pool_notes.append(f"Round 2 {role_lbl} fell back to committed {rel_name} pool (no uncommitted left)")
+            return comm_new
+        if comm_all:
+            r2_pool_notes.append(f"Round 2 {role_lbl} fell back to sole committed {rel_name} debater")
+        return comm_all
+
+    if is_round2:
+        att_pool = _round2_pool(att_rel, "attacker")
+        def_pool = _round2_pool(def_rel, "defender")
+    else:
+        att_pool = [d for d in debaters if d["religion"] == att_rel and not d["committed"] and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
+        want_comm = norm_key(args.target).startswith("comm")
+        def_pool = [d for d in debaters if d["religion"] == def_rel and (d["committed"] == want_comm) and not d["excommunicated"] and norm_key(d["name"]) not in excluded]
 
     def pick_debater(pool: List[dict], explicit: Optional[str], role_lbl: str) -> dict:
+        need_rel = att_rel if role_lbl == "attacker" else def_rel
+        side_is_prot = (att_side == "Protestant") if role_lbl == "attacker" else (def_side == "Protestant")
         if explicit:
             ek = norm_key(explicit)
-            matches = [d for d in debaters if d["religion"] == (att_rel if role_lbl == "attacker" else def_rel) and norm_key(d["name"]) == ek]
+            matches = [d for d in debaters if d["religion"] == need_rel and norm_key(d["name"]) == ek]
+            # Rule 18.5 Step 7: Bullinger (Lutheran) may be inserted by Protestant in Round 2 of ANY language zone.
+            if not matches and ek == "bullinger" and side_is_prot:
+                b_matches = [d for d in debaters if norm_key(d["name"]) == "bullinger"]
+                if b_matches:
+                    b_deb = b_matches[0]
+                    if not is_round2 and not force:
+                        raise RuntimeError(
+                            "Rule 18.5: Bullinger can only be inserted outside the German zone in Round 2 (pass --round2)."
+                        )
+                    if b_deb.get("committed") and not force:
+                        raise RuntimeError(
+                            "Rule 18.5: Bullinger is already committed and cannot use his Round 2 insertion bonus."
+                        )
+                    matches = [b_deb]
             if not matches:
-                raise RuntimeError(f"Requested {role_lbl} '{explicit}' not found active in {att_rel if role_lbl == 'attacker' else def_rel} pool.")
+                raise RuntimeError(f"Requested {role_lbl} '{explicit}' not found active in {need_rel} pool.")
             return matches[0]
         if not pool:
             raise RuntimeError(f"No eligible {role_lbl} debaters available.")
@@ -1936,15 +2066,15 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         if not p.get("deck")
     )
 
-    notes: List[str] = []
+    notes: List[str] = list(r2_pool_notes)
     att_val = int(attacker["val"])
     def_val = int(defender["val"])
-    if mary_i_active and lang_zone == "English":
-        if att_side == "Papacy":
-            att_val *= 2
-        else:
-            def_val *= 2
-        notes.append("Mary I doubles Papal debater value in English zone (Rule 18.5)")
+    if mary_i_active and lang_zone == "English" and att_side == "Papacy":
+        att_val *= 2
+        notes.append("Mary I doubles Papal attacker debate value in English zone (Rule 18.5 Step 4)")
+    for deb in (attacker, defender):
+        if norm_key(deb["name"]) == "bullinger" and lang_zone != "German":
+            notes.append(f"Bullinger inserted into Round 2 of {lang_zone} debate (Rule 18.5 Step 7)")
 
     att_dice = att_val + 3
     def_dice = def_val + (1 if defender["committed"] else 2)
@@ -1997,9 +2127,10 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
             def _record_debate_draw(rt: dict) -> Tuple[dict, Optional[str]]:
                 w: Optional[str] = None
                 imp = rt.get("impulse")
-                if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != att_side):
+                if not isinstance(imp, dict) or (not is_cross_power_event_debate and imp.get("power") and imp.get("power") != att_side):
                     imp = default_impulse_ledger(att_side)
-                imp["power"] = att_side
+                if not is_cross_power_event_debate:
+                    imp["power"] = att_side
                 if eff_cp > 0:
                     prev_pd = imp.get("pendingDebate")
                     if not (isinstance(prev_pd, dict) and prev_pd.get("cpCharged") and prev_pd.get("attSide") == att_side):
@@ -2029,6 +2160,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
             defender,
             cp_cost=eff_cp,
             runtime=post_rt,
+            round2=is_round2,
         )
         if ctx.as_json:
             print(json.dumps({
@@ -2080,7 +2212,26 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                 {"pieceId": deb["id"], "command": "Commit", "actor": side_owner, "viewer": ctx.viewer},
             )
 
+    # Rule 18.5 Step 6: If Luther substituted via Here I Stand, also commit the replaced debater.
+    replaced_committed: Optional[str] = None
+    if lang_zone == "German" and pending_matches and isinstance(pending, dict):
+        replaced_name: Optional[str] = None
+        if def_side == "Protestant" and norm_key(defender["name"]) == "luther" and pending.get("defender") and norm_key(pending["defender"]) != "luther":
+            replaced_name = str(pending["defender"])
+        elif att_side == "Protestant" and norm_key(attacker["name"]) == "luther" and pending.get("attacker") and norm_key(pending["attacker"]) != "luther":
+            replaced_name = str(pending["attacker"])
+        if replaced_name:
+            rep_deb = next((d for d in debaters if norm_key(d["name"]) == norm_key(replaced_name)), None)
+            if rep_deb and not rep_deb["committed"]:
+                http_post_json(
+                    ctx.base_url,
+                    "/api/pieces/command",
+                    {"pieceId": rep_deb["id"], "command": "Commit", "actor": "Protestant", "viewer": ctx.viewer},
+                )
+                replaced_committed = rep_deb["name"]
+
     fate_applied = False
+    reformer_removed: Optional[str] = None
     winner = None
     loser_deb = None
     margin = abs(h_att - h_def)
@@ -2114,21 +2265,45 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                 {"pieceId": loser_deb["id"], "command": fate_cmd, "actor": winner, "viewer": ctx.viewer},
             )
             fate_applied = True
+            # Rule 18.5 Step 8: If Luther, Zwingli, Calvin, or Cranmer is burned, remove matching Reformer from Map.
+            reformer_keys = {norm_key(r) for r in REFORMER_NAMES}
+            if winner == "Papacy" and norm_key(loser_deb["name"]) in reformer_keys:
+                lk = norm_key(loser_deb["name"])
+                for mp in map_pieces:
+                    if mp.get("deck") or "DebateVal" in (mp.get("properties") or {}):
+                        continue
+                    if norm_key(str(mp.get("basicName") or mp.get("name") or "")) == lk:
+                        try:
+                            http_post_json(
+                                ctx.base_url,
+                                "/api/pieces/delete",
+                                {"pieceIds": [mp["id"]], "actor": winner, "viewer": ctx.viewer},
+                            )
+                            reformer_removed = loser_deb["name"]
+                        except Exception:
+                            pass
+                        break
 
-    emit_override_audit(ctx, "debate", override_reason, power=att_side)
+    debate_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=base_eff_cp)
+    emit_override_audit(ctx, "debate", debate_audit, power=att_side)
 
     cp_summary = ""
 
     def _finish_debate_rt(rt: dict) -> Tuple[dict, Optional[str]]:
         w: Optional[str] = None
         imp = rt.get("impulse")
-        if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != att_side):
+        if not isinstance(imp, dict) or (not is_cross_power_event_debate and imp.get("power") and imp.get("power") != att_side):
             imp = default_impulse_ledger(att_side)
-        imp["power"] = att_side
+        if not is_cross_power_event_debate:
+            imp["power"] = att_side
         prev_pd = imp.get("pendingDebate")
         if eff_cp > 0 and not (isinstance(prev_pd, dict) and prev_pd.get("cpCharged") and prev_pd.get("attSide") == att_side):
             imp, w = record_impulse_cp(rt, att_side, eff_cp)
         imp["pendingDebate"] = None
+        if h_att == h_def and not is_round2:
+            imp["lastDebateRound1"] = [attacker["name"], defender["name"]]
+        else:
+            imp["lastDebateRound1"] = []
         rt["impulse"] = imp
         return imp, w
 
@@ -2146,6 +2321,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         defender,
         cp_cost=eff_cp,
         runtime=post_rt,
+        round2=is_round2,
     )
 
     if ctx.as_json:
@@ -2164,6 +2340,8 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
             "flips": flips if winner else 0,
             "fatal": fatal,
             "fateApplied": fate_applied,
+            "replacedDebaterCommitted": replaced_committed,
+            "reformerRemoved": reformer_removed,
             "campeggioCheck": campeggio_check,
             "campeggioRoll": campeggio_roll,
             "campeggioIgnored": campeggio_ignored,
@@ -2176,6 +2354,8 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     print(f"=== {lbl}{cp_summary} ===")
     print(f"  {att_side:<10} {attacker['name']:<14} ({att_dice}d6): {d_att} -> {h_att} hit(s)")
     print(f"  {def_side:<10} {defender['name']:<14} ({def_dice}d6): {d_def} -> {h_def} hit(s)")
+    if replaced_committed:
+        print(f"  Replaced:  Committed {replaced_committed} (Here I Stand, Rule 18.5 Step 6)")
     if notes:
         print("  Notes:     " + " | ".join(notes))
 
@@ -2188,8 +2368,9 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         if campeggio_roll is not None:
             print(f"  Campeggio: 1d6=[{campeggio_roll}] (1-4) -> Papal loss stands.")
         fate = ("BURNED AT THE STAKE!" if winner == "Papacy" else "DISGRACED!") if fatal else f"survives ({margin} <= {loser_deb['val']})"
-        app_s = " [APPLIED in VASSAL]" if fate_applied else (" (pass `--apply` to burn/disgrace)" if fatal else "")
-        print(f"  Result:    {winner} WINS by {margin} -> flip {flips} space(s) in {lang_zone} zone! {loser_deb['name']} {fate}{app_s}")
+        app_s = " [APPLIED in VASSAL]" if fate_applied else (" (--no-apply skipped burn/disgrace)" if fatal else "")
+        ref_s = f" | Removed {reformer_removed} Reformer from Map (Rule 18.5 Step 8)" if reformer_removed else ""
+        print(f"  Result:    {winner} WINS by {margin} -> flip {flips} space(s) in {lang_zone} zone! {loser_deb['name']} {fate}{app_s}{ref_s}")
     print_validation_lines(val)
     return 0
 
@@ -2748,7 +2929,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_play.add_argument("card", help="Card title, unique substring, card #, or piece ID")
     p_play.add_argument("--as", dest="mode", default=None, choices=["cp", "event", "mandatory", "combat", "response", "discard"], help="How to play the card")
     p_play.add_argument("--give", default=None, help="Give card to another major power (e.g. --give France)")
-    p_play.add_argument("--dow", default=None, help="DOW target power for `#3 Six Wives of Henry VIII --as event` (places At War & seeds 5 CP)")
+    p_play.add_argument("--dow", default=None, help="DOW target power for `#3 Six Wives` (5 CP) or `#40 Machiavelli: The Prince` (2 CP) with `--as event`")
     p_play.add_argument("--react", action="store_true", help="Run zero-leak event reaction check (auto-setting mandatory/non-papal-home) BEFORE executing Play as Event")
     p_play.add_argument("--announce", default="", help="Silent [ACT] narration posted to VASSAL chat (forwarded to --react if set)")
     p_play.add_argument("--to", action="append", default=[], help="Explicit board/intervention target power(s) for --react (e.g. --to France)")
@@ -2798,7 +2979,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_flip.add_argument("--religion", default=None, help="Catholic or Protestant")
     p_flip.add_argument("--controller", "--control", dest="controller", default=None, help="New controller (handles both Key and non-Key spaces)")
     p_flip.add_argument("--unrest", default=None, help="clear/off or on")
-    p_flip.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger when clearing unrest or flipping control")
+    p_flip.add_argument("--free", action="store_true", help="Skip CP charge when clearing unrest (2 CP) or controlling unfortified space (1 CP); --religion is always 0 CP")
     p_flip.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force/--free)")
     p_flip.add_argument("--force", action="store_true", help="Override religion / fortified / phase / ownership guardrails (e.g. events or treaties)")
     p_flip.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected via HIS_ROLE)")
@@ -2895,7 +3076,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_tr.add_argument("change", help="Delta (+N, or -N / =N with --override/--force).")
     p_tr.add_argument("--debater-bonus", default=None, help="Commit eligible Scripture translation debater (Luther, Melanchthon, Tyndale, Coverdale, Olivetan) for +1 free space.")
     p_tr.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
-    p_tr.add_argument("--free", action="store_true", help="Do not debit impulse CP ledger.")
+    p_tr.add_argument("--free", action="store_true", help="Do not debit CP on CP tracks (stpeters-cp, translations); VP tracks (piracy, chateaux, stpeters-vp) are always 0 CP")
     p_tr.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force/--free).")
     p_tr.add_argument("--force", action="store_true", help="Override phase / ownership / -N / =N guardrails.")
     p_tr.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
@@ -2924,7 +3105,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_dbt.add_argument("--resolve", action="store_true", help="Stage 2: roll dice, auto-roll Campeggio, commit debaters, and burn/disgrace if fatal (default when --draw omitted)")
     p_dbt.add_argument("--apply", action="store_true", help="(Default on --resolve; retained for compatibility)")
     p_dbt.add_argument("--no-apply", action="store_true", help="Skip auto burn/disgrace on fatal margin")
-    p_dbt.add_argument("--free", action="store_true", help="Do not charge 3 CP to attacker's impulse ledger")
+    p_dbt.add_argument("--free", action="store_true", help="Do not charge 3 CP to attacker's impulse ledger (Round 2 and Leipzig/Papal Bull/Thomas More/Inquisition event debates are already 0 CP)")
     p_dbt.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force/--free)")
     p_dbt.add_argument("--force", action="store_true", help="Override debater-selection / phase / turn-order / pause guardrails")
     p_dbt.add_argument("--round2", action="store_true", help="Round 2 tiebreaker debate (skip 3 CP charge)")

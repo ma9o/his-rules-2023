@@ -28,11 +28,11 @@ _REFO_DEBATER_RULES: Dict[str, dict] = {
     "canisius": {"camp": "Catholic", "dice": 1, "extraAttempts": 0, "anchorSpace": "Regensburg", "maxSteps": 2},
     "faber": {"camp": "Catholic", "dice": 2, "extraAttempts": 0, "electorateOnly": True},
     "contarini": {"camp": "Catholic", "dice": 1, "extraAttempts": 0, "anchorLeader": "Charles V", "maxSteps": 2},
-    "caraffa": {"camp": "Catholic", "dice": 0, "extraAttempts": 1},
+    "caraffa": {"camp": "Catholic", "dice": 0, "extraAttempts": 1, "targetZone": "All"},
     "cajetan": {"camp": "Catholic", "dice": 0, "extraAttempts": 1},
     "tetzel": {"camp": "Catholic", "dice": 0, "extraAttempts": 0, "stPetersCp": True},
     # Protestant Reformation
-    "zwingli": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Zurich", "maxSteps": 2},
+    "zwingli": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Zürich", "maxSteps": 2},
     "bucer": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Strasburg", "maxSteps": 2},
     "oekolampadius": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Basel", "maxSteps": 2},
     "cop": {"camp": "Protestant", "dice": 1, "extraAttempts": 0, "anchorSpace": "Paris", "maxSteps": 2},
@@ -46,21 +46,34 @@ _REFO_DEBATER_RULES: Dict[str, dict] = {
 }
 
 
+def _resolve_decoded_space(decoded: Dict[str, dict], name: str) -> Optional[str]:
+    """Resolve `name` against `decoded` keys exact-first, then accent/case-insensitive via `norm_key`."""
+    if name in decoded:
+        return name
+    nk = norm_key(name)
+    for k in decoded:
+        if norm_key(k) == nk:
+            return k
+    return None
+
+
 def _land_step_distance(decoded: Dict[str, dict], src: str, dst: str, max_steps: int = 2) -> Optional[int]:
     """Shortest land hop distance (roads or passes) between two spaces up to `max_steps`."""
-    if src == dst:
-        return 0
-    if src not in decoded or dst not in decoded:
+    src_k = _resolve_decoded_space(decoded, src)
+    dst_k = _resolve_decoded_space(decoded, dst)
+    if src_k is None or dst_k is None:
         return None
-    q: deque = deque([(src, 0)])
-    seen: Set[str] = {src}
+    if src_k == dst_k:
+        return 0
+    q: deque = deque([(src_k, 0)])
+    seen: Set[str] = {src_k}
     while q:
         cur, dist = q.popleft()
         if dist >= max_steps:
             continue
         sp = decoded[cur]
         for nxt in list(sp.get("roads") or []) + list(sp.get("passes") or []):
-            if nxt == dst:
+            if nxt == dst_k:
                 return dist + 1
             if nxt in decoded and nxt not in seen:
                 seen.add(nxt)
@@ -74,6 +87,8 @@ def evaluate_refo_debater_bonus(
     is_counter: bool,
     decoded: Dict[str, dict],
     active_debaters: List[dict],
+    *,
+    allow_committed: bool = False,
 ) -> dict:
     """
     Validate and compute Rule 18.2 debater bonus for a Reformation (`is_counter=False`)
@@ -122,7 +137,7 @@ def evaluate_refo_debater_bonus(
             "debater": None,
             "notes": [],
         }
-    if match.get("committed"):
+    if match.get("committed") and not allow_committed:
         return {
             "ok": False,
             "error": f"Rule 18.2: Debater '{match['name']}' is already committed and cannot provide a bonus this turn.",
@@ -214,6 +229,7 @@ def evaluate_refo_debater_bonus(
         "error": None,
         "dice": int(rule.get("dice", 0)),
         "extraAttempts": int(rule.get("extraAttempts", 0)),
+        "targetZone": rule.get("targetZone"),
         "stPetersCp": bool(rule.get("stPetersCp", False)),
         "unrestOnFail": bool(rule.get("unrestOnFail", False)),
         "debater": match,
@@ -259,6 +275,9 @@ def analyze_refo_space(
     scot_eng_ally: bool,
     printing_press: bool,
     tzone: Optional[str] = None,
+    *,
+    augsburg_confession: bool = False,
+    att_die_mod: int = 0,
 ) -> dict:
     target = decoded[sp_name]
     wanted_current = "Protestant" if is_counter else "Catholic"
@@ -369,6 +388,17 @@ def analyze_refo_space(
         else:
             in_zone = norm_key(target["language"]) == norm_key(tzone)
 
+    eff_att_die_mod = 0
+    cath_bonus_notes: List[str] = []
+    if is_counter:
+        if augsburg_confession:
+            eff_att_die_mod -= 1
+            cath_bonus_notes.append("-1 per Papal die (Augsburg Confession active)")
+    else:
+        if att_die_mod and in_zone is True:
+            eff_att_die_mod += int(att_die_mod)
+            bonus_notes.append(f"{att_die_mod:+d} per Protestant die (Full Bible / Calvin's Institutes in target zone)")
+
     pope_wins_ties = any(p in papal_ruler.lower() for p in ("paul", "julius"))
     attacker_wins_ties = False
     if not is_counter:
@@ -380,15 +410,17 @@ def analyze_refo_space(
         else:
             tie_str = f"If targeting {target['language'] or '(none)'}: Protestant wins ties + 6 auto-succeeds; otherwise Papacy wins ties"
     else:
+        aug_s = "; -1 per Papal die (Augsburg Confession -> max modified 5, no auto-6)" if augsburg_confession else ""
         if in_zone is True and pope_wins_ties:
             attacker_wins_ties = True
-            tie_str = f"Papacy wins ties ({papal_ruler} + in target zone); 6 = auto-success"
+            auto_s = "" if augsburg_confession else "; 6 = auto-success"
+            tie_str = f"Papacy wins ties ({papal_ruler} + in target zone){auto_s}{aug_s}"
         elif in_zone is False:
-            tie_str = "Protestant wins ties (outside target zone)"
+            tie_str = f"Protestant wins ties (outside target zone){aug_s}"
         elif not pope_wins_ties:
-            tie_str = f"Protestant wins ties (Papal ruler is {papal_ruler}; needs Paul III or Julius III)"
+            tie_str = f"Protestant wins ties (Papal ruler is {papal_ruler}; needs Paul III or Julius III){aug_s}"
         else:
-            tie_str = f"Papacy wins ties if targeting {target['language'] or '(none)'} ({papal_ruler}); otherwise Protestant wins ties"
+            tie_str = f"Papacy wins ties if targeting {target['language'] or '(none)'} ({papal_ruler}); otherwise Protestant wins ties{aug_s}"
 
     return {
         "space": sp_name,
@@ -405,20 +437,28 @@ def analyze_refo_space(
         "englishRuler": english_ruler,
         "papalRuler": papal_ruler,
         "printingPress": printing_press,
+        "augsburgConfession": augsburg_confession,
+        "inTargetZone": in_zone,
+        "attDieMod": eff_att_die_mod,
         "protestantBaseDice": prot_base,
         "protestantBonusDice": prot_bonus,
         "protestantTotalDice": prot_base + prot_bonus,
         "protestantSources": prot_sources + bonus_notes,
         "catholicDice": cath_base,
-        "catholicSources": cath_sources,
+        "catholicSources": cath_sources + cath_bonus_notes,
         "attackerWinsTies": attacker_wins_ties,
         "tieRule": tie_str,
         "ignoredAdjacent": ignored_notes,
     }
 
 
-def exact_refo_win_prob(att_dice: int, def_dice: int, att_wins_ties: bool) -> float:
-    """Exact probability that max(att_dice d6) beats (or ties if att_wins_ties) max(def_dice d6)."""
+def exact_refo_win_prob(
+    att_dice: int,
+    def_dice: int,
+    att_wins_ties: bool,
+    att_die_mod: int = 0,
+) -> float:
+    """Exact probability that max(att_dice d6) + att_die_mod beats (or ties if att_wins_ties) max(def_dice d6)."""
     def cdf(n: int, k: int) -> float:
         if k <= 0:
             return 0.0
@@ -429,10 +469,8 @@ def exact_refo_win_prob(att_dice: int, def_dice: int, att_wins_ties: bool) -> fl
     prob = 0.0
     for a in range(1, 7):
         pa = cdf(att_dice, a) - cdf(att_dice, a - 1)
-        if att_wins_ties and a == 6:
-            prob += pa
-            continue
-        win_d_max = a if att_wins_ties else a - 1
+        mod_a = a + int(att_die_mod)
+        win_d_max = mod_a if att_wins_ties else (mod_a - 1)
         prob += pa * cdf(def_dice, win_d_max)
     return prob
 
@@ -536,9 +574,10 @@ def extract_active_debaters(
             rel = str(props.get("Religion") or "Other")
             meta = bonus_idx.get(norm_key(dname)) or {}
             loc_low = loc.lower()
-            if "burn" in loc_low:
+            zn_low = str(p.get("zone") or "").lower()
+            if "burn" in loc_low or "burn" in zn_low or (map_name == "Power Cards" and "papacy" in zn_low and "bonus" in zn_low):
                 status = "burned"
-            elif "disgrac" in loc_low:
+            elif "disgrac" in loc_low or "disgrac" in zn_low or (map_name == "Power Cards" and "protestant" in zn_low and "bonus" in zn_low):
                 status = "disgraced"
             elif is_excomm:
                 status = "excommunicated"

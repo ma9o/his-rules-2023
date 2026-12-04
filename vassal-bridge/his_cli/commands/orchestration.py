@@ -122,7 +122,7 @@ PANE_BORDER_FORMAT = (
 
 TURN_MEMORY_GUIDE = "vassal-bridge/guides/turn-memory.md"
 STRATEGY_GUIDE = "vassal-bridge/guides/strategy.md"
-DEFAULT_DIPLOMACY_MINUTES = 5.0
+DEFAULT_DIPLOMACY_MINUTES = 10.0
 DEFAULT_POLL_TIMEOUT_SEC = 600.0
 ENTER_DELAY_HELP = (
     "Seconds between literal text input and Enter in tmux "
@@ -147,6 +147,7 @@ REACT_TRIGGERS: Tuple[str, ...] = (
     "event",
     "papal_bull_cranmer",
     "debate_german",
+    "debate_round2",
     "halleys_comet",
 )
 
@@ -863,6 +864,13 @@ def reset_panes(
             failed_roles.add(role)
 
     if clear_deliveries:
+        if not dry_run:
+            # Cancel any in-flight turn in agy/claude panes before sending /exit or /clear.
+            for _role, target, msg in clear_deliveries:
+                if msg == "/exit":
+                    run_tmux("send-keys", "-t", target, "Escape")
+            if any(msg == "/exit" for _r, _t, msg in clear_deliveries):
+                time.sleep(0.5)
         errs = deliver_tmux(clear_deliveries, enter_delay_sec=enter_delay, dry_run=dry_run)
         for e in errs:
             print(f"WARN: {e}", file=sys.stderr)
@@ -990,6 +998,8 @@ def reset_panes(
 
 _EXPLICIT_REACT_TAILS: Dict[str, str] = {
     "debate_german": 'or `./his respond --card "Here I Stand"`.',
+    "debate_round2": 'or declare Round 2 debater insertion (e.g. Bullinger) via `./his respond "..."`.',
+    "board_check": 'or reply via `./his respond "..."`.',
     "event": 'or `"[RESPONSE] ..."`.',
     "papal_bull_cranmer": 'or `"[RESPONSE] ..."`.',
     "halleys_comet": 'or `"[RESPONSE] ..."`.',
@@ -1072,8 +1082,13 @@ def check_reactions(
 
     norm_trigger = (trigger or "").strip().lower()
     if not norm_trigger:
-        print(f"ERROR: Provide --trigger <{'|'.join(REACT_TRIGGERS)}>.", file=sys.stderr)
-        return 2, "error"
+        if board_only:
+            norm_trigger = "board_check"
+        else:
+            print(f"ERROR: Provide --trigger <{'|'.join(REACT_TRIGGERS)}> (or pass --board-only for direct board decisions).", file=sys.stderr)
+            return 2, "error"
+    if norm_trigger in ("debate_round2", "board_check"):
+        board_only = True
 
     panes = normalize_panes(session)
     human_power = normalize_role(session.get("humanPower"))
@@ -1115,6 +1130,7 @@ def check_reactions(
     has_haps_reg3: Optional[bool] = None
     live_map_checked = False
     eff_leader = bool(leader)
+    high_stakes_move = False
 
     if (dest or route_tokens) and not no_auto_targets:
         try:
@@ -1172,8 +1188,23 @@ def check_reactions(
                 if legs:
                     mercs_any = False
                     haps3_any = False
+                    spaces_meta = (map_json or {}).get("spaces") or {}
+                    decoded_legs, _ = decode_spaces(live_map, map_json)
+                    allies_legs = DiplomacyState.from_map(live_map).allies_of(from_role)
                     for leg_orig, leg_dest, tag_leg in legs:
                         info = compute_move_reactors(live_map, map_json, from_role, leg_dest, origin=leg_orig)
+                        sp_meta = spaces_meta.get(leg_dest) or {}
+                        dest_ctrl = (decoded_legs.get(leg_dest) or {}).get("controller")
+                        is_non_friendly_dest = bool(dest_ctrl and dest_ctrl != from_role and dest_ctrl not in allies_legs)
+                        if (
+                            info.get("defenders")
+                            or info.get("emptyEnemyFortController")
+                            or (
+                                is_non_friendly_dest
+                                and (sp_meta.get("key") or sp_meta.get("capital") or sp_meta.get("electorate"))
+                            )
+                        ):
+                            high_stakes_move = True
                         for p in info.get("allTargetPowers") or []:
                             if p != from_role and p not in explicit_targets:
                                 explicit_targets.append(p)
@@ -1248,7 +1279,13 @@ def check_reactions(
     if exclude_cards_by_side:
         gate_payload["excludeCardsBySide"] = exclude_cards_by_side
 
-    impulse_passers = set(runtime.get("impulsePassers") or []) if norm_trigger in IMPULSE_OPT_OUT_TRIGGERS else set()
+    # Never let `pass-impulse` silence Response holders on high-stakes moves
+    # (entering an enemy-occupied space, enemy fort, key, capital, or electorate).
+    impulse_passers = (
+        set(runtime.get("impulsePassers") or [])
+        if (norm_trigger in IMPULSE_OPT_OUT_TRIGGERS and not high_stakes_move)
+        else set()
+    )
 
     secret_targets: List[str] = []
     if not board_only:
@@ -1438,6 +1475,7 @@ def cmd_tag(args: argparse.Namespace, ctx: CliContext) -> int:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+
     print(f"Applied color-coded tmux pane banners for {len(panes)} role(s): {', '.join(panes.keys())}")
     return 0
 
@@ -1807,6 +1845,7 @@ def cmd_poll(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
+
     lbl = f" '{barrier['label']}'" if barrier["label"] else ""
     mode = "interrupt-on-action" if barrier["interruptOnAction"] else "wait-all"
     print(f"Poll{lbl} opened ({mode}) for {', '.join(recipients)} — GM will wake once replies complete.")
@@ -1882,6 +1921,7 @@ def _cue_turn_file_update(args: argparse.Namespace, ctx: CliContext, *, mode: st
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+
 
     if mode == "memory":
         print(f"Cued {', '.join(recipients)} to save turn-{args.turn}.md under {mem_dir} (poll active; GM wakes once all confirm).")
@@ -2540,21 +2580,13 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
                 print(status_msg)
             return 0
 
-    # 2. Enforce secret diplomacy rule
+    # 2. Enforce timed Negotiation Segment timer; outside Phase 3 Diplomacy, allow private
+    # roundtable whispers (`[WHISPER]`) via `./his send` (informal/non-binding only).
     runtime = load_runtime(path, session)
     diplomacy_open = bool(runtime.get("diplomacyOpen", False))
     is_power_to_power = (from_role != "GM") and any(r != "GM" for r in recipient_roles)
     rem_sec = diplomacy_remaining_seconds(runtime) if diplomacy_open else None
-    if is_power_to_power and not diplomacy_open:
-        print(
-            "BLOCKED: Secret tmux diplomacy is CLOSED (diplomacyOpen=false). "
-            "All Power-to-Power communication outside the Negotiation Segment must go through "
-            "public VASSAL chat (`./his chat \"...\"`), except replies to an active `./his react` window. "
-            "Only GM <-> Power messages are allowed right now.",
-            file=sys.stderr,
-        )
-        return 3
-    if is_power_to_power and rem_sec is not None and rem_sec <= 0:
+    if is_power_to_power and diplomacy_open and rem_sec is not None and rem_sec <= 0:
         cap_str = (
             format_duration(float(runtime["diplomacyDurationSec"]))
             if runtime.get("diplomacyDurationSec")
@@ -2567,11 +2599,14 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         return 3
 
-    diplo_tag = (
-        f"SECRET DIPLO ({format_duration(rem_sec)} left)"
-        if (rem_sec is not None and rem_sec > 0)
-        else "SECRET DIPLO"
-    )
+    if diplomacy_open:
+        diplo_tag = (
+            f"SECRET DIPLO ({format_duration(rem_sec)} left)"
+            if (rem_sec is not None and rem_sec > 0)
+            else "SECRET DIPLO"
+        )
+    else:
+        diplo_tag = "WHISPER"
 
     is_gm_single_ai = (
         from_role == "GM"
@@ -2586,13 +2621,29 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         is_explicit_resume = any(
             k in mlow for k in ("finish your impulse", "resume your impulse", "continue your impulse")
         )
-        if not is_explicit_resume and any(
-            k in mlow for k in ("your impulse", "your spring deployment", "your declarations of war", "action phase")
+        is_dow_cue = (
+            "your declarations of war" in mlow
+            or "your turn in dow" in mlow
+            or "your turn in 9.6" in mlow
+            or (
+                ("declarations of war" in mlow or "segment 9.6" in mlow or "9.6 dow" in mlow)
+                and ("your turn" in mlow or "hand off via" in mlow or "--phase dow" in mlow)
+            )
+        )
+        is_spring_cue = (
+            "your spring deployment" in mlow
+            or "your turn in spring" in mlow
+            or ("spring deployment" in mlow and ("your turn" in mlow or "hand off via" in mlow or "--phase spring" in mlow))
+        )
+        if not is_explicit_resume and (
+            is_dow_cue
+            or is_spring_cue
+            or any(k in mlow for k in ("your impulse", "action phase"))
         ):
             gm_cue_phase = (
                 "spring"
-                if "spring deployment" in mlow
-                else ("dow" if "war segment" in mlow or "declarations of war" in mlow else "action")
+                if is_spring_cue
+                else ("dow" if (is_dow_cue or "war segment" in mlow) else "action")
             )
         elif is_explicit_resume or any(
             k in mlow
@@ -2652,12 +2703,32 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         enter_delay_sec=enter_delay,
         dry_run=args.dry_run,
         session_path=path,
-        guard_ai_input=diplomacy_open,
+        guard_ai_input=(diplomacy_open or is_power_to_power),
     )
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+
+    # Public roundtable visibility for off-phase whispers: everyone sees WHO whispered to WHOM
+    # (via silent [INFO] VASSAL chat visible to Human + AI sitreps, without waking idle panes),
+    # while the whisper contents stay private.
+    if is_power_to_power and not diplomacy_open and not args.dry_run:
+        whisper_targets = [r for r in recipient_roles if r != "GM"]
+        if whisper_targets:
+            try:
+                http_request_status(
+                    "POST",
+                    ctx.base_url,
+                    "/api/chat",
+                    payload={
+                        "actor": "GM",
+                        "message": f"[INFO] {from_role} leans over and whispers privately to {', '.join(whisper_targets)}.",
+                    },
+                )
+            except Exception:
+                pass
+
 
     # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger)
     if (
@@ -2796,7 +2867,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_diplo = add_sub("diplomacy", help="[GM] open/close secret Diplomacy, or [Power] mark `done` for early close.")
     p_diplo.add_argument("state", choices=["open", "close", "done"], help="open, close (GM), or done (Power AI)")
     p_diplo.add_argument("--from", dest="sender", default=None, help="Power reporting `done` (auto-detected via HIS_ROLE)")
-    p_diplo.add_argument("--minutes", type=float, default=DEFAULT_DIPLOMACY_MINUTES, help="Hard time limit in minutes (default: 5; 0 = untimed)")
+    p_diplo.add_argument("--minutes", type=float, default=DEFAULT_DIPLOMACY_MINUTES, help="Hard time limit in minutes (default: 10; 0 = untimed)")
     p_diplo.add_argument("--seconds", type=float, default=None, help="Override hard time limit in seconds")
     p_diplo.add_argument("--no-checkpoint", action="store_true", help="Skip rolling auto-checkpoint on `diplomacy close`")
     p_diplo.set_defaults(func=cmd_diplomacy)

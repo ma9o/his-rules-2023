@@ -36,6 +36,7 @@ from .data import (
 )
 from .diplomacy import DiplomacyState, formation_command_cap, get_leader_rating
 from .units import (
+    _consolidate_map_counters_for_change,
     _flip_cmd_for_kind,
     _pool_power_land_counters,
     _solve_exact_subset,
@@ -726,11 +727,15 @@ def _select_counters_or_split(
     want_count: int,
     origin_region: str,
     actor: str,
+    *,
+    decoded_map: Optional[Dict[str, dict]] = None,
+    origin_space: Optional[str] = None,
 ) -> Tuple[List[str], List[dict], List[str]]:
     """
     Pick existing counters of `(power, kind)` in `origin` summing to `want_count`.
     If no exact subset exists (e.g. a 6-regular counter when marching 4 and leaving 2),
-    generate making-change actions via `pool_pieces` so `want_count` can be moved cleanly!
+    generate making-change actions via `pool_pieces` (and if needed, consolidating small
+    counters from other spaces on `decoded_map`) so `want_count` can be moved cleanly!
     Returns (piece_ids_to_move, pre_move_actions, notes).
     """
     matching = [u for u in origin_pieces if u["owner"] == power and normalize_unit_kind(u["kind"]) == kind]
@@ -747,24 +752,53 @@ def _select_counters_or_split(
 
     leave_count = total_avail - want_count
     pool_counters = _pool_power_land_counters(pool_pieces, power)
-    combined = [{"id": u["id"], "count": u["count"], "fromPool": False, "cmds": []} for u in matching] + [
-        {"id": c["id"], "count": c["count"], "fromPool": True, "cmds": c.get("cmds") or []} for c in pool_counters
-    ]
 
-    move_pick = _solve_exact_subset(combined, want_count)
-    if move_pick is None:
-        raise ValueError(f"Cannot form exact {want_count} {power} {kind} even with force pool making-change.")
-    used_ids = {x["id"] for x in move_pick}
-    rem_pool = [c for c in combined if c["id"] not in used_ids]
-    leave_pick = _solve_exact_subset(rem_pool, leave_count) if leave_count > 0 else []
-    if leave_pick is None:
+    def _try_split_with_pool(cur_pool: List[dict]) -> Optional[Tuple[List[dict], List[dict]]]:
+        comb = [{"id": u["id"], "count": u["count"], "fromPool": False, "cmds": []} for u in matching] + [
+            {"id": c["id"], "count": c["count"], "fromPool": True, "cmds": c.get("cmds") or []} for c in cur_pool
+        ]
+        mp = _solve_exact_subset(comb, want_count)
+        if mp is None:
+            return None
+        used = {x["id"] for x in mp}
+        rem = [c for c in comb if c["id"] not in used]
+        lp = _solve_exact_subset(rem, leave_count) if leave_count > 0 else []
+        if lp is None:
+            return None
+        return mp, lp
+
+    change_pre_actions: List[dict] = []
+    change_notes: List[str] = []
+    split_sol = _try_split_with_pool(pool_counters)
+    if split_sol is None and decoded_map:
+        sol, c_acts, c_notes, _c_ids = _consolidate_map_counters_for_change(
+            decoded_map,
+            pool_counters,
+            power,
+            exclude_space=origin_space or origin_region,
+            exclude_kind=kind,
+            actor=actor,
+            try_solve=_try_split_with_pool,
+        )
+        if sol is not None:
+            split_sol = sol
+            change_pre_actions = c_acts
+            change_notes = c_notes
+
+    if split_sol is None:
+        comb_chk = [{"id": u["id"], "count": u["count"], "fromPool": False} for u in matching] + [
+            {"id": c["id"], "count": c["count"], "fromPool": True} for c in pool_counters
+        ]
+        if _solve_exact_subset(comb_chk, want_count) is None:
+            raise ValueError(f"Cannot form exact {want_count} {power} {kind} even with force pool making-change.")
         raise ValueError(
             f"Cannot split {total_avail} {power} {kind} into {want_count} moving + {leave_count} garrison with current pool counters."
         )
 
+    move_pick, leave_pick = split_sol
     keep_on_map_ids = {x["id"] for x in move_pick} | {x["id"] for x in leave_pick}
-    pre_actions: List[dict] = []
-    notes: List[str] = []
+    pre_actions: List[dict] = list(change_pre_actions)
+    notes: List[str] = list(change_notes)
 
     for u in matching:
         if u["id"] not in keep_on_map_ids:
@@ -863,9 +897,11 @@ def _naval_route_issue(
 
 
 def _has_med_only_naval(chosen_ships: List[dict], leader_names: List[str]) -> bool:
-    return any(s.get("owner") in ("Genoa", "Venice") for s in chosen_ships) or any(
-        norm_key(n) in ("andrea doria", "doria") for n in leader_names
-    )
+    return any(
+        s.get("owner") in ("Genoa", "Venice")
+        or any(k in str(s.get("name") or "").lower() for k in ("genoese", "venetian"))
+        for s in chosen_ships
+    ) or any(norm_key(n) in ("andrea doria", "doria") for n in leader_names)
 
 
 def _select_leaders(
@@ -910,6 +946,7 @@ def _select_land_formation(
     naval_kind_error: Optional[Callable[[str], str]] = None,
     missing_spec_error: Optional[str] = None,
     leader_label: str = "Leader",
+    decoded_map: Optional[Dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     """Select land unit counters (with automatic pool splitting) and leaders from `src_sp`."""
     eff_actor = actor or power
@@ -936,7 +973,10 @@ def _select_land_formation(
         for kind, cnt in parse_unit_spec(unit_spec).items():
             if kind not in LAND_UNIT_KINDS:
                 raise ValueError(naval_kind_error(kind) if naval_kind_error else f"Cannot move naval unit kind '{kind}' on land.")
-            ids, pre, snotes = _select_counters_or_split(own_units, pool_pieces, power, kind, cnt, src_sp["vassalRegion"], eff_actor)
+            ids, pre, snotes = _select_counters_or_split(
+                own_units, pool_pieces, power, kind, cnt, src_sp["vassalRegion"], eff_actor,
+                decoded_map=decoded_map, origin_space=src_sp["name"],
+            )
             move_ids.extend(ids)
             pre_actions.extend(pre)
             split_notes.extend(snotes)
@@ -985,6 +1025,7 @@ def _select_naval_formation(
     """Gather and select naval ships (`unit_spec`, `count`/`unit_type`, or all) and naval leaders."""
     err_loc = loc_label or loc_name
     avail_ships, avail_leaders = _gather_naval_location(decoded, sea_pieces, loc_name, is_sea, owner_set)
+    avail_ships.sort(key=lambda s: (0 if s.get("owner") == power else 1, s.get("id") or ""))
     chosen_leaders = _select_leaders(
         avail_leaders, power, err_loc,
         leader_names=leader_names,
@@ -1101,7 +1142,7 @@ def plan_march(
 
     form = _select_land_formation(
         src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
-        move_all=move_all, actor=eff_actor,
+        move_all=move_all, actor=eff_actor, decoded_map=decoded,
         naval_kind_error=lambda k: f"Cannot march naval unit kind '{k}'; use `./his sail`.",
         missing_spec_error="Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.",
     )
@@ -1306,7 +1347,7 @@ def plan_march_route(
     src_sp, dst_sp = decoded[src], decoded[dst]
     form = _select_land_formation(
         src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
-        move_all=move_all, actor=eff_actor,
+        move_all=move_all, actor=eff_actor, decoded_map=decoded,
         naval_kind_error=lambda k: f"Cannot march naval unit kind '{k}'; use `./his sail`.",
         missing_spec_error="Specify `--all`, `--units <e.g. 4reg,2merc>`, and/or `--leaders <Name>`.",
     )
@@ -1495,7 +1536,7 @@ def plan_transport(
 
     form = _select_land_formation(
         src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
-        move_all=move_all, actor=eff_actor,
+        move_all=move_all, actor=eff_actor, decoded_map=decoded,
         naval_kind_error=lambda k: f"Cannot transport naval unit kind '{k}'; use `./his sail`.",
         missing_spec_error="Specify `--all`, `--units <e.g. 4reg,1cav>`, and/or `--leaders <Name>`.",
     )
@@ -1673,10 +1714,13 @@ def plan_sail(
     unit_type: Optional[str] = None,
     leader_names: Optional[List[str]] = None,
     move_all: bool = False,
+    winter: bool = False,
     actor: Optional[str] = None,
 ) -> dict:
     """
-    Validate and plan a 1-step naval move (Port <-> Sea Zone or Sea Zone <-> Adjacent Sea Zone).
+    Validate and plan a 1-step naval move (Port <-> Sea Zone or Sea Zone <-> Adjacent Sea Zone),
+    or Rule 19.3 Winter naval return (`winter=True`, Sea Zone -> friendly port).
+    Automatically includes allied minor-power squadrons (and loaned squadrons via `infer_piece_owner`).
     Catches HIS non-adjacent sea pairs (Ionian<->Tyrrhenian, Barbary Coast<->Atlantic, Black Sea<->Aegean).
     """
     canon_p, eff_actor, decoded, sea_pieces, diplo, _, src_sp, src_sea, dst_sp, dst_sea = _resolve_move_endpoints(
@@ -1690,8 +1734,9 @@ def plan_sail(
 
     src_canon = src_sp or src_sea
     assert src_canon is not None
+    owner_set = {canon_p} | {mp for mp in MINOR_POWERS if diplo.major_controller(mp) == canon_p}
     form = _select_naval_formation(
-        decoded, sea_pieces, canon_p, src_canon, bool(src_sea), {canon_p},
+        decoded, sea_pieces, canon_p, src_canon, bool(src_sea), owner_set,
         unit_spec=unit_spec, count=count, unit_type=unit_type, leader_names=leader_names, move_all=move_all,
         default_all_leaders=False, ships_when_leaders_only=False, loc_label=origin,
     )
@@ -1703,6 +1748,10 @@ def plan_sail(
     warnings: List[str] = []
     if canon_p == "Protestant":
         msg = "Rule 11.1: Protestant cannot take Naval Move actions."
+        violations.append(msg)
+        warnings.append(msg)
+    if winter and not dst_sp:
+        msg = f"Rule 19.3: Winter naval return must end in a friendly port (not sea zone {dst_sea})."
         violations.append(msg)
         warnings.append(msg)
     if dst_sea == "Atlantic Ocean" and _has_med_only_naval(chosen_ships, form["leaders"]):
@@ -1717,12 +1766,14 @@ def plan_sail(
             warnings.append(msg)
 
     target_spec = _naval_target_spec(decoded, map_json, dst_sp, dst_sea)
+    mode_lbl = "Winter naval return" if winter else "naval unit(s)"
     val = make_validation(
         violations=violations,
         warnings=[w for w in warnings if w not in violations],
-        notes=[f"{len(chosen_ships)} naval unit(s) {src_canon} -> {dst_sp or dst_sea}"] if not violations else [],
+        notes=[f"{len(chosen_ships)} {mode_lbl} {src_canon} -> {dst_sp or dst_sea}"] if not violations else [],
     )
     return {
+        "mode": "winter" if winter else "action",
         "power": canon_p,
         "origin": src_canon,
         "dest": dst_sp or dst_sea,
@@ -1765,7 +1816,7 @@ def plan_deploy(
     src_sp, dst_sp = decoded[src], decoded[dst]
     form = _select_land_formation(
         src_sp, pool_pieces, canon_p, src_name=src, unit_spec=unit_spec, leader_names=leader_names,
-        move_all=move_all, actor=eff_actor,
+        move_all=move_all, actor=eff_actor, decoded_map=decoded,
         naval_kind_error=lambda k: f"Cannot land-deploy naval unit kind '{k}'; use `./his sail`.",
         missing_spec_error="Specify `--all`, `--units <e.g. 2reg,3cav>`, and/or `--leaders <Name>`.",
     )
@@ -2093,7 +2144,7 @@ def plan_intercept_or_avoid(
 
     form = _select_land_formation(
         src_obj, pool_pieces, canon_p, src_name=src_sp, unit_spec=unit_spec, leader_names=leader_names,
-        move_all=move_all, actor=eff_actor, default_all=True, army_leaders_only=True,
+        move_all=move_all, actor=eff_actor, default_all=True, army_leaders_only=True, decoded_map=decoded,
         naval_kind_error=lambda k: f"Cannot {mode} with naval unit kind '{k}'.", leader_label="Army leader",
     )
     moving_counts, moving_total, leader_name_list, cap = (
@@ -2272,7 +2323,7 @@ def plan_retreat(
 
     form = _select_land_formation(
         src_obj, pool_pieces, canon_p, src_name=src_sp, unit_spec=unit_spec, leader_names=leader_names,
-        move_all=move_all, actor=eff_actor, default_all=True, army_leaders_only=True,
+        move_all=move_all, actor=eff_actor, default_all=True, army_leaders_only=True, decoded_map=decoded,
         naval_kind_error=lambda k: f"Cannot land-retreat naval unit kind '{k}'.", leader_label="Army leader",
     )
     moving_counts, moving_total, leader_name_list = form["movingCounts"], form["movingTotal"], form["leaders"]

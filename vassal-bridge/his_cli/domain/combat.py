@@ -492,6 +492,7 @@ def compute_piracy_info(
                 anti_sources.append(f"+{mult} {disp} in {s_name}")
 
     port_controllers: Set[str] = set()
+    target_ports: List[str] = []
     for p_name in ports:
         psp = decoded.get(p_name)
         if not psp:
@@ -499,6 +500,8 @@ def compute_piracy_info(
         maj_ctrl = diplo.major_controller(psp["controller"])
         if maj_ctrl in MAJOR_POWERS and maj_ctrl != "Ottoman":
             port_controllers.add(maj_ctrl)
+        if target_canon and maj_ctrl == target_canon:
+            target_ports.append(p_name)
         for nu in psp["navalUnits"]:
             if not is_squadron_piece(nu):
                 continue
@@ -508,8 +511,9 @@ def compute_piracy_info(
             if not target_canon or maj == target_canon or nu["owner"] in ottoman_enemies:
                 anti_dice += 1
                 anti_sources.append(f"+1 {nu['label']} in port {p_name}")
-        if space_has_fortress(psp):
-            if not target_canon or maj_ctrl == target_canon or maj_ctrl in ottoman_enemies:
+        if space_has_fortress(psp) and not psp.get("unrest") and not psp.get("besieged"):
+            is_knights = str(psp.get("controller") or "").lower().startswith("knight")
+            if not target_canon or maj_ctrl == target_canon or maj_ctrl in ottoman_enemies or is_knights:
                 anti_dice += 1
                 anti_sources.append(f"+1 fortress {p_name} ({maj_ctrl})")
 
@@ -522,11 +526,27 @@ def compute_piracy_info(
         "seaZone": sea_name,
         "targetPower": target_canon,
         "portControllers": sorted(port_controllers),
+        "targetPorts": target_ports,
+        "targetPortCount": len(target_ports),
         "nearbyNavalPowers": [p for p in MAJOR_POWERS if p in naval_powers],
         "antiPiracyDice": anti_dice,
         "antiPiracySources": anti_sources,
         "allTargetPowers": targets,
     }
+
+
+def piracy_roll_dice(surviving_corsairs: int, target_port_count: int, leader_piracy_bonus: int) -> int:
+    """
+    Rule 16.4 Step 4 Ottoman Piracy dice:
+      - 0 dice if no corsairs remain after anti-piracy Step 3
+      - 1 base die if only 1 corsair remains OR only 1 target-controlled port borders the sea zone
+      - 2 base dice otherwise
+      - Plus Piracy rating of Ottoman naval leader(s) in the zone (Barbarossa +1, Dragut +2).
+    """
+    if surviving_corsairs <= 0:
+        return 0
+    base = 1 if (surviving_corsairs == 1 or target_port_count <= 1) else 2
+    return base + max(0, int(leader_piracy_bonus))
 
 
 def compute_piracy_combat(
@@ -553,12 +573,13 @@ def compute_piracy_combat(
             corsairs += 1
 
     piracy_bonus = sum(int(l["piracy"]) for l in ott_leaders)
-    piracy_dice = corsairs + piracy_bonus
+    piracy_dice = piracy_roll_dice(corsairs, int(pinfo.get("targetPortCount") or 0), piracy_bonus)
     cur_vp = int((global_props or {}).get("PiracyVP") or 0)
     return {
         **pinfo,
         "corsairs": corsairs,
         "ottomanLeaders": ott_leaders,
+        "piracyBonus": piracy_bonus,
         "piracyDice": piracy_dice,
         "currentPiracyVP": cur_vp,
         "vpCapRemaining": max(0, 10 - cur_vp),

@@ -4958,6 +4958,546 @@ class TestStreamlinedHarnessActions(unittest.TestCase):
         self.assertIn("may be played after rolling", mil_src)
         self.assertNotIn("before rolling", mil_src)
 
+    def test_debate_and_refo_rules_fixes(self):
+        map_j = board.load_map_json()
+
+        # 1. Bullinger Round 2 insertion in English zone (fails without --round2, succeeds with --round2!)
+        self.bridge.religion_pieces = [
+            {"id": "deb_camp", "basicName": "Campeggio", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "2", "Religion": "Catholic", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_tetz", "basicName": "Tetzel", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "1", "Religion": "Catholic", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_tyn", "basicName": "Tyndale", "name": "Uncommitted", "location": "Anglican Uncommitted", "properties": {"DebateVal": "2", "Religion": "Anglican", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_bul", "basicName": "Bullinger", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "2", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Pirate Haven", 3, card_mode="cp"),
+            ),
+        )
+        rc_b_bad, _, err_b_bad = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "English", "--attacker", "Tetzel", "--defender", "Bullinger", "--dry-run"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertNotEqual(rc_b_bad, 0)
+        self.assertIn("--round2", err_b_bad)
+
+        self.bridge.dice_queue = [[1, 1, 5, 3], [5, 6, 1, 2]]
+        rc_b_ok, out_b_ok, err_b_ok = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "English", "--attacker", "Tetzel", "--defender", "Bullinger", "--round2", "--resolve", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_b_ok, 0, err_b_ok)
+        db_ok = json.loads(out_b_ok)
+        self.assertEqual(db_ok["zone"], "English")
+        self.assertEqual(db_ok["defender"], "Bullinger")
+        self.assertEqual(db_ok["defDice"], 4)
+        self.assertTrue(db_ok["validation"]["ok"], db_ok["validation"])
+
+        # 2. Round 2 tiebreaker pool fallback: sole committed Tyndale is drawn automatically instead of crashing;
+        #    and if R1 targeted committed, R2 still picks uncommitted first!
+        self.bridge.religion_pieces = [
+            {"id": "deb_tetz", "basicName": "Tetzel", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "1", "Religion": "Catholic", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_camp", "basicName": "Campeggio", "name": "Committed", "location": "Catholic Uncommitted", "properties": {"DebateVal": "2", "Religion": "Catholic", "Commitment": "Committed"}, "commands": [{"name": "Uncommit"}]},
+            {"id": "deb_tyn", "basicName": "Tyndale", "name": "Committed", "location": "Anglican Uncommitted", "properties": {"DebateVal": "2", "Religion": "Anglican", "Commitment": "Committed"}, "commands": [{"name": "Uncommit"}]},
+        ]
+        rc_r2_fb, out_r2_fb, err_r2_fb = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "English", "--round2", "--draw", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_r2_fb, 0, err_r2_fb)
+        dr2 = json.loads(out_r2_fb)
+        self.assertEqual(dr2["attacker"]["name"], "Tetzel")
+        self.assertEqual(dr2["defender"]["name"], "Tyndale")
+        self.assertEqual(dr2["defDice"], 3)  # committed Tyndale: 2 + 1 = 3d6
+
+        # If R1 targeted committed Carlstadt (tied) and uncommitted Bucer exists, R2 picks uncommitted Bucer (ignoring --target committed)!
+        self.bridge.religion_pieces = [
+            {"id": "deb_tetz", "basicName": "Tetzel", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "1", "Religion": "Catholic", "Commitment": "Uncommitted"}},
+            {"id": "deb_carl", "basicName": "Carlstadt", "name": "Committed", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "1", "Religion": "Lutheran", "Commitment": "Committed"}},
+            {"id": "deb_buc", "basicName": "Bucer", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "2", "Religion": "Lutheran", "Commitment": "Uncommitted"}},
+        ]
+        rc_r2_u, out_r2_u, err_r2_u = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--target", "committed", "--round2", "--draw", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_r2_u, 0, err_r2_u)
+        self.assertEqual(json.loads(out_r2_u)["defender"]["name"], "Bucer")
+
+        # 3. Mary I doubles Papal ATTACKER value in English zone ONLY (not Papal defender!)
+        self.bridge.pc_pieces = [
+            {"id": "rul_mary", "basicName": "EngRuler", "name": "Mary I", "zone": "England Ruler", "location": "England Ruler", "properties": {"EngRuler": "Mary I"}},
+        ]
+        self.bridge.religion_pieces = [
+            {"id": "deb_camp", "basicName": "Campeggio", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "2", "Religion": "Catholic", "Commitment": "Uncommitted"}},
+            {"id": "deb_tyn", "basicName": "Tyndale", "name": "Uncommitted", "location": "Anglican Uncommitted", "properties": {"DebateVal": "2", "Religion": "Anglican", "Commitment": "Uncommitted"}},
+        ]
+        rc_m_pap, out_m_pap, err_m_pap = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "English", "--side", "Papacy", "--attacker", "Campeggio", "--defender", "Tyndale", "--dry-run", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_m_pap, 0, err_m_pap)
+        self.assertEqual(json.loads(out_m_pap)["attDice"], 7)  # 2*2 + 3 = 7d6
+        rc_m_prot, out_m_prot, err_m_prot = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "English", "--side", "Protestant", "--attacker", "Tyndale", "--defender", "Campeggio", "--dry-run", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_m_prot, 0, err_m_prot)
+        self.assertEqual(json.loads(out_m_prot)["defDice"], 4)  # 2 + 2 = 4d6 (NOT doubled when defending!)
+
+        # 4. Here I Stand commits the replaced debater, AND burning Luther removes Luther Reformer from Map!
+        witt = map_j["spaces"]["Wittenberg"]
+        self.bridge.pc_pieces = []
+        self.bridge.map_pieces = [
+            {"id": "ref_luth_map", "basicName": "Luther", "name": "Luther", "location": "Wittenberg", "zone": "", "x": witt["x"], "y": witt["y"], "properties": {}},
+        ]
+        self.bridge.religion_pieces = [
+            {"id": "deb_eck", "basicName": "Eck", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "3", "Religion": "Catholic", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_carl", "basicName": "Carlstadt", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "1", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_luth", "basicName": "Luther", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "4", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}, {"name": "Burned at the Stake!"}]},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Leipzig Debate", None, card_mode="event"),
+            ),
+        )
+        rc_hd, out_hd, err_hd = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Eck", "--defender", "Carlstadt", "--draw", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_hd, 0, err_hd)
+        self.bridge.requests.clear()
+        # Eck rolls 5 hits vs Luther 0 hits (margin 5 > 4 -> Luther BURNED!)
+        self.bridge.dice_queue = [[6, 6, 5, 5, 5, 1, 1], [1, 1, 1, 1, 1, 1]]
+        rc_hr, out_hr, err_hr = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--defender", "Luther", "--resolve", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_hr, 0, err_hr)
+        dhr = json.loads(out_hr)
+        self.assertEqual(dhr["replacedDebaterCommitted"], "Carlstadt")
+        self.assertEqual(dhr["reformerRemoved"], "Luther")
+        cmds_sent = [(b.get("pieceId"), b.get("command")) for _, p, b in self.bridge.requests if p == "/api/pieces/command"]
+        self.assertIn(("deb_carl", "Commit"), cmds_sent)
+        self.assertIn(("deb_luth", "Burned at the Stake!"), cmds_sent)
+        del_reqs = [b.get("pieceIds") for _, p, b in self.bridge.requests if p == "/api/pieces/delete"]
+        self.assertIn(["ref_luth_map"], del_reqs)
+
+        # 5. Debater Turn 4 setup handles EntryTurn="PostDivorce" (Cranmer, Coverdale, Latimer)
+        self.bridge.religion_pieces = [
+            {"id": "deb_cran", "basicName": "Cranmer", "name": "Uncommitted", "location": "offboard", "properties": {"DebateVal": "3", "Religion": "Anglican", "Commitment": "Uncommitted", "EntryTurn": "PostDivorce"}, "commands": [{"name": "Return to Pool"}]},
+            {"id": "deb_cov", "basicName": "Coverdale", "name": "Uncommitted", "location": "offboard", "properties": {"DebateVal": "2", "Religion": "Anglican", "Commitment": "Uncommitted", "EntryTurn": "PostDivorce"}, "commands": [{"name": "Return to Pool"}]},
+            {"id": "deb_calv", "basicName": "Calvin", "name": "Uncommitted", "location": "offboard", "properties": {"DebateVal": "4", "Religion": "Calvinist", "Commitment": "Uncommitted", "EntryTurn": "4"}, "commands": [{"name": "Return to Pool"}]},
+        ]
+        self.bridge.global_props["HenryDivorced"] = "False"
+        rc_t4_no, out_t4_no, err_t4_no = _run_his(
+            ["--config", self.cfg_path, "debater", "--turn-setup", "4", "--dry-run", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_t4_no, 0, err_t4_no)
+        dt4_no = json.loads(out_t4_no)
+        self.assertEqual(dt4_no["entered"], ["Calvin"])
+        self.assertEqual(len(dt4_no["skippedConditional"]), 2)
+
+        self.bridge.global_props["HenryDivorced"] = "True"
+        rc_t4_yes, out_t4_yes, err_t4_yes = _run_his(
+            ["--config", self.cfg_path, "debater", "--turn-setup", "4", "--dry-run", "--json"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_t4_yes, 0, err_t4_yes)
+        self.assertEqual(set(json.loads(out_t4_yes)["entered"]), {"Calvin", "Cranmer", "Coverdale"})
+
+        # 6. Counter-Reformation: Augsburg Confession gives -1 per Papal die (Paul III 6-1=5 loses to Prot 6!)
+        zur = map_j["spaces"]["Zürich"]
+        basel = map_j["spaces"]["Basel"]
+        inns = map_j["spaces"]["Innsbruck"]
+        leip = map_j["spaces"]["Leipzig"]
+        prague = map_j["spaces"]["Prague"]
+        self.bridge.pc_pieces = [
+            {"id": "rul_paul", "basicName": "Pope", "name": "Paul III", "zone": "Papacy Ruler", "location": "Papacy Ruler", "properties": {"CurrentPope": "Paul III"}},
+            {"id": "pc_gb", "basicName": "German Bible", "name": "German Bible", "zone": "Bibles", "location": "8", "properties": {}},
+        ]
+        self.bridge.map_pieces = [
+            {"id": "hex_witt", "basicName": "", "name": "N", "location": "Wittenberg", "x": witt["x"], "y": witt["y"], "properties": {"Status": "16", "Unrest": "N"}},
+            {"id": "hex_leip", "basicName": "", "name": "N", "location": "Leipzig", "x": leip["x"], "y": leip["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "hex_prag", "basicName": "", "name": "N", "location": "Prague", "x": prague["x"], "y": prague["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "hex_zur", "basicName": "", "name": "N", "location": "Zürich", "x": zur["x"], "y": zur["y"], "properties": {"Status": "17", "Unrest": "N"}},
+            {"id": "hex_basel", "basicName": "", "name": "N", "location": "Basel", "x": basel["x"], "y": basel["y"], "properties": {"Status": "7", "Unrest": "N"}},
+            {"id": "hex_inns", "basicName": "", "name": "N", "location": "Innsbruck", "x": inns["x"], "y": inns["y"], "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "mk_aug", "basicName": "Augsburg Confession", "name": "Augsburg Confession", "location": "Turn 3", "zone": "Turn Track", "properties": {}},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Burn Card", 3, card_mode="cp"),
+            ),
+        )
+        self.bridge.dice_queue = [[6, 5], [6]]  # Papal 6 -> 5 vs Prot 6 -> Protestant HOLDS!
+        rc_aug, out_aug, err_aug = _run_his(
+            ["--config", self.cfg_path, "refo", "Zürich", "--counter", "--roll", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_aug, 0, err_aug)
+        daug = json.loads(out_aug)
+        self.assertEqual(daug["attDieMod"], -1)
+        self.assertEqual(daug["attHighRaw"], 6)
+        self.assertEqual(daug["attHigh"], 5)
+        self.assertTrue(daug["attackerWinsTies"])  # Paul III + defaulted targetZone=German!
+        self.assertFalse(daug["attackerWins"])
+
+        # 7. Full Bible completion sets refoDieMod=+1 (not extra die!): 5+1=6 beats/ties 6 in German zone, NOT in Prague!
+        self.bridge.global_props["GermanNTCP"] = "6"
+        self.bridge.global_props["GermanBibleCP"] = "8"
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Protestant"),
+                bridge_common.record_impulse_card(rt, "Protestant", "Bible Card", 2, card_mode="cp"),
+            ),
+        )
+        rc_gb, out_gb, err_gb = _run_his(
+            ["--config", self.cfg_path, "track", "german-bible", "+2"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_gb, 0, err_gb)
+        self.assertIn("for these 6 attempts", out_gb)
+        rt_gb = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_gb["impulse"]["refoDieMod"], 1)
+        self.assertEqual(rt_gb["impulse"]["refoBonusDice"], 0)
+
+        self.bridge.dice_queue = [[5], [6]]  # In German Leipzig: 5+1=6 ties 6 -> Protestant WINS!
+        rc_b1, out_b1, err_b1 = _run_his(
+            ["--config", self.cfg_path, "refo", "Leipzig", "--roll", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_b1, 0, err_b1)
+        db1 = json.loads(out_b1)
+        self.assertEqual(db1["attDieMod"], 1)
+        self.assertEqual(db1["attHigh"], 6)
+        self.assertTrue(db1["attackerWins"])
+
+        self.bridge.dice_queue = [[5], [6]]  # Outside German (Prague): attDieMod=0 -> 5 vs 6 -> HOLDS!
+        rc_b2, out_b2, err_b2 = _run_his(
+            ["--config", self.cfg_path, "refo", "Prague", "--roll", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_b2, 0, err_b2)
+        db2 = json.loads(out_b2)
+        self.assertEqual(db2["attDieMod"], 0)
+        self.assertEqual(db2["attHigh"], 5)
+        self.assertFalse(db2["attackerWins"])
+
+        # 8. Omitting --target-zone defaults to target space's language + Zwingli carries across bundle + clears at bundle end!
+        self.bridge.religion_pieces = [
+            {"id": "deb_zwi", "basicName": "Zwingli", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "3", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+            {"id": "deb_carl", "basicName": "Carlstadt", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "1", "Religion": "Lutheran", "Commitment": "Uncommitted"}, "commands": [{"name": "Commit"}]},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Protestant"),
+                bridge_common.record_impulse_card(rt, "Protestant", "Treatise Card", 2, card_mode="cp"),
+            ),
+        )
+        self.bridge.dice_queue = [[4, 1], [4, 2]]  # Tie 4 vs 4 -> wins because targetZone defaulted to German!
+        rc_z1, out_z1, err_z1 = _run_his(
+            ["--config", self.cfg_path, "refo", "Basel", "--roll", "--debater-bonus", "Zwingli", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_z1, 0, err_z1)
+        dz1 = json.loads(out_z1)
+        self.assertEqual(dz1["targetZone"], "German")
+        self.assertTrue(dz1["attackerWinsTies"])
+        self.assertTrue(dz1["attackerWins"])
+        self.assertEqual(dz1["committedDebater"], "Zwingli")
+        self.assertEqual(dz1["attDice"], 2)  # 1 base (adj Zürich) + 1 Zwingli = 2!
+
+        # Mark Zwingli committed in mock bridge & verify Attempt #2 on Innsbruck STILL gets Zwingli's +1d6!
+        self.bridge.religion_pieces[0]["name"] = "Committed"
+        self.bridge.religion_pieces[0]["properties"]["Commitment"] = "Committed"
+        self.bridge.dice_queue = [[5, 2], [3]]
+        rc_z2, out_z2, err_z2 = _run_his(
+            ["--config", self.cfg_path, "refo", "Innsbruck", "--roll", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_z2, 0, err_z2)
+        dz2 = json.loads(out_z2)
+        self.assertEqual(dz2["cpCost"], 0)
+        self.assertEqual(dz2["attDice"], 2)  # 1 base (adj Zürich) + 1 carried Zwingli = 2!
+        self.assertEqual(dz2["attemptsRemaining"], 0)
+        rt_after_z = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertIsNone(rt_after_z["impulse"]["refoTargetZone"])
+        self.assertIsNone(rt_after_z["impulse"]["refoDebater"])
+
+        # 9. Cross-power CR event (#11 Defender of the Faith played by Protestant -> Papacy free CR preserves Protestant's impulse!)
+        self.bridge.extra_hands["Protestant"] = [
+            {
+                "id": "card_dof",
+                "name": "Defender of the Faith",
+                "basicName": "Defender of the Faith",
+                "image": "HIS-011.svg",
+                "properties": {"CP": "2", "Home": "0"},
+                "commands": [{"name": "Play Mandatory Event"}],
+            }
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="Protestant")
+        )
+        rc_dof, out_dof, err_dof = _run_his(
+            ["--config", self.cfg_path, "play", "Defender of the Faith", "--as", "mandatory"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_dof, 0, err_dof)
+        self.bridge.dice_queue = [[3, 2], [4]]
+        rc_pcr, out_pcr, err_pcr = _run_his(
+            ["--config", self.cfg_path, "refo", "Zürich", "--counter", "--roll", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_pcr, 0, err_pcr)
+        dpcr = json.loads(out_pcr)
+        self.assertEqual(dpcr["cpCost"], 0)
+        self.assertEqual(dpcr["attemptsRemaining"], 2)
+        rt_dof = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_dof["impulse"]["power"], "Protestant")
+        self.assertEqual(rt_dof["impulse"]["cpBudget"], 2)
+        self.assertEqual(rt_dof["impulse"]["cpSpent"], 0)
+
+    def test_g7_pane_fixes_events_sail_winter_dow_react_and_audit_noise(self):
+        # 1. #40 Machiavelli: The Prince (--as event --dow Hapsburgs) places At War & seeds 2 CP (no --free needed on march!)
+        self.bridge.extra_hands["Ottoman"] = [
+            {
+                "id": "card_mach",
+                "name": "Machiavelli: The Prince",
+                "basicName": "Machiavelli: The Prince",
+                "image": "HIS-040.svg",
+                "properties": {"CP": "3", "Home": "0"},
+                "commands": [{"name": "Play as Event"}],
+            },
+            {
+                "id": "card_jan",
+                "name": "Janissaries",
+                "basicName": "Janissaries",
+                "image": "HIS-001.svg",
+                "properties": {"CP": "5", "Home": "1"},
+                "commands": [{"name": "Play as Event"}],
+            },
+        ]
+        self.bridge.eligible_sides = []
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="Ottoman")
+        )
+        self.bridge.requests.clear()
+        rc_m, out_m, err_m = _run_his(
+            ["--config", self.cfg_path, "play", "Machiavelli", "--as", "event", "--dow", "Hapsburgs"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_m, 0, err_m)
+        self.assertIn("initialized 2 CP budget", out_m)
+        rt_m = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_m["impulse"]["cpBudget"], 2)
+        self.assertTrue(
+            any(
+                p == "/api/batch"
+                and any(a.get("op") == "spawn" and a.get("slot") == "At War" and a.get("region") == "Ottomans and Hapsburgs" for a in (b.get("actions") or []))
+                for _, p, b in self.bridge.requests
+            )
+        )
+
+        # 2. #1 Janissaries Event seeds 4 free Ottoman regulars -> `build` charges 0 CP & no [OVERRIDE] even with defensive --free!
+        self.bridge.map_pieces.append(
+            {"id": "key_ist", "basicName": "Ottoman Key", "name": "N", "location": "Istanbul", "properties": {"Power": "Ottoman", "Unrest": "N"}}
+        )
+        self.bridge.pool_pieces.append(
+            {"id": "pool_ott_4", "basicName": "Ottoman 4", "name": "4 Ottoman regulars", "location": "offboard", "properties": {}}
+        )
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="Ottoman")
+        )
+        rc_j, out_j, err_j = _run_his(
+            ["--config", self.cfg_path, "play", "Janissaries", "--as", "event"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_j, 0, err_j)
+        self.assertIn("up to 4 free regular(s)", out_j)
+        self.bridge.requests.clear()
+        rc_jb, out_jb, err_jb = _run_his(
+            ["--config", self.cfg_path, "build", "Istanbul", "--units", "4reg", "--free", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_jb, 0, err_jb)
+        djb = json.loads(out_jb)
+        self.assertEqual(djb["cpCost"], 0)
+        self.assertEqual(djb["eventFreeUsed"], 4)
+        rt_jb = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_jb["impulse"]["freeBuildRemaining"], 0)
+        self.assertEqual(rt_jb["impulse"]["overrides"], [])
+
+        # 3. Cross-power free Event debate (#58 Spanish Inquisition played by Hapsburgs -> Papacy debates at 0 CP, preserves Hapsburgs' impulse)
+        self.bridge.religion_pieces = [
+            {"id": "deb_eck", "basicName": "Eck", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "3", "Religion": "Catholic", "Commitment": "Uncommitted"}},
+            {"id": "deb_buc", "basicName": "Bucer", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "2", "Religion": "Lutheran", "Commitment": "Uncommitted"}},
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Hapsburgs"),
+                bridge_common.record_impulse_card(rt, "Hapsburgs", "Spanish Inquisition", None, card_mode="event"),
+            ),
+        )
+        self.bridge.dice_queue = [[6, 5, 1, 1, 1, 1, 1], [1, 1, 1, 1]]
+        rc_si, out_si, err_si = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Eck", "--defender", "Bucer", "--free", "--resolve", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_si, 0, err_si)
+        dsi = json.loads(out_si)
+        self.assertEqual(dsi["cpCost"], 0)
+        rt_si = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_si["impulse"]["power"], "Hapsburgs")
+        self.assertEqual(rt_si["impulse"]["card"], "Spanish Inquisition")
+        self.assertEqual(rt_si["impulse"]["overrides"], [])
+
+        # 4. Off-turn Here I Stand does NOT clobber Papacy's impulse even if activePower is None
+        self.bridge.extra_hands["Protestant"] = [
+            {
+                "id": "card_his",
+                "name": "Here I Stand",
+                "basicName": "Here I Stand",
+                "image": "HIS-007.svg",
+                "properties": {"CP": "5", "Home": "1"},
+                "commands": [{"name": "Play as Event"}],
+            }
+        ]
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Papal Bull", None, card_mode="event"),
+                bridge_common.set_active_power(rt, None),
+            ),
+        )
+        rc_his, _, err_his = _run_his(
+            ["--config", self.cfg_path, "play", "Here I Stand", "--as", "event"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_his, 0, err_his)
+        rt_his = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_his["impulse"]["power"], "Papacy")
+        self.assertEqual(rt_his["impulse"]["card"], "Papal Bull")
+
+        # 5. Spurious --free audit suppressed on 0-CP flip --religion & track piracy, but KEPT on 2-CP unrest clear
+        self.bridge.map_pieces.extend([
+            {"id": "hex_augs", "basicName": "", "name": "N", "location": "Augsburg", "properties": {"Status": "16", "Unrest": "N"}},
+            {"id": "hex_erf_u", "basicName": "", "name": "N", "location": "Erfurt", "properties": {"Status": "2", "Unrest": "Y"}},
+        ])
+        self.bridge.pc_pieces.append(
+            {"id": "pc_pir", "basicName": "Piracy VP", "name": "Piracy VP", "zone": "Ottoman Piracy", "location": "0", "properties": {}}
+        )
+        self.bridge.global_props["PiracyVP"] = "0"
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="Papacy")
+        )
+        rc_fl, _, err_fl = _run_his(
+            ["--config", self.cfg_path, "flip", "Augsburg", "--religion", "Catholic", "--free"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_fl, 0, err_fl)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"], [])
+
+        rc_tp, _, err_tp = _run_his(
+            ["--config", self.cfg_path, "track", "piracy", "+1", "--free"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_tp, 0, err_tp)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"], [])
+
+        rc_un, _, err_un = _run_his(
+            ["--config", self.cfg_path, "flip", "Erfurt", "--unrest", "clear", "--free"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_un, 0, err_un)
+        self.assertTrue(len(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"]) >= 1)
+
+        # 6. `sail --winter` works in winter phase at 0 CP, and non-sail CP spend resets `navalMovedIds`
+        self.bridge.map_pieces.extend([
+            {"id": "key_tun_w", "basicName": "Ottoman Key", "name": "N", "location": "Tunis", "properties": {"Power": "Ottoman"}},
+            {"id": "cor_nac_w", "basicName": "Ottoman corsair", "name": "Ottoman corsair", "zone": "North African Coast", "location": "North African Coast", "properties": {"ShipType": "Ottoman corsair"}},
+        ])
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.transition_runtime_phase(rt, "winter")
+        )
+        rc_sw, out_sw, err_sw = _run_his(
+            ["--config", self.cfg_path, "sail", "North African Coast", "Tunis", "--all", "--winter", "--json"],
+            {"HIS_ROLE": "Ottoman"},
+        )
+        self.assertEqual(rc_sw, 0, err_sw)
+        self.assertEqual(json.loads(out_sw)["cpCost"], 0)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["overrides"], [])
+
+        # Intervening non-sail CP spend clears navalMovedIds
+        rt_nm = bridge_common.load_runtime(self.cfg_path, self.session)
+        rt_nm["impulse"]["power"] = "Ottoman"
+        rt_nm["impulse"]["navalMovedIds"] = ["ship_a"]
+        bridge_common.record_impulse_cp(rt_nm, "Ottoman", 1)
+        self.assertEqual(rt_nm["impulse"]["navalMovedIds"], [])
+
+        # 7. GM Segment 9.6 DOW cue updates activePower -> England passes `next --phase dow` cleanly!
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.set_active_power(rt, "Hapsburgs", phase="dow")
+        )
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+            rc_cue, _, err_cue = _run_his(
+                [
+                    "--config", self.cfg_path, "send", "--to", "England",
+                    "Turn 3 Segment 9.6 (Declarations of War): Ottoman passed; Hapsburgs passed. "
+                    "Your turn in DOW order (England -> France -> Papacy -> Protestant). Hand off via ./his next --phase dow.",
+                ],
+                {"HIS_ROLE": "GM"},
+            )
+        self.assertEqual(rc_cue, 0, err_cue)
+        rt_dow = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_dow["activePower"], "England")
+        self.assertEqual(rt_dow["phase"], "dow")
+        rc_nx, out_nx, err_nx = _run_his(
+            ["--config", self.cfg_path, "next", "--phase", "dow", "--passed", "England declares no wars."],
+            {"HIS_ROLE": "England"},
+        )
+        self.assertEqual(rc_nx, 0, err_nx)
+        self.assertIn("Baton passed (dow) -> @France", out_nx)
+
+        # 8. `react --trigger debate_round2` and `--board-only` without `--trigger` open barrier without calling /api/reactions/eligible
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+            rc_r2, out_r2, err_r2 = _run_his(
+                [
+                    "--config", self.cfg_path, "react", "--trigger", "debate_round2", "--to", "Protestant",
+                    "--label", "English Debate R2 (Bullinger)", "Insert Bullinger?",
+                ],
+                {"HIS_ROLE": "Papacy"},
+            )
+        self.assertEqual(rc_r2, 0, err_r2)
+        self.assertIn("[WAITING]", out_r2)
+        self.assertFalse(any(p == "/api/reactions/eligible" for _, p, _ in self.bridge.requests))
+        _run_his(["--config", self.cfg_path, "react", "cancel"], {"HIS_ROLE": "Papacy"})
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+            rc_bo, out_bo, err_bo = _run_his(
+                ["--config", self.cfg_path, "react", "--board-only", "--to", "Protestant", "--label", "Board Check", "Confirm?"],
+                {"HIS_ROLE": "Papacy"},
+            )
+        self.assertEqual(rc_bo, 0, err_bo)
+        self.assertIn("[WAITING]", out_bo)
+        _run_his(["--config", self.cfg_path, "react", "cancel"], {"HIS_ROLE": "Papacy"})
+
+        # 9. CLI ergonomics aliases: `spaces --owner/--zone`, `forces <Power>`, `pool <Power>`
+        rc_sp, _, err_sp = _run_his(["--config", self.cfg_path, "spaces", "--owner", "France", "--zone", "French"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_sp, 0, err_sp)
+        rc_fr, _, err_fr = _run_his(["--config", self.cfg_path, "forces", "France"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_fr, 0, err_fr)
+        rc_pl, _, err_pl = _run_his(["--config", self.cfg_path, "pool", "France"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_pl, 0, err_pl)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

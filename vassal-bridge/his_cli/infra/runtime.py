@@ -462,12 +462,20 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
         "refoAttemptsRemaining": 0,
         "refoTargetZone": None,
         "refoBonusDice": 0,
+        "refoDieMod": 0,
+        "refoBundleSide": None,
+        "refoBundleSource": None,
+        "refoDebater": None,
         "carlstadtActive": False,
         "tetzelActive": False,
         "pendingDebate": None,
+        "lastDebateRound1": [],
         "eventReactCleared": None,
         "combatCards": [],
         "navalMovedIds": [],
+        "freeBuildKind": None,
+        "freeBuildRemaining": 0,
+        "freeBuildCard": None,
         "overrides": [],
     }
 
@@ -538,12 +546,20 @@ def load_runtime(session_path: str, session: dict) -> dict:
             "refoAttemptsRemaining": int(imp.get("refoAttemptsRemaining") or 0),
             "refoTargetZone": imp.get("refoTargetZone"),
             "refoBonusDice": int(imp.get("refoBonusDice") or 0),
+            "refoDieMod": int(imp.get("refoDieMod") or 0),
+            "refoBundleSide": imp.get("refoBundleSide"),
+            "refoBundleSource": imp.get("refoBundleSource"),
+            "refoDebater": imp.get("refoDebater"),
             "carlstadtActive": bool(imp.get("carlstadtActive", False)),
             "tetzelActive": bool(imp.get("tetzelActive", False)),
             "pendingDebate": dict(raw_pd) if isinstance(raw_pd, dict) else None,
+            "lastDebateRound1": list(imp.get("lastDebateRound1") or []),
             "eventReactCleared": imp.get("eventReactCleared"),
             "combatCards": list(imp.get("combatCards") or []),
             "navalMovedIds": list(imp.get("navalMovedIds") or []),
+            "freeBuildKind": imp.get("freeBuildKind"),
+            "freeBuildRemaining": int(imp.get("freeBuildRemaining") or 0),
+            "freeBuildCard": imp.get("freeBuildCard"),
             "overrides": list(imp.get("overrides") or []),
         }
     rt["impulse"] = imp
@@ -617,10 +633,21 @@ def record_impulse_card(
     refo_attempts: int = 0,
     refo_zone: Optional[str] = None,
     refo_bonus_dice: int = 0,
+    refo_die_mod: int = 0,
+    refo_side: Optional[str] = None,
+    refo_source: Optional[str] = None,
+    free_build_kind: Optional[str] = None,
+    free_build_remaining: int = 0,
 ) -> dict:
     # Off-turn card plays (e.g. Here I Stand during Papacy's impulse) must never clobber the active power's impulse.
     active = runtime.get("activePower")
-    if active and active != power:
+    cur_imp = runtime.get("impulse") if isinstance(runtime.get("impulse"), dict) else {}
+    if (active and active != power) or (
+        "here i stand" in norm_key(card_title)
+        and cur_imp.get("power")
+        and cur_imp.get("power") != power
+        and cur_imp.get("card")
+    ):
         return record_combat_card(runtime, power, card_title)
     imp = runtime.get("impulse")
     if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
@@ -632,10 +659,19 @@ def record_impulse_card(
     imp["cpBudget"] = int(cp_budget) if cp_budget is not None else None
     if refo_attempts > 0:
         imp["refoAttemptsRemaining"] = int(imp.get("refoAttemptsRemaining") or 0) + int(refo_attempts)
+        if refo_side is not None:
+            imp["refoBundleSide"] = refo_side
+        imp["refoBundleSource"] = refo_source or "event"
     if refo_zone:
         imp["refoTargetZone"] = refo_zone
     if refo_bonus_dice:
         imp["refoBonusDice"] = max(int(imp.get("refoBonusDice") or 0), int(refo_bonus_dice))
+    if refo_die_mod:
+        imp["refoDieMod"] = max(int(imp.get("refoDieMod") or 0), int(refo_die_mod))
+    if free_build_kind and free_build_remaining > 0:
+        imp["freeBuildKind"] = free_build_kind
+        imp["freeBuildRemaining"] = int(free_build_remaining)
+        imp["freeBuildCard"] = card_title
     runtime["impulse"] = imp
     return imp
 
@@ -656,12 +692,20 @@ def record_combat_card(
     return imp
 
 
-def record_impulse_cp(runtime: dict, power: str, cp_delta: int) -> Tuple[dict, Optional[str]]:
+def record_impulse_cp(
+    runtime: dict,
+    power: str,
+    cp_delta: int,
+    *,
+    clear_naval_move: bool = True,
+) -> Tuple[dict, Optional[str]]:
     imp = runtime.get("impulse")
     if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
         imp = default_impulse_ledger(power)
     imp["power"] = power
     imp["cpSpent"] = int(imp.get("cpSpent") or 0) + int(cp_delta)
+    if clear_naval_move:
+        imp["navalMovedIds"] = []
     runtime["impulse"] = imp
     warn: Optional[str] = None
     budget = imp.get("cpBudget")

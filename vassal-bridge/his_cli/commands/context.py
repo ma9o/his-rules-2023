@@ -384,6 +384,11 @@ def run_debater_turn_setup(
     skipped_conditional: List[str] = []
     tables = load_tables_json()
     note_by_name = {norm_key(d["name"]): str(d.get("entryNote") or "") for d in (tables.get("debaters") or [])}
+    turn_by_name = {
+        norm_key(d["name"]): int(d["entryTurn"])
+        for d in (tables.get("debaters") or [])
+        if d.get("entryTurn") is not None and str(d.get("entryTurn")).isdigit()
+    }
 
     for pc in rel_map.get("pieces") or []:
         props = pc.get("properties") or {}
@@ -398,13 +403,21 @@ def run_debater_turn_setup(
         if loc != "offboard" and comm.lower().startswith("comm"):
             ucmd = next((c for c in cmds if norm_key(c) == "uncommit"), "Uncommit")
             uncommit_list.append({"id": pc["id"], "name": dname, "command": ucmd})
-        elif loc == "offboard" and entry_t.isdigit() and int(entry_t) == int(target_turn):
-            enote = note_by_name.get(norm_key(dname), "")
-            if "anne boleyn" in enote.lower() and not henry_divorced:
-                skipped_conditional.append(f"{dname} ({enote})")
-                continue
-            rcmd = next((c for c in cmds if "return to pool" in c.lower()), "Return to Pool")
-            enter_list.append({"id": pc["id"], "name": dname, "command": rcmd})
+        elif loc == "offboard":
+            dk = norm_key(dname)
+            enote = note_by_name.get(dk, "")
+            is_post_divorce = (norm_key(entry_t) == "postdivorce") or ("anne boleyn" in enote.lower())
+            if is_post_divorce:
+                min_turn = turn_by_name.get(dk, 4)
+                if int(target_turn) >= min_turn:
+                    if not henry_divorced:
+                        skipped_conditional.append(f"{dname} ({enote or 'After Henry VIII marries Anne Boleyn'})")
+                        continue
+                    rcmd = next((c for c in cmds if "return to pool" in c.lower()), "Return to Pool")
+                    enter_list.append({"id": pc["id"], "name": dname, "command": rcmd})
+            elif entry_t.isdigit() and int(entry_t) == int(target_turn):
+                rcmd = next((c for c in cmds if "return to pool" in c.lower()), "Return to Pool")
+                enter_list.append({"id": pc["id"], "name": dname, "command": rcmd})
 
     if not dry_run:
         for item in uncommit_list:
@@ -568,6 +581,23 @@ def resolve_override(args: argparse.Namespace, ctx: CliContext) -> Tuple[bool, b
         force=bool(getattr(args, "force", False)),
         free=bool(getattr(args, "free", False)),
     )
+
+
+def filter_noop_free_audit(
+    args: argparse.Namespace,
+    override_reason: Optional[str],
+    *,
+    cp_would_charge: int,
+) -> Optional[str]:
+    """Suppress synthetic '--free' audit tags when the action already cost 0 CP and no --force/--override was given."""
+    if (
+        override_reason == "--free"
+        and int(cp_would_charge or 0) <= 0
+        and not getattr(args, "override", None)
+        and not getattr(args, "force", False)
+    ):
+        return None
+    return override_reason
 
 
 def emit_override_audit(

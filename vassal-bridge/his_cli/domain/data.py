@@ -390,8 +390,14 @@ def piece_display_name(p: dict) -> str:
     props = p.get("properties") or {}
     if p.get("displayName"):
         return str(p["displayName"])
-    if (not nm or nm == "None") and props.get("ShipType"):
-        return str(props["ShipType"])
+    ship_type = str(props.get("ShipType") or "").strip()
+    loan_raw = str(props.get("Loan") or "").strip()
+    if ship_type and loan_raw and loan_raw.lower() not in ("none", "0", "false"):
+        loan_p = normalize_power(loan_raw)
+        if loan_p:
+            return f"{ship_type} [loaned->{loan_p}]"
+    if (not nm or nm == "None") and ship_type:
+        return ship_type
     if nm and nm not in ("N", "None"):
         return nm
     if bn:
@@ -401,12 +407,18 @@ def piece_display_name(p: dict) -> str:
 
 def infer_piece_owner(piece: dict) -> Optional[str]:
     """
-    Infer the canonical owning power of a live VASSAL piece:
+    Infer the canonical owning/controlling power of a live VASSAL piece:
+      0. `properties.Loan` (Rule 9.1/10/16.1 loaned naval squadron -> borrowing power)
       1. `properties.Owner` / `properties.Power` / `properties.Nationality`
       2. First word of `properties.ShipType` or `piece_display_name(piece)` via `normalize_power`
       3. Token / `POWERS[...]["variants"]` fallback over ShipType, display name, and basicName.
     """
     props = piece.get("properties") or {}
+    loan_raw = str(props.get("Loan") or "").strip()
+    if loan_raw and loan_raw.lower() not in ("none", "0", "false"):
+        loan_ow = normalize_power(loan_raw)
+        if loan_ow:
+            return loan_ow
     for prop_key in ("Owner", "Power", "Nationality"):
         raw = props.get(prop_key)
         if raw:

@@ -1187,6 +1187,252 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         )
         self.assertFalse(any("Watch tip:" in a for a in alerts_with_watch))
 
+    def test_religion_domain_augsburg_bible_drm_zwingli_and_burned_debater_vp(self) -> None:
+        from his_cli.domain.religion import (
+            analyze_refo_space,
+            evaluate_refo_debater_bonus,
+            exact_refo_win_prob,
+        )
+
+        # Build minimal decoded map with Zürich Protestant (Zwingli), Wittenberg Protestant, Basel/Innsbruck/Prague Catholic
+        zur = self.map_json["spaces"]["Zürich"]
+        witt = self.map_json["spaces"]["Wittenberg"]
+        live_map = {
+            "pieces": [
+                _piece("hex_zur", name="N", loc="Zürich", x=zur["x"], y=zur["y"], props={"Status": "17"}),
+                _piece("ref_zwi", name="Zwingli", basic="Zwingli", loc="Zürich", x=zur["x"], y=zur["y"]),
+                _piece("hex_witt", name="N", loc="Wittenberg", x=witt["x"], y=witt["y"], props={"Status": "16"}),
+            ]
+        }
+        decoded, _ = decode_spaces(live_map, self.map_json)
+        debs = [
+            {"id": "d_zwi", "name": "Zwingli", "val": 3, "religion": "Lutheran", "committed": False, "status": "active"},
+            {"id": "d_car", "name": "Caraffa", "val": 2, "religion": "Catholic", "committed": False, "status": "active"},
+        ]
+
+        # 1. Zwingli anchor 'Zürich' resolves properly (Basel is 1 step from Zürich; Lübeck is out of range)
+        ev_ok = evaluate_refo_debater_bonus("Zwingli", "Basel", False, decoded, debs)
+        self.assertTrue(ev_ok["ok"], ev_ok.get("error"))
+        self.assertEqual(ev_ok["dice"], 1)
+        ev_far = evaluate_refo_debater_bonus("Zwingli", "Lübeck", False, decoded, debs)
+        self.assertFalse(ev_far["ok"])
+
+        # 2. Caraffa sets targetZone="All" and extraAttempts=1
+        ev_car = evaluate_refo_debater_bonus("Caraffa", "Zürich", True, decoded, debs)
+        self.assertTrue(ev_car["ok"], ev_car.get("error"))
+        self.assertEqual(ev_car["extraAttempts"], 1)
+        self.assertEqual(ev_car["targetZone"], "All")
+
+        # 3. Augsburg Confession (-1 per Papal CR die) reduces probability and disables auto-6
+        info_cr_norm = analyze_refo_space("Zürich", decoded, self.map_json, True, "Henry VIII", "Paul III", False, False, "German")
+        info_cr_aug = analyze_refo_space(
+            "Zürich", decoded, self.map_json, True, "Henry VIII", "Paul III", False, False, "German",
+            augsburg_confession=True,
+        )
+        self.assertEqual(info_cr_norm["attDieMod"], 0)
+        self.assertEqual(info_cr_aug["attDieMod"], -1)
+        p_norm = exact_refo_win_prob(2, 2, True, att_die_mod=0)
+        p_aug = exact_refo_win_prob(2, 2, True, att_die_mod=-1)
+        self.assertLess(p_aug, p_norm)
+        # 1d6 vs 1d6 with -1 DRM and ties won by attacker: att wins iff (a-1) >= d -> (1,2,3,4,5) = 15/36
+        self.assertAlmostEqual(exact_refo_win_prob(1, 1, True, att_die_mod=-1), 15.0 / 36.0, places=6)
+
+        # 4. Full Bible / Calvin's Institutes +1 DRM applies ONLY in target zone
+        info_in = analyze_refo_space(
+            "Basel", decoded, self.map_json, False, "Henry VIII", "Leo X", False, False, "German", att_die_mod=1
+        )
+        info_out = analyze_refo_space(
+            "Prague", decoded, self.map_json, False, "Henry VIII", "Leo X", False, False, "German", att_die_mod=1
+        )
+        self.assertEqual(info_in["attDieMod"], 1)
+        self.assertEqual(info_out["attDieMod"], 0)
+        # 1d6 vs 1d6 with +1 DRM and ties won by attacker: att wins unless (a=1,d>=3 [4]), (a=2,d>=4 [3]), (a=3,d>=5 [2]), (a=4,d=6 [1]) -> 26/36
+        self.assertAlmostEqual(exact_refo_win_prob(1, 1, True, att_die_mod=1), 26.0 / 36.0, places=6)
+
+        # 5. Burned / disgraced debaters placed in Power Cards Bonus VP boxes are tallied in compute_vp_audit
+        pc_map = {
+            "pieces": [
+                _piece("burn_tyn", name="Committed", basic="Tyndale", loc="Papacy Bonus VP", zone="Papacy Bonus VP", props={"DebateVal": "2", "Religion": "Anglican", "Commitment": "Committed"}),
+                _piece("disg_eck", name="Committed", basic="Eck", loc="Protestant Bonus VP", zone="Protestant Bonus VP", props={"DebateVal": "3", "Religion": "Catholic", "Commitment": "Committed"}),
+            ]
+        }
+        state = {
+            "maps": {"Map": {"pieces": []}, "Power Cards": pc_map, "Religion": {"pieces": []}},
+            "globalProperties": {"OttomanVP": 0, "HapsburgVP": 0, "EnglandVP": 0, "FranceVP": 0, "PapacyVP": 17, "ProtestantVP": 3},
+            "turn": {"turn": 3},
+        }
+        audit = compute_vp_audit(state, self.map_json)
+        self.assertEqual(audit["breakdown"]["Papacy"]["parts"].get("burntDebaters"), 2)
+        self.assertEqual(audit["breakdown"]["Protestant"]["parts"].get("disgracedDebaters"), 3)
+        self.assertNotIn("bonusMarkers", audit["breakdown"]["Papacy"]["parts"])
+        self.assertNotIn("bonusMarkers", audit["breakdown"]["Protestant"]["parts"])
+
+        # 6. validate_debate_posthoc allows Bullinger in Round 2 of English zone & committed R2 attacker
+        v_bul = validate_debate_posthoc(
+            "English",
+            "Papacy",
+            {"name": "Tetzel", "religion": "Catholic", "committed": True},
+            {"name": "Bullinger", "religion": "Lutheran", "committed": False},
+            round2=True,
+        )
+        self.assertTrue(v_bul["ok"], v_bul["violations"])
+
+    def test_loaned_squadrons_algiers_independent_key_and_cross_map_change(self) -> None:
+        from his_cli.domain import compute_spring_targets, plan_build, plan_key_capture, plan_march, validate_build_posthoc
+        from his_cli.domain.data import piece_display_name
+
+        # 1. Loaned squadron: infer_piece_owner, piece_display_name, Spring Deployment, and sail
+        calais = self.map_json["spaces"]["Calais"]
+        london = self.map_json["spaces"]["London"]
+        edinburgh = self.map_json["spaces"]["Edinburgh"]
+        loaned_sq = _piece(
+            "sq_loan_1",
+            name="England",
+            basic="Hapsburg squadron",
+            loc="Calais",
+            x=calais["x"],
+            y=calais["y"],
+            props={"Loan": "England", "LoanedTo": "3", "ShipType": "Hapsburg squadron"},
+        )
+        unloaned_sq = _piece(
+            "sq_own_1",
+            name="Hapsburg squadron",
+            basic="Hapsburg squadron",
+            loc="Antwerp",
+            props={"Loan": "None", "LoanedTo": "0", "ShipType": "Hapsburg squadron"},
+        )
+        self.assertEqual(infer_piece_owner(loaned_sq), "England")
+        self.assertEqual(piece_display_name(loaned_sq), "Hapsburg squadron [loaned->England]")
+        self.assertEqual(infer_piece_owner(unloaned_sq), "Hapsburgs")
+
+        scot_sq = _piece(
+            "sq_scot_1",
+            name="Scottish squadron",
+            basic="Scottish squadron",
+            loc="Edinburgh",
+            x=edinburgh["x"],
+            y=edinburgh["y"],
+            props={"Loan": "None", "LoanedTo": "0", "ShipType": "Scottish squadron"},
+        )
+        live_map_loan = {
+            "pieces": [
+                _piece("ally_es", name="Allied", basic="Allied", loc="England and Scotland", zone="Diplomatic Status"),
+                _piece("key_lon", name="N", basic="English Key", loc="London", x=london["x"], y=london["y"], props={"Power": "England", "Religion": "1", "Unrest": "N"}),
+                _piece("key_cal", name="N", basic="English Key", loc="Calais", x=calais["x"], y=calais["y"], props={"Power": "England", "Religion": "1", "Unrest": "N"}),
+                _piece("key_edi", name="N", basic="English Key", loc="Edinburgh", x=edinburgh["x"], y=edinburgh["y"], props={"Power": "England", "Religion": "1", "Unrest": "N"}),
+                loaned_sq,
+                scot_sq,
+            ]
+        }
+        dec_loan, sea_loan = decode_spaces(live_map_loan, self.map_json)
+        diplo_loan = DiplomacyState.from_map(live_map_loan)
+        st_eng = compute_spring_targets(dec_loan, sea_loan, self.map_json, "England", diplo_loan)
+        lon_cap = st_eng["capitals"][0]
+        self.assertNotIn("North Sea", lon_cap["blockedSeas"])
+        self.assertIn("Calais", [x["space"] for x in lon_cap["seaTargets"]])
+
+        # England can sail its loaned Hapsburg squadron from Calais AND allied Scottish squadron from Edinburgh directly
+        s_loan = plan_sail(live_map_loan, self.map_json, "England", "Calais", "English Channel", move_all=True)
+        self.assertEqual(s_loan["shipsMoved"], 1)
+        self.assertEqual(s_loan["moveIds"], ["sq_loan_1"])
+        s_scot = plan_sail(live_map_loan, self.map_json, "England", "Edinburgh", "North Sea", move_all=True)
+        self.assertEqual(s_scot["shipsMoved"], 1)
+        self.assertEqual(s_scot["moveIds"], ["sq_scot_1"])
+
+        # Winter naval return: Sea -> friendly port valid, Sea -> Sea blocked
+        nac = self.map_json["seaZones"]["North African Coast"]
+        tunis = self.map_json["spaces"]["Tunis"]
+        w_map = {
+            "pieces": [
+                _piece("key_tun", name="N", basic="Ottoman Key", loc="Tunis", x=tunis["x"], y=tunis["y"], props={"Power": "Ottoman"}),
+                _piece("ott_cor", name="Ottoman corsair", basic="Ottoman corsair", zone="North African Coast", loc="North African Coast", x=nac["x"], y=nac["y"], props={"ShipType": "Ottoman corsair"}),
+            ]
+        }
+        sw_ok = plan_sail(w_map, self.map_json, "Ottoman", "North African Coast", "Tunis", move_all=True, winter=True)
+        self.assertTrue(sw_ok["validation"]["ok"], sw_ok["validation"]["violations"])
+        sw_bad = plan_sail(w_map, self.map_json, "Ottoman", "North African Coast", "Ionian Sea", move_all=True, winter=True)
+        self.assertFalse(sw_bad["validation"]["ok"])
+
+        # 2. Algiers & Pirate Haven corsair builds (Rule 17 & 21.1) + Foreign Recruits
+        algiers = self.map_json["spaces"]["Algiers"]
+        oran = self.map_json["spaces"]["Oran"]
+        alg_map = {
+            "pieces": [
+                _piece("key_alg", name="N", basic="Ottoman Key", loc="Algiers", x=algiers["x"], y=algiers["y"], props={"Power": "Ottoman"}),
+                _piece("hex_oran", name="N", loc="Oran", x=oran["x"], y=oran["y"], props={"Status": "1", "Unrest": "N"}),
+                _piece("mk_ph", name="Pirate Haven", basic="Pirate Haven", loc="Oran", x=oran["x"], y=oran["y"]),
+            ]
+        }
+        dec_alg, _ = decode_spaces(alg_map, self.map_json)
+        v_alg_cor = validate_build_posthoc(dec_alg["Algiers"], "Ottoman", "corsair", 1, global_props={"BarbaryPirates": "true"})
+        self.assertTrue(v_alg_cor["ok"], v_alg_cor["violations"])
+        v_oran_cor = validate_build_posthoc(dec_alg["Oran"], "Ottoman", "corsair", 1, global_props={"BarbaryPirates": "true"})
+        self.assertTrue(v_oran_cor["ok"], v_oran_cor["violations"])
+        v_alg_reg = validate_build_posthoc(dec_alg["Algiers"], "Ottoman", "regular", 1, global_props={"BarbaryPirates": "true"})
+        self.assertFalse(v_alg_reg["ok"])
+        v_alg_fr = validate_build_posthoc(
+            dec_alg["Algiers"],
+            "Ottoman",
+            "regular",
+            1,
+            global_props={"BarbaryPirates": "true"},
+            runtime={"impulse": {"power": "Ottoman", "card": "Foreign Recruits", "cardMode": "event"}},
+        )
+        self.assertTrue(v_alg_fr["ok"], v_alg_fr["violations"])
+
+        # 3. Independent Key revert (e.g. Metz in City State Rebels) must NOT send 'Independent' to religion-only hex marker
+        metz = self.map_json["spaces"]["Metz"]
+        metz_map = {
+            "pieces": [
+                _piece("key_metz_h", name="N", basic="Hapsburg Key", loc="Metz", x=metz["x"], y=metz["y"], props={"Power": "Hapsburgs", "Religion": "2", "Unrest": "N"}),
+                _piece("hex_metz", name="N", basic="", loc="Metz", x=metz["x"], y=metz["y"], props={"Control_Level": 0, "Status": "1", "Unrest": "N"}),
+            ]
+        }
+        pc_map_h = {
+            "pieces": [
+                _piece("slot_bg1", name="", basic="", zone="Hapsburg Keys", x=100, y=100),
+                _piece("slot_bg2", name="", basic="", zone="Hapsburg Keys", x=200, y=100),
+                _piece("hk_slot1", name="N", basic="Hapsburg Key", zone="Hapsburg Keys", x=100, y=100),
+            ]
+        }
+        kplan = plan_key_capture(metz_map, pc_map_h, self.map_json, "Metz", "Independent", actor="France")
+        cmds_sent = [a.get("command") for a in kplan["actions"] if a.get("op") == "command"]
+        self.assertNotIn("Independent", cmds_sent)
+        self.assertIn("Convert to Protestant", cmds_sent)
+
+        # 4. Cross-map counter denomination change when pool only has 4s/6s (no 1s/2s)
+        paris = self.map_json["spaces"]["Paris"]
+        rouen = self.map_json["spaces"]["Rouen"]
+        bordeaux = self.map_json["spaces"]["Bordeaux"]
+        lyon = self.map_json["spaces"]["Lyon"]
+        fr_map = {
+            "pieces": [
+                _piece("key_par", name="N", basic="French Key", loc="Paris", x=paris["x"], y=paris["y"], props={"Power": "France"}),
+                _piece("key_rou", name="N", basic="French Key", loc="Rouen", x=rouen["x"], y=rouen["y"], props={"Power": "France"}),
+                _piece("key_bor", name="N", basic="French Key", loc="Bordeaux", x=bordeaux["x"], y=bordeaux["y"], props={"Power": "France"}),
+                _piece("key_lyo", name="N", basic="French Key", loc="Lyon", x=lyon["x"], y=lyon["y"], props={"Power": "France"}),
+                _piece("fr_par_2a", name="2 French regulars", basic="France 2", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_par_2b", name="2 French regulars", basic="France 2", loc="Paris", x=paris["x"], y=paris["y"]),
+                _piece("fr_bor_1a", name="1 French mercenary", basic="France 1", loc="Bordeaux", x=bordeaux["x"], y=bordeaux["y"]),
+                _piece("fr_bor_1b", name="1 French mercenary", basic="France 1", loc="Bordeaux", x=bordeaux["x"], y=bordeaux["y"]),
+                _piece("fr_lyo_4", name="4 French regulars", basic="France 4", loc="Lyon", x=lyon["x"], y=lyon["y"]),
+            ]
+        }
+        fr_pool_only4 = [
+            _piece("pool_fr_4a", name="4 French regulars", basic="France 4", loc="offboard"),
+            _piece("pool_fr_4b", name="4 French regulars", basic="France 4", loc="offboard"),
+        ]
+        # Build 1 merc in Rouen chains Paris (2r+2r -> 4r) then Bordeaux (1m+1m -> 2m) to free 1-counters!
+        bplan = plan_build(fr_map, fr_pool_only4, self.map_json, "France", "Rouen", "1merc", actor="France")
+        self.assertTrue(bplan["validation"]["ok"], bplan["validation"]["violations"])
+        self.assertTrue(any("consolidated" in n for n in bplan["validation"]["notes"]))
+        self.assertTrue(any(a.get("op") == "move" and a.get("region") == "Rouen" for a in bplan["actions"]))
+
+        # Split Lyon 4r -> 1 moving + 3 garrison via cross-map change from Paris/Bordeaux!
+        mplan = plan_march(fr_map, fr_pool_only4, self.map_json, "France", "Lyon", "Dijon", unit_spec="1reg", actor="France")
+        self.assertEqual(mplan["movingCounts"], {"regular": 1})
+        self.assertTrue(any("consolidated" in n for n in mplan["notes"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
