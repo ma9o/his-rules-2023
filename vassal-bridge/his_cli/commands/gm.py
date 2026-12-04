@@ -516,16 +516,6 @@ def _new_world_launch(
     )
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
-    ev_effects = set(imp_pre.get("eventEffects") or [])
-    if not is_gm_caller(ctx) and not force:
-        if getattr(args, "cabot", False) and rt_pre is not None and "sebastian_cabot" not in ev_effects:
-            raise PermissionError("Event guardrail: `--cabot` requires playing 'Sebastian Cabot' first (or pass --override).")
-        if getattr(args, "smallpox", False) and rt_pre is not None and "smallpox" not in ev_effects and not any("smallpox" in m.lower() for m in plan["modifiers"]):
-            raise PermissionError("Event guardrail: `--smallpox` requires playing 'Smallpox' first (or pass --override).")
-        if getattr(args, "mercator", False) and rt_pre is not None and "mercator" not in ev_effects and not any("mercator" in m.lower() for m in plan["modifiers"]):
-            raise PermissionError("Event guardrail: `--mercator` requires playing 'Mercator's Map' first (or pass --override).")
-
     actor = resolve_actor(args, ctx) if getattr(args, "actor", None) else (ctx.caller_role or pwr)
     live_pieces = (state.get("maps") or {}).get("Map", {}).get("pieces") or []
     spawner = next((p for p in live_pieces if norm_key(str(p.get("basicName") or "")) == "crossing atlantic"), None)

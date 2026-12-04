@@ -81,6 +81,7 @@ from .context import (
     check_phase_and_turn_block,
     deploy_electorate_if_needed,
     emit_override_audit,
+    emit_rule_warnings,
     enforce_power_ownership,
     extract_hand_card_info,
     format_runtime_status_lines,
@@ -189,7 +190,7 @@ def _print_status_from_state(
         zn = str(p.get("zone") or "")
         loc = str(p.get("location") or zn)
         low = f"{bn} {nm}".lower()
-        if "printing press" in low or ("augsburg" in low and bn != "Augsburg"):
+        if "printing press" in low or "augsburg confession" in low:
             special_markers.append(f"{bn}@{loc}")
         elif "piracy" in low and zn not in ("Ottoman Piracy",):
             special_markers.append(f"Piracy@{loc}")
@@ -1053,6 +1054,14 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     is_counter = bool(args.counter)
     attempt_name = "Counter Reformation (Rule 18.4)" if is_counter else "Reformation (Rule 18.3)"
 
+    rt_pre = load_runtime_optional(ctx, ignore_errors=True)
+    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
+    preview_bonus = (
+        int(imp_pre.get("refoBonusDice") or 0)
+        if (not is_counter and int(imp_pre.get("refoAttemptsRemaining") or 0) > 0)
+        else 0
+    )
+
     if args.zone or not args.space:
         scan_zone = args.zone or args.target_zone or "All"
         tzone = args.target_zone or scan_zone
@@ -1067,11 +1076,12 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             )
             if not info["eligible"]:
                 continue
-            att = info["catholicDice"] if is_counter else info["protestantTotalDice"]
+            att = info["catholicDice"] if is_counter else (info["protestantTotalDice"] + preview_bonus)
             dfn = info["protestantTotalDice"] if is_counter else info["catholicDice"]
             prob = exact_refo_win_prob(att, dfn, info["attackerWinsTies"])
             info["attDice"] = att
             info["defDice"] = dfn
+            info["eventBonusDice"] = preview_bonus
             info["winProb"] = round(prob * 100.0, 1)
             rows.append(info)
 
@@ -1079,7 +1089,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         if ctx.as_json:
             print(json.dumps(rows, indent=2))
             return 0
-        print(f"=== {attempt_name} Scan | Zone={scan_zone} | Papal={papal_ruler} | Eng={english_ruler} ({len(rows)} eligible) ===")
+        eb_s = f" | Event/Bible=+{preview_bonus}d6" if preview_bonus else ""
+        print(f"=== {attempt_name} Scan | Zone={scan_zone} | Papal={papal_ruler} | Eng={english_ruler}{eb_s} ({len(rows)} eligible) ===")
         if not rows:
             print("  (no eligible spaces found)")
             return 0
@@ -1117,8 +1128,15 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     force, is_free, override_reason = resolve_override(args, ctx)
 
     if not want_roll:
+        prot_total = info["protestantTotalDice"] + preview_bonus
+        prot_base = info["protestantBaseDice"]
+        prot_bonus = info["protestantBonusDice"] + preview_bonus
         if ctx.as_json:
-            print(json.dumps(info, indent=2))
+            out_info = dict(info)
+            out_info["eventBonusDice"] = preview_bonus
+            out_info["protestantBonusDice"] = prot_bonus
+            out_info["protestantTotalDice"] = prot_total
+            print(json.dumps(out_info, indent=2))
             return 0
 
         print(f"=== {attempt_name}: {sp_name} [{info['controller']} | {info['religion']} | lang={info['language'] or 'None'}] ===")
@@ -1129,12 +1147,11 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         else:
             print("Eligibility: INELIGIBLE (not adjacent to opposing religion / reformer / Jesuit / shared sea port)")
 
-        prot_total = info["protestantTotalDice"]
-        prot_base = info["protestantBaseDice"]
-        prot_bonus = info["protestantBonusDice"]
         print(f"Protestant:  {prot_total}d6" + (f" (base {prot_base} + bonus {prot_bonus})" if prot_bonus else ""))
         for s in info["protestantSources"]:
             print(f"  {s}")
+        if preview_bonus:
+            print(f"  +{preview_bonus} active Event/Bible bonus")
         print(f"Papacy:      {info['catholicDice']}d6")
         for s in info["catholicSources"]:
             print(f"  {s}")
@@ -1209,15 +1226,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         pre_blockers.append(f"{sp_name} is INELIGIBLE — {err_msg}")
 
     if rt_pre is not None and not force:
-        if imp_pre.get("power") == att_side:
-            if sp_name in (imp_pre.get("refoSpaces") or []):
-                pre_blockers.append(
-                    f"{sp_name} was already targeted by a Reformation/Counter-Reformation attempt this impulse (Rule 18.3; pass --override to force)."
-                )
-            if deb_bonus and imp_pre.get("debaterBonusUsed"):
-                pre_blockers.append(
-                    "A debater bonus was already used this impulse (Rule 18.2 max 1/impulse; pass --override to force)."
-                )
+        if imp_pre.get("power") == att_side and sp_name in (imp_pre.get("refoSpaces") or []):
+            emit_rule_warnings([f"Rule 18.3 check: {sp_name} was already targeted by a Reformation/CR attempt this impulse."])
 
     deb_dice = 0
     deb_extra_attempts = 0
@@ -1317,8 +1327,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             imp["power"] = att_side
         if sp_name not in imp.setdefault("refoSpaces", []):
             imp["refoSpaces"].append(sp_name)
-        if deb_bonus:
-            imp["debaterBonusUsed"] = True
         cur_rem = int(imp.get("refoAttemptsRemaining") or 0)
         if cur_rem > 0:
             new_rem = max(0, cur_rem - 1) + deb_extra_attempts
@@ -1674,6 +1682,8 @@ def _match_cards_for_query(
     q_norm = norm_key(raw_query)
     out: List[dict] = []
     for c in cards:
+        if c.get("variant2P"):
+            continue
         if cat_filter and cat_filter not in norm_key(c.get("category")):
             continue
         if deck_filter and deck_filter not in norm_key(c.get("deck")):
@@ -1998,7 +2008,14 @@ def cmd_pool(args: argparse.Namespace, ctx: CliContext) -> int:
 def cmd_piece(args: argparse.Namespace, ctx: CliContext) -> int:
     results = []
     for pid in split_csv_args(args.ids):
-        d = http_get_json(ctx.base_url, "/api/piece", {"id": pid, "viewer": ctx.viewer})
+        try:
+            d = http_get_json(ctx.base_url, "/api/piece", {"id": pid, "viewer": ctx.viewer})
+        except Exception as e:
+            if not str(pid).isdigit():
+                raise ValueError(
+                    f"{e} (Tip: `./his piece` expects numeric VASSAL piece IDs — run `./his space <Space> --ids` to inspect pieces in a space.)"
+                ) from e
+            raise
         results.append(d.get("piece") or d)
 
     if ctx.as_json:
@@ -2236,7 +2253,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sit.set_defaults(func=cmd_sitrep)
 
     p_frc = add_sub("forces", help="Compact board overview of all on-map armies, leaders, sieges, and port/sea fleets.")
-    p_frc.add_argument("--power", default=None, help="Filter to a single power (default: all powers + minors)")
+    p_frc.add_argument("--power", "--side", dest="power", default=None, help="Filter to a single power (default: all powers + minors)")
     p_frc.add_argument("--all", action="store_true", help="Show all powers (default)")
     p_frc.set_defaults(func=cmd_forces)
 
@@ -2341,7 +2358,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_deb.set_defaults(func=cmd_debaters)
 
     p_pool = add_sub("pool", help="List Land/Naval Units force pool counters and piece IDs.")
-    p_pool.add_argument("--power", default=None, help="Filter by power (e.g. Ottoman, Hapsburgs, France)")
+    p_pool.add_argument("--power", "--side", dest="power", default=None, help="Filter by power (e.g. Ottoman, Hapsburgs, France)")
     p_pool.add_argument("--search", default=None, help="Substring filter")
     p_pool.set_defaults(func=cmd_pool)
 

@@ -255,10 +255,22 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertTrue(any("fortress Oran" in s for s in pinfo["antiPiracySources"]))
 
         # compute_assault recognizes Dijon as fortified via spawned Fortress marker
+        # and enforces Rule 15.1 leaderless single-formation cap (4 of 6 units)
         assault = compute_assault(live_map, self.map_json, "Dijon", "France")
         self.assertTrue(assault["legal"], assault["blockers"])
         self.assertEqual(assault["attForces"]["mercs"], 2)
         self.assertEqual(assault["attForces"]["regulars"], 4)
+        self.assertFalse(assault["emptyFort"])
+        self.assertEqual(assault["attDice"], 2)  # ceil(min(6,4)/2) vs 1 garrison (leaderless cap 4)
+        self.assertEqual(assault["defDice"], 2)  # 1 unit + 1 defender
+
+        # Empty fortified space: full attacker dice (capped at 4 leaderless), and still 1 defender die (Rule 15.1 Step 4)
+        empty_dijon_map = {"pieces": [pc for pc in live_map["pieces"] if pc["id"] != "hap_reg_dij"]}
+        empty_assault = compute_assault(empty_dijon_map, self.map_json, "Dijon", "France")
+        self.assertTrue(empty_assault["legal"], empty_assault["blockers"])
+        self.assertTrue(empty_assault["emptyFort"])
+        self.assertEqual(empty_assault["attDice"], 4)
+        self.assertEqual(empty_assault["defDice"], 1)
 
         # trace_loc recognizes friendly-controlled fortified home Dijon itself as valid LOC source
         dijon_friendly_map = {
@@ -428,12 +440,15 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             },
             "Map": {
                 "pieces": [
-                    _piece("d_luth", name="Luther", basic="Luther", loc="Turn 2", zone="Turn Track"),
+                    # Live VASSAL has BOTH Reformer (no DebateVal) and Debater (DebateVal="4") on Turn Track
+                    _piece("ref_luth", name="Luther", basic="Luther", loc="Turn 2", zone="Turn Track"),
+                    _piece("d_luth", name="Committed", basic="Luther", loc="Turn 2", zone="Turn Track", props={"DebateVal": "4", "Religion": "Lutheran", "Commitment": "Committed"}),
                 ]
             },
         }
         active_no_off = extract_active_debaters(maps, include_offboard=False, include_excomm_luther=True)
         names = {d["name"] for d in active_no_off}
+        self.assertEqual(len(active_no_off), 4)
         self.assertEqual(names, {"Eck", "Carlstadt", "Zwingli", "Luther"})
         luth = next(d for d in active_no_off if d["name"] == "Luther")
         self.assertTrue(luth["excommunicated"])

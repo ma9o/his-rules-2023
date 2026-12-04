@@ -516,38 +516,31 @@ def extract_active_debaters(
             continue
         for p in m_obj.get("pieces") or []:
             props = p.get("properties") or {}
+            if "DebateVal" not in props:
+                continue
             dname = str(p.get("basicName") or p.get("name") or "")
             loc = str(p.get("location") or "")
-            is_excomm_luther = bool(
-                include_excomm_luther
-                and map_name == "Map"
-                and norm_key(dname) == "luther"
-                and "turn" in loc.lower()
-            )
-            if not is_excomm_luther:
-                if "DebateVal" not in props:
-                    continue
-                if loc == "offboard" and not include_offboard:
-                    continue
+            is_excomm = bool(map_name == "Map" and "turn" in loc.lower())
+            if is_excomm and not include_excomm_luther:
+                continue
+            if not is_excomm and loc == "offboard" and not include_offboard:
+                continue
             pid = p["id"]
             if pid in seen_ids:
                 continue
             seen_ids.add(pid)
 
-            comm_raw = str(props.get("Commitment") or p.get("name") or ("Committed" if is_excomm_luther else ""))
+            comm_raw = str(props.get("Commitment") or p.get("name") or ("Committed" if is_excomm else ""))
             raw_val = props.get("DebateVal")
-            if raw_val is not None and str(raw_val).lstrip("-").isdigit():
-                val_int = int(raw_val)
-            else:
-                val_int = 4 if is_excomm_luther else 0
-            rel = str(props.get("Religion") or ("Lutheran" if is_excomm_luther else "Other"))
+            val_int = int(raw_val) if (raw_val is not None and str(raw_val).lstrip("-").isdigit()) else 0
+            rel = str(props.get("Religion") or "Other")
             meta = bonus_idx.get(norm_key(dname)) or {}
             loc_low = loc.lower()
             if "burn" in loc_low:
                 status = "burned"
             elif "disgrac" in loc_low:
                 status = "disgraced"
-            elif is_excomm_luther:
+            elif is_excomm:
                 status = "excommunicated"
             elif loc == "offboard":
                 status = "offboard"
@@ -560,8 +553,8 @@ def extract_active_debaters(
                 "val": val_int,
                 "religion": rel,
                 "commitment": comm_raw,
-                "committed": comm_raw.lower().startswith("comm") or is_excomm_luther,
-                "excommunicated": is_excomm_luther,
+                "committed": comm_raw.lower().startswith("comm") or is_excomm,
+                "excommunicated": is_excomm,
                 "status": status,
                 "map": map_name,
                 "location": loc,

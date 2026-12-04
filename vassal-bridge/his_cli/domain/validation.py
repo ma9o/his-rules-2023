@@ -339,7 +339,7 @@ def validate_play_posthoc(
         violations.append(f"Rule 11: Card '{title}' ({raw_cat}) cannot be played via `--as response`.")
     elif mode_low == "event" and cat == "combat":
         violations.append(f"Rule 11: Combat card '{title}' may NEVER be played as an Event.")
-    elif mode_low == "event" and cat == "mandatory":
+    elif mode_low == "event" and cat == "mandatory" and cp_val not in (None, 0, "0"):
         notes.append(f"Mandatory Event '{title}' played via `--as event` (ensure both Event and CP are applied).")
 
     if mode_low not in ("cp", "mandatory"):

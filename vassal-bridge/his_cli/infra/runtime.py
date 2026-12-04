@@ -128,10 +128,22 @@ def repo_root() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 
+_TYPO_TRANS = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201a": "'",
+    "\u201b": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+})
+
+
 def norm_key(text: Optional[str]) -> str:
     if not text:
         return ""
-    decomposed = unicodedata.normalize("NFD", str(text))
+    decomposed = unicodedata.normalize("NFD", str(text).translate(_TYPO_TRANS))
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
     return re.sub(r"\s+", " ", stripped).strip().lower()
 
@@ -452,18 +464,10 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
         "refoBonusDice": 0,
         "carlstadtActive": False,
         "tetzelActive": False,
-        "debaterBonusUsed": False,
-        "translationBonusUsed": False,
-        "debateFlipsRemaining": 0,
-        "debateFlipsPower": None,
-        "debateFlipsZone": None,
         "pendingDebate": None,
         "eventReactCleared": None,
-        "eventEffects": [],
         "combatCards": [],
-        "drawAllowed": 0,
         "navalMovedIds": [],
-        "siegesStarted": [],
         "overrides": [],
     }
 
@@ -499,8 +503,6 @@ def load_runtime(session_path: str, session: dict) -> dict:
     rt.setdefault("activePower", None)
     rt.setdefault("activeSince", None)
     rt.setdefault("onDeckPower", None)
-    raw_turn_events = rt.get("turnEvents")
-    rt["turnEvents"] = dict(raw_turn_events) if isinstance(raw_turn_events, dict) else {}
     raw_nw_draw = rt.get("pendingNewWorldDraw")
     rt["pendingNewWorldDraw"] = dict(raw_nw_draw) if isinstance(raw_nw_draw, dict) else None
     raw_hist = rt.get("batonHistory")
@@ -538,18 +540,10 @@ def load_runtime(session_path: str, session: dict) -> dict:
             "refoBonusDice": int(imp.get("refoBonusDice") or 0),
             "carlstadtActive": bool(imp.get("carlstadtActive", False)),
             "tetzelActive": bool(imp.get("tetzelActive", False)),
-            "debaterBonusUsed": bool(imp.get("debaterBonusUsed", False)),
-            "translationBonusUsed": bool(imp.get("translationBonusUsed", False)),
-            "debateFlipsRemaining": int(imp.get("debateFlipsRemaining") or 0),
-            "debateFlipsPower": imp.get("debateFlipsPower"),
-            "debateFlipsZone": imp.get("debateFlipsZone"),
             "pendingDebate": dict(raw_pd) if isinstance(raw_pd, dict) else None,
             "eventReactCleared": imp.get("eventReactCleared"),
-            "eventEffects": list(imp.get("eventEffects") or []),
             "combatCards": list(imp.get("combatCards") or []),
-            "drawAllowed": int(imp.get("drawAllowed") or 0),
             "navalMovedIds": list(imp.get("navalMovedIds") or []),
-            "siegesStarted": list(imp.get("siegesStarted") or []),
             "overrides": list(imp.get("overrides") or []),
         }
     rt["impulse"] = imp
@@ -604,13 +598,11 @@ def transition_runtime_phase(
     if should_clear_hist:
         clear_baton_history(runtime)
     if phase and str(phase).strip().lower() in ("card_draw", "end_of_turn"):
-        runtime["turnEvents"] = {}
         runtime["pendingNewWorldDraw"] = None
 
 
 def reset_impulse_ledger(runtime: dict, active_power: Optional[str] = None, now: Optional[float] = None) -> None:
     runtime["impulse"] = default_impulse_ledger(active_power)
-    runtime.pop("debateDrawCharged", None)
     if active_power is not None:
         set_active_power(runtime, active_power, now=now)
 
@@ -622,12 +614,14 @@ def record_impulse_card(
     cp_budget: Optional[int],
     *,
     card_mode: Optional[str] = None,
-    event_effects: Optional[List[str]] = None,
     refo_attempts: int = 0,
     refo_zone: Optional[str] = None,
     refo_bonus_dice: int = 0,
-    draw_allowed: int = 0,
 ) -> dict:
+    # Off-turn card plays (e.g. Here I Stand during Papacy's impulse) must never clobber the active power's impulse.
+    active = runtime.get("activePower")
+    if active and active != power:
+        return record_combat_card(runtime, power, card_title)
     imp = runtime.get("impulse")
     if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != power):
         imp = default_impulse_ledger(power)
@@ -636,20 +630,12 @@ def record_impulse_card(
     if card_mode is not None:
         imp["cardMode"] = card_mode
     imp["cpBudget"] = int(cp_budget) if cp_budget is not None else None
-    if event_effects:
-        existing = list(imp.get("eventEffects") or [])
-        for ef in event_effects:
-            if ef not in existing:
-                existing.append(ef)
-        imp["eventEffects"] = existing
     if refo_attempts > 0:
         imp["refoAttemptsRemaining"] = int(imp.get("refoAttemptsRemaining") or 0) + int(refo_attempts)
     if refo_zone:
         imp["refoTargetZone"] = refo_zone
     if refo_bonus_dice:
         imp["refoBonusDice"] = max(int(imp.get("refoBonusDice") or 0), int(refo_bonus_dice))
-    if draw_allowed > 0:
-        imp["drawAllowed"] = int(imp.get("drawAllowed") or 0) + int(draw_allowed)
     runtime["impulse"] = imp
     return imp
 
@@ -658,25 +644,14 @@ def record_combat_card(
     runtime: dict,
     power: str,
     card_title: str,
-    *,
-    event_effects: Optional[List[str]] = None,
-    draw_allowed: int = 0,
 ) -> dict:
-    """Record a Response or Combat card played during the active impulse without overwriting the impulse card."""
+    """Record a Response, Combat, or off-turn card played during the active impulse without overwriting the impulse card."""
     imp = runtime.get("impulse")
     if not isinstance(imp, dict):
         imp = default_impulse_ledger(runtime.get("activePower"))
     cards = list(imp.get("combatCards") or [])
     cards.append({"power": power, "card": card_title})
     imp["combatCards"] = cards
-    if event_effects:
-        existing = list(imp.get("eventEffects") or [])
-        for ef in event_effects:
-            if ef not in existing:
-                existing.append(ef)
-        imp["eventEffects"] = existing
-    if draw_allowed > 0:
-        imp["drawAllowed"] = int(imp.get("drawAllowed") or 0) + int(draw_allowed)
     runtime["impulse"] = imp
     return imp
 

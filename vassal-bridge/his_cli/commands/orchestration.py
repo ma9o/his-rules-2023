@@ -88,6 +88,7 @@ from .context import (
     CliContext,
     SubparserAdder,
     emit_override_audit,
+    emit_rule_warnings,
     format_runtime_status_lines,
     is_gm_caller,
     match_hand_card,
@@ -412,7 +413,9 @@ def _relaunch_cmd_for_harness(
     quoted_root = shlex.quote(root_dir)
     role_env = f"HIS_ROLE={shlex.quote(role)}"
     if harness == "codex":
-        return f"cd {quoted_root} && {role_env} {codex_cmd}"
+        extra = "" if "--no-daemon" in codex_cmd else " --no-daemon"
+        role_cfg = shlex.quote(f'shell_environment_policy.set.HIS_ROLE="{role}"')
+        return f"cd {quoted_root} && {role_env} {codex_cmd}{extra} -c {role_cfg}"
     if harness == "agy":
         return f"cd {quoted_root} && {role_env} {agy_cmd}"
     if harness == "claude":
@@ -986,7 +989,7 @@ def reset_panes(
 
 
 _EXPLICIT_REACT_TAILS: Dict[str, str] = {
-    "debate_german": 'or `"[HERE I STAND]"`.',
+    "debate_german": 'or `./his respond --card "Here I Stand"`.',
     "event": 'or `"[RESPONSE] ..."`.',
     "papal_bull_cranmer": 'or `"[RESPONSE] ..."`.',
     "halleys_comet": 'or `"[RESPONSE] ..."`.',
@@ -1276,7 +1279,15 @@ def check_reactions(
 
     ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
     body_desc = clean_announce or prompt_note or clean_label
-    extra_q = f" {prompt_note}" if (clean_announce and prompt_note) else ""
+    extra_q = (
+        f" {prompt_note}"
+        if (clean_announce and prompt_note and norm_key(prompt_note) != norm_key(clean_announce))
+        else ""
+    )
+
+    def _end_punct(text: str) -> str:
+        t = text.rstrip()
+        return t if (not t or t[-1] in ".!?") else f"{t}."
 
     def _build_deliveries(reply_owner_role: str) -> List[Tuple[str, str, str]]:
         out: List[Tuple[str, str, str]] = []
@@ -1285,9 +1296,9 @@ def check_reactions(
             is_explicit = role in explicit_ai
             hint = _react_reply_hint(norm_trigger, is_explicit, reply_cmd)
             if is_explicit:
-                msg_txt = f"[REACT from {from_role} | {clean_label}] {body_desc}{ctx_str}.{extra_q} {hint}"
+                msg_txt = f"[REACT from {from_role} | {clean_label}] {_end_punct(body_desc + ctx_str)}{extra_q} {hint}"
             else:
-                msg_txt = f"[RESPONSE CHECK from {from_role} | {clean_label}] {body_desc}.{extra_q} {hint}"
+                msg_txt = f"[RESPONSE CHECK from {from_role} | {clean_label}] {_end_punct(body_desc)}{extra_q} {hint}"
             out.append((role, panes[role], msg_txt))
         return out
 
@@ -2283,9 +2294,7 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     if args.phase:
         req_phase = args.phase.strip().lower()
         if not is_gm_caller(ctx) and not force and rt_phase in ("action", "spring", "dow") and req_phase != rt_phase:
-            return print_blockers_and_fail([
-                f"Phase guardrail: runtime phase is '{rt_phase}', cannot pass `--phase {req_phase}` (pass --override to force)."
-            ])
+            emit_rule_warnings([f"Phase check: runtime phase is '{rt_phase}', passing `--phase {req_phase}`."])
         phase = req_phase
     else:
         phase = rt_phase if rt_phase in ("action", "spring", "dow") else "action"
@@ -2299,9 +2308,8 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         if phase == "action" and not args.passed and active_p == from_role:
             imp_pre = rt_pre.get("impulse") or {}
             if not (imp_pre.get("power") == from_role and imp_pre.get("card")):
-                return print_blockers_and_fail([
-                    f"Rule 11 impulse guardrail: {from_role} has not played a card this impulse — "
-                    "play a card via `./his play`, pass explicitly with `--passed`, or pass `--override`."
+                emit_rule_warnings([
+                    f"Rule 11 check: no impulse card recorded for {from_role} before `./his next` (verify card was played or use `--passed`)."
                 ])
 
     summary = sanitize_single_line(" ".join(args.summary)) if args.summary else ""
@@ -2395,14 +2403,15 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         print(human_print)
         return 0
 
+    sum_p = clean_sum if (not clean_sum or clean_sum[-1] in ".!?") else f"{clean_sum}."
     if phase == "spring":
-        chat_line = f"@{next_power} {clean_sum} Your Spring Deployment!"
+        chat_line = f"@{next_power} {sum_p} Your Spring Deployment!"
         ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
     elif phase == "dow":
-        chat_line = f"@{next_power} {clean_sum} Your Declarations of War!"
+        chat_line = f"@{next_power} {sum_p} Your Declarations of War!"
         ok_prefix = f"Baton passed ({phase}) -> @{next_power}"
     else:
-        chat_line = f"@{next_power} {clean_sum}{skip_note} Your impulse!"
+        chat_line = f"@{next_power} {sum_p}{skip_note} Your impulse!"
         ok_prefix = f"Baton passed -> @{next_power}{skip_note}"
 
     if args.dry_run:

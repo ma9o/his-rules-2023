@@ -283,13 +283,9 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
     cp_warn: Optional[str] = None
     cp_summary = ""
     if not is_free:
-        def _upd(rt: dict) -> Tuple[dict, Optional[str]]:
-            imp, w = record_impulse_cp(rt, cp_power, plan["cpCost"])
-            if plan["startsSiege"] and plan["dest"] not in imp["siegesStarted"]:
-                imp["siegesStarted"].append(plan["dest"])
-            return imp, w
-
-        upd_res = update_impulse_runtime(ctx.session_path, ctx.session, _upd)
+        upd_res = update_impulse_runtime(
+            ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, plan["cpCost"])
+        )
         if upd_res:
             imp, cp_warn = upd_res
             cp_summary = format_cp_summary(imp)
@@ -614,13 +610,6 @@ def cmd_deploy(args: argparse.Namespace, ctx: CliContext) -> int:
     )
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    if args.spring_prep and not is_gm_caller(ctx) and not force:
-        sp_powers = list(((rt_pre or {}).get("turnEvents") or {}).get("springPreparations") or [])
-        if power not in sp_powers and ctx.caller_role not in sp_powers:
-            raise PermissionError(
-                "Spring Preparations guardrail: `--spring-prep` requires playing 'Spring Preparations' first (pass --force to override)."
-            )
-
     leaders = _parse_leaders_arg(args.leaders)
     try:
         plan = plan_deploy(
@@ -893,7 +882,7 @@ def execute_intercept_or_avoid(
     print(f"  Force:   {plan['movingTotal']} unit(s) {plan['movingCounts']} | leaders: {ldr_s} | battle={plan['battleRating']:+d}{cav_s} | mod={plan['mod']:+d} | need {max(2, plan['needed2d6'])}+ on 2d6")
     if is_naval:
         trig = "naval_intercept" if mode == "intercept" else "naval_avoid"
-        print(f"  Hint:    Response card 'Professional Rowers' (+/-2 to naval intercept/avoid) may be played before rolling (`./his react --trigger {trig}`).")
+        print(f"  Hint:    Response card 'Professional Rowers' (+/-2 to naval intercept/avoid) may be played after rolling (`./his react --trigger {trig}`).")
     if roll_res:
         verdict = "SUCCESS!" if roll_res["success"] else "FAILED (< 9)"
         app_s = " [MOVED IN VASSAL]" if applied else (" (pass without `--no-apply` to move stack)" if roll_res["success"] else "")
@@ -1264,13 +1253,7 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
     )
     cp_power = diplo.major_controller(attacker) if attacker not in MAJOR_POWERS else attacker
 
-    sieges_started: List[str] = []
     rt_cur = load_runtime_optional(ctx, ignore_errors=True)
-    if rt_cur is not None:
-        imp = rt_cur.get("impulse") or {}
-        if imp.get("power") in (attacker, cp_power):
-            sieges_started = list(imp.get("siegesStarted") or [])
-
     try:
         info = compute_assault(
             live_map,
@@ -1278,7 +1261,6 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
             args.space,
             attacker,
             schmalkaldic_active=sl_active,
-            sieges_started_this_impulse=sieges_started,
             att_mod=int(args.att_mod),
             def_mod=int(args.def_mod),
         )
@@ -1723,6 +1705,7 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
         "plans": plans,
         "removed": [x for p in plans for x in p["removed"]],
         "added": [x for p in plans for x in p["added"]],
+        "flipped": [x for p in plans for x in (p.get("flipped") or [])],
         "actions": all_actions,
     }
 
@@ -1732,7 +1715,8 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
             return 0
         loc_lbl = sp_name or sea_name
         for sp_p in plans:
-            print(f"[DRY-RUN] Adjust {power} {sp_p['kind']} at {loc_lbl} (delta={sp_p['delta']:+d}): remove={sp_p['removed'] or '(none)'} | add={sp_p['added'] or '(none)'}")
+            flp_s = f" | flip={sp_p['flipped']}" if sp_p.get("flipped") else ""
+            print(f"[DRY-RUN] Adjust {power} {sp_p['kind']} at {loc_lbl} (delta={sp_p['delta']:+d}): remove={sp_p['removed'] or '(none)'} | add={sp_p['added'] or '(none)'}{flp_s}")
         print(f"  Batch:  {len(all_actions)} step(s)")
         print_validation_lines(val)
         return 0
@@ -1747,9 +1731,11 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
         f"{p['delta']:+d} {p['kind']}" + (f" ({p['currentTotal']} -> {p['targetTotal']})" if "currentTotal" in p else "")
         for p in plans
     )
+    flp_cnt = len(primary_plan.get("flipped") or [])
+    flp_tail = f", flipped={flp_cnt}" if flp_cnt else ""
     print(
         f"Adjusted {power} at {loc_lbl}: {parts_s} "
-        f"(removed={len(primary_plan['removed'])}, added={len(primary_plan['added'])}, logSeq=#{resp.get('logSeq', '?')})"
+        f"(removed={len(primary_plan['removed'])}, added={len(primary_plan['added'])}{flp_tail}, logSeq=#{resp.get('logSeq', '?')})"
     )
     print_validation_lines(val)
     return 0

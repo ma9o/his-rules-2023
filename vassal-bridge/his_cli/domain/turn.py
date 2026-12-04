@@ -866,14 +866,16 @@ def compute_sitrep_alerts(
 ) -> List[str]:
     """Generate compact, high-signal alerts for `./his sitrep`."""
     alerts: List[str] = []
-    if hand_pieces:
-        pass_chk = check_pass_legality(power, hand_pieces, rulers, tables=tables)
-        if not pass_chk["legal"]:
-            alerts.append("Cannot pass yet: " + "; ".join(pass_chk["reasons"]))
+    cur_phase = str((runtime or {}).get("phase") or "action").strip().lower()
+    if cur_phase == "action":
+        if hand_pieces:
+            pass_chk = check_pass_legality(power, hand_pieces, rulers, tables=tables)
+            if not pass_chk["legal"]:
+                alerts.append("Cannot pass yet: " + "; ".join(pass_chk["reasons"]))
+            else:
+                alerts.append(f"Passing legal ({pass_chk['handCount']} <= Admin {pass_chk['adminRating']})")
         else:
-            alerts.append(f"Passing legal ({pass_chk['handCount']} <= Admin {pass_chk['adminRating']})")
-    else:
-        alerts.append("Hand empty (auto-pass in Action Phase)")
+            alerts.append("Hand empty (auto-pass in Action Phase)")
 
     if forces.get("sieges"):
         alerts.append("Sieges: " + ", ".join(forces["sieges"]))

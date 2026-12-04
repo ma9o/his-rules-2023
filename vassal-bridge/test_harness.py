@@ -694,10 +694,10 @@ class TestUnifiedCliE2E(unittest.TestCase):
             rt = bridge_common.load_runtime(self.cfg_path, self.session)
             self.assertEqual(rt["impulsePassers"], [])
 
-            # Passing mismatched --phase spring during 'action' phase is blocked for Power AI
-            rc_bad_ph, _, err_bad_ph = _run_his(["--config", self.cfg_path, "next", "--phase", "spring", "Deployed"], {"HIS_ROLE": "Papacy"})
-            self.assertEqual(rc_bad_ph, 2)
-            self.assertIn("Phase guardrail", err_bad_ph)
+            # Passing mismatched --phase spring during 'action' phase emits advisory WARN (does not hard-block)
+            rc_bad_ph, _, err_bad_ph = _run_his(["--config", self.cfg_path, "next", "--phase", "spring", "--dry-run", "Deployed"], {"HIS_ROLE": "Papacy"})
+            self.assertEqual(rc_bad_ph, 0)
+            self.assertIn("WARN: Phase check", err_bad_ph)
 
             # Spring phase baton from Papacy ends round (skips Protestant!)
             bridge_common.update_impulse_runtime(
@@ -1012,13 +1012,13 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         self.assertEqual({r for r, _ in targets2}, {"France", "Papacy"})
 
     def test_diplo_mark_and_activate_minor(self):
-        # DOW during Action Phase without an Event is blocked for Power AI
+        # DOW during Action Phase emits advisory Phase check WARN (still executes for Event DOWs)
         rc_blk, _, err_blk = _run_his(
             ["--config", self.cfg_path, "diplo-mark", "England", "Scotland", "--war"],
             env_extra={"HIS_ROLE": "England"},
         )
-        self.assertEqual(rc_blk, 2)
-        self.assertIn("Phase guardrail", err_blk)
+        self.assertEqual(rc_blk, 0)
+        self.assertIn("WARN: Phase check", err_blk)
 
         # During DOW phase, England can declare war on Scotland cleanly
         bridge_common.update_impulse_runtime(
@@ -1043,39 +1043,33 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         self.assertIn("Zara", out2)
 
     def test_self_only_draw_guardrails(self):
-        # France cannot self-draw without an active card-draw Event/Chateau/Response effect
-        rc0, _, err0 = _run_his(["--config", self.cfg_path, "draw", "1"], env_extra={"HIS_ROLE": "France"})
-        self.assertEqual(rc0, 2)
-        self.assertIn("draw guardrail", err0)
-
-        # With an Event/drawAllowed active, France draws 1 card into own hand -> OK
-        bridge_common.update_impulse_runtime(
-            self.cfg_path, self.session,
-            lambda rt: bridge_common.record_impulse_card(rt, "France", "Fuggers", None, card_mode="event", draw_allowed=2),
-        )
+        # France draws 1 card into own hand directly (no stateful drawAllowed gate)
         rc, out, err = _run_his(["--config", self.cfg_path, "draw", "1"], env_extra={"HIS_ROLE": "France"})
         self.assertEqual(rc, 0, err)
         self.assertIn("Drew 1 card(s)", out)
 
-        # France tries to draw 3 cards -> blocked
-        rc2, _, err2 = _run_his(["--config", self.cfg_path, "draw", "3"], env_extra={"HIS_ROLE": "France"})
-        self.assertEqual(rc2, 2)
-        self.assertIn("1–2 cards", err2)
+        # France draws 3 cards -> executes with advisory Large draw WARN
+        rc2, out2, err2 = _run_his(["--config", self.cfg_path, "draw", "3"], env_extra={"HIS_ROLE": "France"})
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("Drew 3 card(s)", out2)
+        self.assertIn("WARN: Large draw", err2)
 
-        # France tries to draw into Ottoman hand -> blocked
-        rc3, _, err3 = _run_his(["--config", self.cfg_path, "draw", "1", "--to", "Ottoman"], env_extra={"HIS_ROLE": "France"})
-        self.assertEqual(rc3, 2)
-        self.assertIn("own hand", err3)
+        # France draws into Ottoman hand -> executes with advisory Cross-power draw WARN (and preserves fog-of-war)
+        rc3, out3, err3 = _run_his(["--config", self.cfg_path, "draw", "1", "--to", "Ottoman"], env_extra={"HIS_ROLE": "France"})
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("WARN: Cross-power draw", err3)
+        self.assertNotIn("Ottoman hand now has", out3)
 
     def test_two_stage_and_ai_debate(self):
         self.bridge.eligible_sides = ["Protestant"]
-        # Papacy cannot cherry-pick --attacker/--defender without Leipzig Debate / Here I Stand
-        rc_blk, _, err_blk = _run_his(
-            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Eck", "--defender", "Carlstadt", "--draw"],
+        # Explicit --attacker/--defender is permitted directly (e.g., Leipzig Debate / Here I Stand)
+        rc_exp, out_exp, err_exp = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Eck", "--defender", "Carlstadt", "--dry-run"],
             env_extra={"HIS_ROLE": "Papacy"},
         )
-        self.assertEqual(rc_blk, 3)
-        self.assertIn("drawn randomly", err_blk)
+        self.assertEqual(rc_exp, 0, err_exp)
+        self.assertIn("Eck", out_exp)
+        self.assertIn("Carlstadt", out_exp)
 
         # Papacy runs stateful random AI-vs-AI debate --draw when Human is Hapsburgs
         rc, out, err = _run_his(
@@ -1149,25 +1143,22 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("Reformation at Leipzig", out)
 
-        # Second attempt on same space in same impulse is BLOCKED
+        # Second attempt on same space in same impulse emits advisory WARN (does not hard-block)
         rc2, _, err2 = _run_his(
             ["--config", self.cfg_path, "refo", "Leipzig", "--roll"],
             env_extra={"HIS_ROLE": "Protestant"},
         )
-        self.assertEqual(rc2, 2)
+        self.assertEqual(rc2, 0, err2)
         self.assertIn("already targeted", err2)
 
     def test_battle_assault_same_impulse_block_and_piracy(self):
-        # Mark Milan as siege started this impulse -> assault blocked by Rule 15.1
-        bridge_common.save_runtime_atomic(self.cfg_path, {
-            "impulse": {"power": "France", "siegesStarted": ["Milan"]},
-        })
+        # Assault without valid LOC is still blocked pre-execution (physical/map check)
         rc, _, err = _run_his(
             ["--config", self.cfg_path, "assault", "Milan", "--roll"],
             env_extra={"HIS_ROLE": "France"},
         )
         self.assertEqual(rc, 2)
-        self.assertIn("two-impulse siege rule", err)
+        self.assertIn("Rule 15.1 LOC failed", err)
 
         # Ottoman piracy roll with 0 corsairs -> blocked pre-execution!
         rc_no_cor, _, err_no_cor = _run_his(
@@ -1190,10 +1181,10 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         self.assertIn("Ottoman Piracy: Ionian Sea vs Hapsburgs", out2)
 
     def test_track_vp_audit_new_world_and_turn_advance(self):
-        # Ottoman cannot edit France's Chateaux VP track without --force, while France (or GM) CAN adjust it directly
-        rc_blk, _, err_blk = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1"], env_extra={"HIS_ROLE": "Ottoman"})
-        self.assertEqual(rc_blk, 3)
-        self.assertIn("Power ownership guardrail", err_blk)
+        # Ottoman editing France's Chateaux VP track emits advisory Cross-power WARN (no hard-block)
+        rc_blk, _, err_blk = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1", "--dry-run"], env_extra={"HIS_ROLE": "Ottoman"})
+        self.assertEqual(rc_blk, 0)
+        self.assertIn("WARN: Cross-power action", err_blk)
 
         rc, out, err = _run_his(["--config", self.cfg_path, "track", "chateaux", "+1"], env_extra={"HIS_ROLE": "France"})
         self.assertEqual(rc, 0, err)
@@ -1443,20 +1434,7 @@ class TestOrthogonalFixes(unittest.TestCase):
             {"id": "hex_trier", "basicName": "", "name": "N", "location": "Trier", "properties": {"Status": "2", "Unrest": "N"}},
             {"id": "elec_trier", "basicName": "Protestant 1/2", "name": "1 Protestant regular", "zone": "Electorate Display", "location": "ElecTrier", "properties": {}},
         ])
-        # Arbitrary religious flip without a debate win or religious Event is blocked for Power AI
-        rc_blk, _, err_blk = _run_his(["--config", self.cfg_path, "flip", "Trier", "--religion", "Protestant"], {"HIS_ROLE": "Protestant"})
-        self.assertEqual(rc_blk, 2)
-        self.assertIn("Rule 18 guardrail", err_blk)
-
-        # Grant 2 German debate flips to Protestant -> pre-SL flip succeeds and auto-deploys Electorate regular
-        def _grant_flips(rt):
-            imp = bridge_common.default_impulse_ledger("Protestant")
-            imp["debateFlipsRemaining"] = 2
-            imp["debateFlipsPower"] = "Protestant"
-            imp["debateFlipsZone"] = "German"
-            rt["impulse"] = imp
-
-        bridge_common.update_impulse_runtime(self.cfg_path, self.session, _grant_flips)
+        # Pre-SL religious flip succeeds directly and auto-deploys Electorate regular (no stateful debateFlips gate)
         rc, out, err = _run_his(["--config", self.cfg_path, "flip", "Trier", "--religion", "Protestant"], {"HIS_ROLE": "Protestant"})
         self.assertEqual(rc, 0, err)
         self.assertIn("deployed Electorate troops", out)
@@ -1525,9 +1503,10 @@ class TestOrthogonalFixes(unittest.TestCase):
         elig_reqs = [b for m, p, b in self.bridge.requests if p == "/api/reactions/eligible"]
         self.assertTrue(elig_reqs and elig_reqs[0].get("isNonPapalHome") is True)
 
-        # 3. Playing a second impulse card in the same impulse is BLOCKED (Rule 11)
+        # 3. Playing a second impulse card in the same impulse emits advisory WARN (does not hard-block)
         rc_dup, _, err_dup = _run_his(["--config", self.cfg_path, "play", "Clement VII", "--as", "mandatory"], {"HIS_ROLE": "France"})
-        self.assertEqual(rc_dup, 2)
+        self.assertEqual(rc_dup, 0)
+        self.assertIn("WARN:", err_dup)
         self.assertIn("already played", err_dup)
 
         # On a fresh impulse, Mandatory Event seeds impulse CP ledger cleanly
@@ -2487,13 +2466,13 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_deploy_spring_and_winter_with_posthoc_validation(self):
-        # Spring Deployment during 'action' phase is blocked for Power AI
+        # Spring Deployment during 'action' phase emits advisory Phase check WARN (does not hard-block)
         rc_ph, _, err_ph = _run_his(
             ["--config", self.cfg_path, "deploy", "Paris", "Dijon", "--units", "2reg"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_ph, 2)
-        self.assertIn("Phase guardrail", err_ph)
+        self.assertEqual(rc_ph, 0)
+        self.assertIn("WARN: Phase check", err_ph)
 
         # In 'spring' phase: legal Spring Deployment Paris -> Dijon (1-hop friendly road, 2/4 cap)
         bridge_common.update_impulse_runtime(
@@ -2560,13 +2539,13 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.assertIn("3 CP", out)
         self.assertIn("Validation: OK", out)
 
-        # 2. Second build would push CP to 5/3 -> BLOCKED pre-execution for Power AI!
+        # 2. Second build pushing CP to 5/3 emits advisory Rule 11 CP check WARN (does not hard-block)
         rc2, _, err2 = _run_his(
             ["--config", self.cfg_path, "build", "Paris", "--units", "1reg"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc2, 2)
-        self.assertIn("CP budget", err2)
+        self.assertEqual(rc2, 0)
+        self.assertIn("WARN: Rule 11 CP check", err2)
 
         # 3. Raw `./his move` is unlocked for Power AI & reports Rule 13.1 post-hoc violation
         rc3, out3, err3 = _run_his(
@@ -2915,18 +2894,21 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertIn({"op": "property", "name": "GermanBibleCP", "value": 1, "actor": "Protestant"}, batch_actions)
         self.assertEqual(data["cpCost"], 1)
 
-        # 3. St. Peter's 5 CP -> +1 VP rollover: overspending 3 > 2 CP budget is BLOCKED for Papacy
+        # 3. St. Peter's 5 CP -> +1 VP rollover: overspending 3 > 2 CP budget emits advisory WARN
         self.bridge.requests.clear()
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "Test Card", 2)
         )
         rc_sp_blk, _, err_sp_blk = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3"], {"HIS_ROLE": "Papacy"})
-        self.assertEqual(rc_sp_blk, 2)
-        self.assertIn("CP budget", err_sp_blk)
+        self.assertEqual(rc_sp_blk, 0)
+        self.assertIn("WARN: Rule 11 CP check", err_sp_blk)
 
-        # With sufficient 4 CP budget, cur=2 + 3 rolls over cleanly (2x Remove CP + 1x Add VP; VP 1 -> 2)
+        # With sufficient 4 CP budget on a fresh impulse, cur=2 + 3 rolls over cleanly (2x Remove CP + 1x Add VP; VP 1 -> 2)
         bridge_common.update_impulse_runtime(
-            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "Papacy", "Papal Card", 4)
+            self.cfg_path, self.session, lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Papal Card", 4),
+            ),
         )
         rc_sp, out_sp, err_sp = _run_his(["--config", self.cfg_path, "track", "stpeters-cp", "+3", "--json"], {"HIS_ROLE": "Papacy"})
         self.assertEqual(rc_sp, 0, err_sp)
@@ -3097,7 +3079,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertFalse(pl["validation"]["ok"])
         self.assertTrue(any("Home card" in v for v in pl["validation"]["violations"]))
 
-        # 2. cmd_refo: Power AI auto-charges 2 CP bundle (blocked on 1 CP budget); GM `--cp 2` reports post-hoc violation
+        # 2. cmd_refo: Power AI auto-charges 2 CP bundle (emits advisory WARN on 1 CP budget); GM `--cp 2` reports post-hoc violation
         self.bridge.map_pieces.extend([
             {"id": "hex_leip2", "name": "N", "basicName": "", "location": "Leipzig", "properties": {"Status": "2", "Unrest": "N"}},
             {"id": "hex_witt2", "name": "N", "basicName": "", "location": "Wittenberg", "properties": {"Status": "16", "Unrest": "N"}},
@@ -3109,8 +3091,8 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
             ["--config", self.cfg_path, "refo", "Leipzig", "--roll"],
             {"HIS_ROLE": "Protestant"},
         )
-        self.assertEqual(rc_rf_ai, 2)
-        self.assertIn("CP budget", err_rf_ai)
+        self.assertEqual(rc_rf_ai, 0)
+        self.assertIn("WARN: Rule 11 CP check", err_rf_ai)
 
         rc_rf, out_rf, err_rf = _run_his(
             ["--config", self.cfg_path, "refo", "Leipzig", "--roll", "--cp", "2", "--json"],
@@ -3218,7 +3200,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
 
     def test_orchestrator_react_hints_watcher_defaults_and_docs_size(self):
         # 1. Trigger-specific react hints
-        self.assertIn("[HERE I STAND]", orchestration._react_reply_hint("debate_german", True, "./his send --to GM"))
+        self.assertIn('./his respond --card "Here I Stand"', orchestration._react_reply_hint("debate_german", True, "./his send --to GM"))
         self.assertIn("[COMBAT CARD]", orchestration._react_reply_hint("field_battle_combat", True, "./his send --to France"))
         self.assertIn("Professional Rowers", orchestration._react_reply_hint("naval_intercept", True, "./his send --to Ottoman"))
         self.assertIn("[INTERCEPT]", orchestration._react_reply_hint("naval_move", True, "./his send --to Ottoman"))
@@ -3822,15 +3804,15 @@ class TestActionSpaceHardening(unittest.TestCase):
             {"id": "hex_dij", "basicName": "", "name": "N", "location": "Dijon", "zone": "", "properties": {"Status": "4", "Unrest": "N"}},
         ])
 
-        # 1. Cross-power march of non-allied Hapsburgs is FORBIDDEN for France
+        # 1. Cross-power march of non-allied Hapsburgs emits advisory WARN (and still blocks on physical war legality)
         rc_x, _, err_x = _run_his(
             ["--config", self.cfg_path, "march", "Vienna", "Pressburg", "--units", "2reg", "--power", "Hapsburgs"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_x, 3)
-        self.assertIn("Power ownership guardrail", err_x)
+        self.assertEqual(rc_x, 2)
+        self.assertIn("WARN: Cross-power action", err_x)
 
-        # 2. Out-of-turn action when activePower == Ottoman is BLOCKED for France
+        # 2. Out-of-turn action when activePower == Ottoman emits advisory Turn-order WARN
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session, lambda rt: bridge_common.set_active_power(rt, "Ottoman", phase="action")
         )
@@ -3838,10 +3820,10 @@ class TestActionSpaceHardening(unittest.TestCase):
             ["--config", self.cfg_path, "march", "Paris", "Dijon", "--units", "2reg"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_oot, 2)
-        self.assertIn("Turn-order guardrail", err_oot)
+        self.assertEqual(rc_oot, 0)
+        self.assertIn("WARN: Turn-order check", err_oot)
 
-        # 3. Active impulse without playing a card -> spending CP & `next` (non-pass) both BLOCKED
+        # 3. Active impulse without playing a card -> spending CP & `next` (non-pass) emit advisory Rule 11 WARNs
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="France")
         )
@@ -3849,16 +3831,19 @@ class TestActionSpaceHardening(unittest.TestCase):
             ["--config", self.cfg_path, "march", "Paris", "Dijon", "--units", "2reg"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_nc, 2)
-        self.assertIn("not played a card", err_nc)
+        self.assertEqual(rc_nc, 0)
+        self.assertIn("WARN: Rule 11 CP check", err_nc)
 
-        rc_nx, _, err_nx = _run_his(["--config", self.cfg_path, "next", "Done"], {"HIS_ROLE": "France"})
-        self.assertEqual(rc_nx, 2)
-        self.assertIn("not played a card", err_nx)
+        rc_nx, _, err_nx = _run_his(["--config", self.cfg_path, "next", "--dry-run", "Done"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc_nx, 0)
+        self.assertIn("WARN: Rule 11 check: no impulse card recorded", err_nx)
 
-        # 4. Allied minor march: with France 2-CP card played, France CAN march Scotland and France pays 1 CP!
+        # 4. Allied minor march: with France 2-CP card played on fresh impulse, France CAN march Scotland and France pays 1 CP!
         bridge_common.update_impulse_runtime(
-            self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "France", "Card", 2, card_mode="cp")
+            self.cfg_path, self.session, lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="France"),
+                bridge_common.record_impulse_card(rt, "France", "Card", 2, card_mode="cp"),
+            ),
         )
         rc_am, out_am, err_am = _run_his(
             ["--config", self.cfg_path, "march", "Edinburgh", "Stirling", "--units", "2reg", "--power", "Scotland"],
@@ -3870,7 +3855,7 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.assertEqual(rt["impulse"]["power"], "France")
         self.assertEqual(rt["impulse"]["cpSpent"], 1)
 
-        # 5. Playing card as Event (0 CP) blocks subsequent CP-spending march by default, but --free / --force overrides!
+        # 5. Playing card as Event (0 CP) emits advisory WARN on subsequent CP-spending march, while --free stays quiet!
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session,
             lambda rt: (
@@ -3882,7 +3867,8 @@ class TestActionSpaceHardening(unittest.TestCase):
             ["--config", self.cfg_path, "march", "Paris", "Dijon", "--units", "2reg"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_ev, 2)
+        self.assertEqual(rc_ev, 0)
+        self.assertIn("WARN: Rule 11 CP check", err_ev)
         self.assertIn("as Event", err_ev)
 
         rc_ev_free, out_ev_free, err_ev_free = _run_his(
@@ -3890,6 +3876,7 @@ class TestActionSpaceHardening(unittest.TestCase):
             {"HIS_ROLE": "France"},
         )
         self.assertEqual(rc_ev_free, 0, err_ev_free)
+        self.assertEqual(err_ev_free, "")
         self.assertIn("Marched France: Paris -> Dijon", out_ev_free)
 
     def test_naval_cp_tracking_cav_auto_mod_and_rule13_avoid_fix(self):
@@ -3969,10 +3956,11 @@ class TestActionSpaceHardening(unittest.TestCase):
                 {"name": "Give to England", "enabled": True},
             ],
         })
-        # 1. --give blocked when diplomacyOpen=False
+        # 1. --give when diplomacyOpen=False emits advisory Rule 9.1 WARN (still executes for Event card transfers)
         rc_g, _, err_g = _run_his(["--config", self.cfg_path, "play", "Fuggers", "--give", "England"], {"HIS_ROLE": "France"})
-        self.assertEqual(rc_g, 2)
-        self.assertIn("diplomacyOpen=true", err_g)
+        self.assertEqual(rc_g, 0)
+        self.assertIn("WARN: Rule 9.1 check", err_g)
+        self.bridge.requests.clear()
 
         # 2. `play Fuggers --as event` WITHOUT `--react` auto-runs zero-leak Wartburg gate & holds!
         self.bridge.eligible_sides = ["Protestant"]
@@ -3993,7 +3981,8 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.assertEqual(rc_go, 0, err_go)
         self.assertIn("France executed 'Play as Event'", out_go)
         rt2 = bridge_common.load_runtime(self.cfg_path, self.session)
-        self.assertEqual(rt2["impulse"]["drawAllowed"], 2)
+        self.assertEqual(rt2["impulse"]["card"], "Fuggers")
+        self.assertEqual(rt2["impulse"]["cardMode"], "event")
 
     def test_refo_debater_validation_auto_bundles_jesuit_and_track_debater(self):
         self.bridge.map_pieces.extend([
@@ -4082,7 +4071,7 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.assertEqual(d_j["committedDebater"], "Loyola")
 
     def test_stateful_debate_campeggio_auto_ignore_new_world_draw_and_react_auto_leader(self):
-        # 1. Debate: Augsburg Confession gives Papal attacker -1d6; Campeggio 5-6 ignores Papal loss automatically!
+        # 1a. Map space 'Augsburg' alone must NOT falsely trigger Augsburg Confession (-1d6)
         self.bridge.religion_pieces = [
             {"id": "deb_camp", "basicName": "Campeggio", "name": "Uncommitted", "location": "Catholic Uncommitted", "properties": {"DebateVal": "2", "Religion": "Catholic", "Commitment": "Uncommitted"}},
             {"id": "deb_luth", "basicName": "Luther", "name": "Uncommitted", "location": "Lutheran Uncommitted", "properties": {"DebateVal": "4", "Religion": "Lutheran", "Commitment": "Uncommitted"}},
@@ -4092,7 +4081,29 @@ class TestActionSpaceHardening(unittest.TestCase):
             self.cfg_path, self.session, lambda rt: (
                 bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
                 bridge_common.record_impulse_card(rt, "Papacy", "Debate Card", 4, card_mode="cp"),
-                rt.setdefault("turnEvents", {}).__setitem__("augsburgConfession", True),
+            ),
+        )
+        rc_d0, out_d0, err_d0 = _run_his(
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--attacker", "Campeggio", "--defender", "Luther", "--dry-run", "--json"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_d0, 0, err_d0)
+        dd0 = json.loads(out_d0)
+        self.assertEqual(dd0["attDice"], 5)  # 2 + 3 = 5 (Augsburg map space is NOT Augsburg Confession!)
+
+        # 1b. Debate: Augsburg Confession Map marker gives Papal attacker -1d6; Campeggio 5-6 ignores Papal loss automatically!
+        self.bridge.map_pieces.append({
+            "id": "mk_augs_conf",
+            "basicName": "Augsburg Confession",
+            "name": "Augsburg Confession",
+            "location": "Augsburg Confession",
+            "zone": "",
+            "properties": {},
+        })
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Debate Card", 4, card_mode="cp"),
             ),
         )
         rc_d1, out_d1, err_d1 = _run_his(["--config", self.cfg_path, "debate", "--zone", "German", "--draw", "--json"], {"HIS_ROLE": "Papacy"})
@@ -4100,9 +4111,10 @@ class TestActionSpaceHardening(unittest.TestCase):
         dd1 = json.loads(out_d1)
         self.assertEqual(dd1["attDice"], 4)  # 2 + 3 - 1 (Augsburg Confession) = 4!
 
-        # Re-drawing in same impulse is BLOCKED
+        # Re-drawing in same impulse emits advisory Rule 18.5 WARN (does not hard-block)
         rc_d2, _, err_d2 = _run_his(["--config", self.cfg_path, "debate", "--zone", "German", "--draw"], {"HIS_ROLE": "Papacy"})
-        self.assertEqual(rc_d2, 2)
+        self.assertEqual(rc_d2, 0)
+        self.assertIn("WARN: Rule 18.5 check", err_d2)
         self.assertIn("already drawn", err_d2)
 
         # Resolve with Campeggio rolling [5] -> Papal loss IGNORED (0 flips, no Disgraced!)
@@ -4185,12 +4197,13 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.assertEqual(rc_adj, 0, err_adj)
         self.assertIn("4 -> 6", out_adj)
 
-        # 2. Cross-power march blocked by default, succeeds with --force
-        rc_m_blk, _, _ = _run_his(
+        # 2. Cross-power march warns on ownership + blocks on physical war legality, succeeds with --force
+        rc_m_blk, _, err_m_blk = _run_his(
             ["--config", self.cfg_path, "march", "Vienna", "Pressburg", "--units", "2reg", "--power", "Hapsburgs"],
             {"HIS_ROLE": "France"},
         )
-        self.assertEqual(rc_m_blk, 3)
+        self.assertEqual(rc_m_blk, 2)
+        self.assertIn("WARN: Cross-power action", err_m_blk)
 
         rc_m_ok, out_m_ok, err_m_ok = _run_his(
             ["--config", self.cfg_path, "march", "Vienna", "Pressburg", "--units", "2reg", "--power", "Hapsburgs", "--force", "--free"],
@@ -4742,6 +4755,208 @@ class TestStreamlinedHarnessActions(unittest.TestCase):
             self.assertEqual(od_role, "Papacy")
             self.assertIn("[ON-DECK]", od_msg)
             self.assertIn("READ-ONLY ONLY", od_msg)
+
+    def test_game7_fixes_and_simplification_regressions(self):
+        # 1. Codex launch command isolates from shared app-server-daemon and injects HIS_ROLE via shell_environment_policy
+        codex_cmd = orchestration._relaunch_cmd_for_harness("codex", "England", "/tmp/his")
+        self.assertIn("--no-daemon", codex_cmd)
+        self.assertIn('shell_environment_policy.set.HIS_ROLE="England"', codex_cmd)
+
+        # 2. 2P Variant card filter: card_meta_index() and `./his card` return 6P text for all 7 duplicate cards
+        by_num, _by_title = board.card_meta_index()
+        for num in (5, 13, 60, 63, 70, 71, 95):
+            self.assertFalse(by_num[num].get("variant2P"), f"Card #{num} should be 6P entry, not variant2P")
+        rc_c5, out_c5, err_c5 = _run_his(["--config", self.cfg_path, "card", "Papal Bull"], {"HIS_ROLE": "Papacy"})
+        self.assertEqual(rc_c5, 0, err_c5)
+        self.assertIn("Excommunicate", out_c5)
+        self.assertNotIn("2P Variant", out_c5)
+
+        # 3. Smart-quote normalization: typographic apostrophe matches ASCII card title
+        self.assertEqual(his_infra.norm_key("Luther\u2019s 95 Theses"), his_infra.norm_key("Luther's 95 Theses"))
+        rc_sq, out_sq, err_sq = _run_his(["--config", self.cfg_path, "card", "Luther\u2019s 95 Theses"], {"HIS_ROLE": "Protestant"})
+        self.assertEqual(rc_sq, 0, err_sq)
+        self.assertIn("Luther's 95 Theses", out_sq)
+
+        # 4. #8 Luther's 95 Theses: `--as mandatory` falls back to 'Play as Event', suppresses 0-CP note,
+        #    and seeds refoBonusDice=1 visible in `./his refo` preview BEFORE `--roll`!
+        self.bridge.extra_hands = {
+            "Protestant": [
+                {
+                    "id": "card_95t",
+                    "name": "Luther's 95 Theses",
+                    "basicName": "Luther's 95 Theses",
+                    "properties": {"CP": "0", "Home": "0", "Card": "1"},
+                    "cardText": "5 Reformation attempts in German zone with +1 die.",
+                    "commands": [{"name": "Play as Event", "enabled": True}],
+                },
+                {
+                    "id": "card_his",
+                    "name": "Here I Stand",
+                    "basicName": "Here I Stand",
+                    "properties": {"CP": "5", "Home": "1", "Card": "0"},
+                    "cardText": "Substitute Luther into a German debate.",
+                    "commands": [{"name": "Play for CP", "enabled": True}, {"name": "Play as Event", "enabled": True}],
+                },
+            ],
+            "Papacy": [
+                {
+                    "id": "card_pap4",
+                    "name": "Papal Decree",
+                    "basicName": "Papal Decree",
+                    "properties": {"CP": "4", "Home": "0", "Card": "1"},
+                    "cardText": "4 CP test card.",
+                    "commands": [{"name": "Play for CP", "enabled": True}],
+                },
+            ],
+        }
+        self.bridge.map_pieces.extend([
+            {"id": "hex_leip_g7", "name": "N", "basicName": "", "location": "Leipzig", "properties": {"Status": "2", "Unrest": "N"}},
+            {"id": "hex_witt_g7", "name": "N", "basicName": "", "location": "Wittenberg", "properties": {"Status": "16", "Unrest": "N"}},
+        ])
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session, lambda rt: bridge_common.reset_impulse_ledger(rt, active_power="Protestant")
+        )
+        rc_95, out_95, err_95 = _run_his(
+            ["--config", self.cfg_path, "play", "Luther\u2019s 95 Theses", "--as", "mandatory"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_95, 0, err_95)
+        self.assertIn("Play as Event", out_95)
+        self.assertNotIn("ensure both Event and CP are applied", out_95)
+
+        rc_rp, out_rp, err_rp = _run_his(
+            ["--config", self.cfg_path, "refo", "Leipzig", "--json"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_rp, 0, err_rp)
+        rp_data = json.loads(out_rp)
+        self.assertEqual(rp_data["eventBonusDice"], 1)  # seeded by #8 Luther's 95 Theses!
+        self.assertEqual(rp_data["protestantTotalDice"], rp_data["protestantBaseDice"] + rp_data["protestantBonusDice"])
+
+        # 5. Off-turn `respond --card "Here I Stand"` uses Play as Event fallback & does NOT clobber active Papacy impulse!
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="Papacy"),
+                bridge_common.record_impulse_card(rt, "Papacy", "Papal Decree", 4, card_mode="cp"),
+            ),
+        )
+        self.bridge.eligible_sides = ["Protestant"]
+        delivered = []
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_dr, out_dr, err_dr = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "debate_german", "--announce", "Papacy debates in German zone?"],
+                {"HIS_ROLE": "Papacy"},
+            )
+            self.assertEqual(rc_dr, 0, err_dr)
+            # No double punctuation ('?.' or '..' after announce) in react prompt!
+            self.assertTrue(delivered)
+            self.assertNotIn("?.", delivered[-1][2])
+            self.assertIn("Papacy debates in German zone? Do you play", delivered[-1][2])
+
+            rc_his, out_his, err_his = _run_his(
+                ["--config", self.cfg_path, "respond", "--card", "Here I Stand"],
+                {"HIS_ROLE": "Protestant"},
+            )
+            self.assertEqual(rc_his, 0, err_his)
+            self.assertIn("[HERE I STAND]", delivered[-1][2])
+
+        rt_after_his = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertEqual(rt_after_his["impulse"]["power"], "Papacy")
+        self.assertEqual(rt_after_his["impulse"]["card"], "Papal Decree")
+        self.assertEqual(rt_after_his["impulse"]["cpBudget"], 4)
+        self.assertTrue(any(c["power"] == "Protestant" and c["card"] == "Here I Stand" for c in rt_after_his["impulse"]["combatCards"]))
+
+        # Papacy's `./his next` succeeds with zero warnings and clean single punctuation!
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
+            rc_pn, out_pn, err_pn = _run_his(
+                ["--config", self.cfg_path, "next", "Debate done"],
+                {"HIS_ROLE": "Papacy"},
+            )
+        self.assertEqual(rc_pn, 0, err_pn)
+        self.assertEqual(err_pn, "")
+        chat_msgs = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
+        self.assertTrue(any("Debate done." in m and ".." not in m for m in chat_msgs))
+
+        # 6. `leader Luther --excommunicate` targets Map Reformer (no DebateVal), NOT Religion Debater!
+        self.bridge.map_pieces.append({
+            "id": "ref_luth_map",
+            "basicName": "Luther",
+            "name": "Luther",
+            "location": "Wittenberg",
+            "zone": "",
+            "properties": {},
+            "commands": [{"name": "Excommunicate"}],
+        })
+        self.bridge.religion_pieces.append({
+            "id": "deb_luth_rel",
+            "basicName": "Luther",
+            "name": "Uncommitted",
+            "location": "Lutheran Uncommitted",
+            "zone": "Debaters",
+            "properties": {"DebateVal": "4", "Religion": "Lutheran", "Commitment": "Uncommitted"},
+            "commands": [{"name": "Excommunicate"}],
+        })
+        self.bridge.requests.clear()
+        rc_ex, out_ex, err_ex = _run_his(
+            ["--config", self.cfg_path, "leader", "Luther", "--excommunicate"],
+            {"HIS_ROLE": "Papacy"},
+        )
+        self.assertEqual(rc_ex, 0, err_ex)
+        batch_acts = [a for _, p, b in self.bridge.requests if p == "/api/batch" for a in (b.get("actions") or [])]
+        self.assertTrue(any(a.get("pieceId") == "ref_luth_map" and a.get("command") == "Excommunicate" for a in batch_acts))
+        self.assertFalse(any(a.get("pieceId") == "deb_luth_rel" for a in batch_acts))
+
+        # 7. 2-sided minor counter flip (`Hungary 2/4` -> Flip to 2 with empty pool; `-4reg` -> Eliminate)
+        self.bridge.map_pieces.extend([
+            {"id": "hex_buda", "name": "N", "basicName": "", "location": "Buda", "properties": {"Status": "7", "Unrest": "N"}},
+            {"id": "hun_24", "basicName": "Hungary 2/4", "name": "4 Hungarian regulars", "location": "Buda", "zone": "", "properties": {}},
+        ])
+        decoded_b, _ = board.decode_spaces({"pieces": self.bridge.map_pieces}, board.load_map_json())
+        plan_flip = board.plan_unit_adjustment(
+            decoded_b["Buda"], None, [], "Hungary", "regular", -2,
+            dest_payload={"map": "Map", "region": "Buda"}, actor="Ottoman",
+            commands_by_id={"hun_24": ["Flip", "Eliminate"]},
+        )
+        self.assertEqual(plan_flip["targetTotal"], 2)
+        self.assertEqual(plan_flip["flipped"], ["4->2 (hun_24)"])
+        self.assertEqual(plan_flip["actions"], [{"op": "command", "pieceId": "hun_24", "command": "Flip", "actor": "Ottoman"}])
+
+        plan_elim = board.plan_unit_adjustment(
+            decoded_b["Buda"], None, [], "Hungary", "regular", -4,
+            dest_payload={"map": "Map", "region": "Buda"}, actor="Ottoman",
+            commands_by_id={"hun_24": ["Flip", "Eliminate"]},
+        )
+        self.assertEqual(plan_elim["targetTotal"], 0)
+        self.assertEqual(plan_elim["actions"], [{"op": "command", "pieceId": "hun_24", "command": "Eliminate", "actor": "Ottoman"}])
+
+        # 8. `--side` alias on `forces` & `pool`
+        rc_fs, out_fs, err_fs = _run_his(["--config", self.cfg_path, "forces", "--side", "France"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_fs, 0, err_fs)
+        self.assertIn("France", out_fs)
+        rc_ps, out_ps, err_ps = _run_his(["--config", self.cfg_path, "pool", "--side", "France"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_ps, 0, err_ps)
+        self.assertIn("French regular", out_ps)
+        self.assertNotIn("Ottoman", out_ps)
+
+        # 9. `Cannot pass yet` sitrep alert is gated to phase=='action' only
+        al_spring = board.compute_sitrep_alerts(
+            "France", self.bridge.france_hand, {}, {},
+            runtime={"phase": "spring", "activePower": "France"},
+        )
+        self.assertFalse(any("Cannot pass yet" in a for a in al_spring))
+        al_action = board.compute_sitrep_alerts(
+            "France", self.bridge.france_hand, {}, {},
+            runtime={"phase": "action", "activePower": "France"},
+        )
+        self.assertTrue(any("Cannot pass yet" in a for a in al_action))
+
+        # 10. Professional Rowers timing hint says "after rolling" (not "before rolling")
+        with open(os.path.join(_SCRIPT_DIR, "his_cli", "commands", "military.py"), "r", encoding="utf-8") as mf:
+            mil_src = mf.read()
+        self.assertIn("may be played after rolling", mil_src)
+        self.assertNotIn("before rolling", mil_src)
 
 
 if __name__ == "__main__":

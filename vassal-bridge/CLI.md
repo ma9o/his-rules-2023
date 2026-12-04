@@ -19,10 +19,10 @@ Every tmux pane auto-detects its role via `HIS_ROLE` or `$TMUX_PANE` + `.his-ses
 
 ### Pre-Execution Guardrails, Audited Overrides & Impulse CP Tracking
 
-All mutating board verbs (`march`, `transport`, `sail`, `deploy`, `build`, `adjust`, `battle`, `assault`, `piracy`, `intercept`, `avoid`, `retreat`, `refo`, `debate`, `jesuit`, `debater`, `play`, `flip`, `leader`, `retrieve`, `capture-key`, `diplo-mark`, `activate-minor`, `track`, `draw`, `chateau`, `pregnancy`, `new-world --launch`) check rules, ownership (own power + allied minors), phase, `activePower` turn order, and CP budgets **before mutating VASSAL** to catch accidental mistakes (exit code `2` on rules/state block, `3` on ownership/fog-of-war block; `--dry-run` previews).
-- **Audited self-service overrides (`--override "<reason>"`):** Player AIs and GM can pass `--override "<reason>"` (implies `--force`; add `--free` when an event waives CP) or `--mod` / `--actor` when authorized by a card event, peace treaty, or edge case. Every `--override` posts a silent `[ACT] [OVERRIDE <Power> <cmd>] <reason>` entry to VASSAL chat, records it in runtime, and is surfaced in GM's `./his log --audit` (`--- Overrides (N) ---`). Legacy `--force` stays accepted.
+All mutating board verbs check physical/map legality (unknown spaces, insufficient units, illegal roads/passes, Rule 11 illegal pass, etc.) **before mutating VASSAL** (exit code `2` on structural/physical block, `3` on fog-of-war/GM-only block; `--dry-run` previews). Stateful CDG rule checks (cross-power mutations, phase/turn-order, CP overspend, repeat actions) emit advisory `WARN:` lines to stderr without hard-blocking card/event exceptions.
+- **Audited self-service overrides (`--override "<reason>"`):** Player AIs and GM can pass `--override "<reason>"` (implies `--force`/`--free`) or `--mod` / `--actor` when authorized by a card event, peace treaty, or edge case. Every `--override` posts a silent `[ACT] [OVERRIDE <Power> <cmd>] <reason>` entry to VASSAL chat, records it in runtime, and is surfaced in GM's `./his log --audit` (`--- Overrides (N) ---`). Legacy `--force` stays accepted.
 - **Fog-of-war & communication remain strictly enforced:** `--viewer` is enforced across all read/write endpoints including `/api/pieces/spawn` and `/api/batch` (no peeking at or spawning into rival hands or face-down decks; `move`/`command`/`delete` reject hidden pieces), and `--from` sender identity, `chat` attribution, and `diplomacyOpen` secret-chat gating remain enforced at all times.
-- Playing a card `--as cp`, `--as mandatory`, or CP-granting Home Event (`#2 Holy Roman Emperor`, `#3 Six Wives --dow`) seeds the impulse CP ledger and scoped event state; CP-spending verbs (`march`, `transport`, `sail`, `build`, `assault`, `piracy`, `refo` bundles, `debate`, `jesuit`, `track`, `flip --unrest clear`, `flip --controller` adjacent, `new-world --launch`) automatically debit CP (skip with `--free`).
+- Playing a card `--as cp`, `--as mandatory`, or CP-granting Home Event (`#2 Holy Roman Emperor`, `#3 Six Wives --dow`) seeds the impulse CP ledger (off-turn plays like *Here I Stand* never overwrite the active power's impulse); CP-spending verbs (`march`, `transport`, `sail`, `build`, `assault`, `piracy`, `refo` bundles, `debate`, `jesuit`, `track`, `flip --unrest clear`, `flip --controller` adjacent, `new-world --launch`) automatically debit CP (skip with `--free`).
 - **Auto-apply defaults:** `--roll` and `--resolve` apply their board outcome automatically on `refo`, `debate`, `chateau`, `pregnancy`, `intercept`, `avoid`, `assault` (auto-captures fallen Key; `--no-capture` opts out), and `piracy` (places Piracy marker & sinks anti-piracy corsairs). Pass `--no-apply` to roll without mutating VASSAL (`--apply` remains accepted as a no-op alias).
 
 ---
@@ -32,7 +32,7 @@ All mutating board verbs (`march`, `transport`, `sail`, `deploy`, `build`, `adju
 | Command | Purpose & Flags |
 | :--- | :--- |
 | `./his sitrep` | **1-call impulse startup:** status + Alerts (incl. `Watch tip:` for *Foul Weather*/*Gout*) + log delta + own hand + own/rival forces & pool.<br>`[--power P] [--log-limit 200] [--brief-hand] [--full-hand] [--ids] [--compact] [--turn-start] [--no-advance]`<br>For Power AIs, omits piece IDs/command menus and deduplicates previously seen card texts across impulses (`--full-hand` / `--ids` expand; `--turn-start` & `reset` clear cache).<br>`--compact`: reaction-wakeup mode (brief hand, `<=12` log lines, no cursor advance, omits forces).<br>`--turn-start`: appends `vp-audit`, debaters, discards/removed cards, and New World summary. |
-| `./his forces` | Compact map overview of all armies, leaders (`[B/C]`), sieges, and port/sea fleets.<br>`[--power P \| --all]` |
+| `./his forces` | Compact map overview of all armies, leaders (`[B/C]`), sieges, and port/sea fleets.<br>`[--power\|--side P \| --all]` |
 | `./his hand` | Formatted private hand (card `#`, CP, category, verbatim text; piece IDs & commands hidden by default for Power AIs unless `--ids`).<br>`[--side P] [--brief] [--ids]` |
 | `./his status` | Turn, VPs, hand counts, Keys, Rulers, Tracks, Flags, Decks, Wars/Allies, Session state. |
 | `./his log` | Tail new VASSAL log entries using the role's `.his-cursors/` cursor.<br>`[--since N \| --last N \| --all] [--limit 200] [--no-advance] [--cursor-file PATH] [--audit]`<br>**`--audit`** *(GM)*: 1-call baton-chain audit — groups entries chronologically by actor/power, highlights `[VALIDATION VIOLATION]`/anomalies and `--- Overrides (N) ---` (`--override` entries), and appends hand counts, Turn, and `vp-audit` health (`[OK]`/`[DRIFT]`). |
@@ -46,7 +46,7 @@ All mutating board verbs (`march`, `transport`, `sail`, `deploy`, `build`, `adju
 | `./his discards` / `played` | Public Discard Pile, Removed From Game, and Played Home Cards (fog-of-war safe).<br>`[--category C] [--text]` |
 | `./his table` | Print static HIS tables: `debaters`, `dow`, `chateau`, `newworld`, `pregnancy`, `protestant`, `powers`, `leaders`.<br>`[<topic>]` |
 | `./his debaters` | Active debaters with values, commitment state, IDs, and bonuses.<br>`[--all]` *(include offboard debaters)* |
-| `./his pool` | Force pool counters and piece IDs.<br>`[--power P] [--search S]` |
+| `./his pool` | Force pool counters and piece IDs.<br>`[--power\|--side P] [--search S]` |
 | `./his piece` | Inspect 1+ piece IDs with properties, `cardText`, and enabled commands.<br>`<id...>` |
 | `./his dialogs` | List or respond to showing Swing dialogs (`dialogs respond --button OK`).<br>`[list \| respond] [--title S] [--button OK] [--select S] [--text S] [--dismiss]` |
 | `./his winter-check` | Audit board for Rule 19.3 sea/unfortified/overstack violations. |
@@ -72,8 +72,8 @@ All mutating board verbs (`march`, `transport`, `sail`, `deploy`, `build`, `adju
   ```bash
   ./his play "<card>" --as <cp|event|mandatory|combat|response|discard> [--dow <Power>] [--give <Power>] [--react] [--announce "<text>"] [--to <Power>] [--label "<label>"] [--include-halleys] [--actor <Power>] [--override "<reason>"] [--force] [--dry-run]
   ```
-  - `--as cp` / `--as mandatory` initializes the impulse CP ledger (max 1 impulse card/impulse); `--as event` automatically runs the zero-leak *Wartburg* gate *before* VASSAL execution, records scoped event unlocks (*Patron of the Arts*, *Leipzig Debate*, *Here I Stand*, *Spring Preparations*, *Augsburg Confession*, Reformation/CR attempts, deck draws), seeds **5 CP** on `#2 Holy Roman Emperor`, places `At War` + seeds **5 CP** on `#3 Six Wives of Henry VIII --dow <Power>`, and auto-commits Luther on `#37 The Wartburg --as response`.
-  - `--give` defaults to `diplomacyOpen=true` and non-Home cards (pass `--override` / `--force` for event-authorized card transfers).
+  - `--as cp` / `--as mandatory` initializes the impulse CP ledger; `--as event` automatically runs the zero-leak *Wartburg* gate *before* VASSAL execution, unlocks multi-attempt Reformation/CR bundles (*95 Theses*, *Calvin's Institutes*, *Defender of the Faith*, *Dissolution*), seeds **5 CP** on `#2 Holy Roman Emperor`, places `At War` + seeds **5 CP** on `#3 Six Wives of Henry VIII --dow <Power>`, and auto-commits Luther on `#37 The Wartburg --as response`. `--as mandatory` / `--as response` automatically fall back to `Play as Event` on cards like `#8` / `#7`; off-turn plays never clobber the active power's impulse.
+  - `--give` warns if used outside an open Diplomacy Negotiation Segment or on a Home card.
 - **Draw / Retrieve / Random-Transfer / Deck Ops:**
   ```bash
   ./his draw [count] [--to <Power>] [--deck Cards] [--override "<reason>"] [--force]
@@ -81,7 +81,7 @@ All mutating board verbs (`march`, `transport`, `sail`, `deploy`, `build`, `adju
   ./his transfer-random --from <Power> --to <Power|Discard Pile|Removed From Game> [--count 1] [--allow-home] [--exclude-mandatory]
   ./his deck shuffle <Deck> | ./his deck send "<Deck>" [--to <Deck>] [--force]
   ```
-  - `draw` defaults to 1–2 self-drawn cards from `Cards` during an active draw effect (`--override` / `--force` for larger or cross-power draws; rival hands stay redacted). `retrieve` pulls a named card from `Discard Pile` directly into hand (authorized by *Here I Stand* / *Master of Italy* / *Thomas More* or `--override`). `transfer-random` performs blind random steals/discards without leaking hand contents.
+  - `draw` pulls cards from `Cards` (rival hands stay redacted); `retrieve` pulls a named card from `Discard Pile` directly into hand; `transfer-random` performs blind random steals/discards without leaking hand contents.
 
 ### Land & Naval Movement, Interception, Avoid & Retreat
 
@@ -194,12 +194,12 @@ All mutating board verbs (`march`, `transport`, `sail`, `deploy`, `build`, `adju
   ```bash
   ./his flip <space> [--religion Catholic|Protestant] [--controller P] [--unrest clear|on] [--free] [--override "<reason>"] [--force] [--actor P]
   ```
-  - Automatically delegates Key-space `--controller` changes to atomic Map ↔ Power Cards Key swaps (preserving religion/unrest), auto-deploys Electorate regulars on Protestant conversion, and enforces occupancy/CP/debate-flip checks (`--override` / `--free` for events or treaties). *(Standalone `capture-key <space> --by <Power>` remains available via `--all-commands`.)*
-- **Leader Relocation, Capture, Ransom, Elimination & Excommunication:**
+  - Automatically delegates Key-space `--controller` changes to atomic Map ↔ Power Cards Key swaps (preserving religion/unrest) and auto-deploys Electorate regulars on Protestant conversion. *(Standalone `capture-key <space> --by <Power>` remains available via `--all-commands`.)*
+- **Leader & Reformer Relocation, Capture, Ransom, Elimination & Excommunication:**
   ```bash
   ./his leader <name> (--to <space> [--with <leader2,...>] | --capture <Power> | --ransom <space> | --eliminate | --excommunicate) [--actor P] [--override "<reason>"] [--force] [--dry-run]
   ```
-  - Piece-ID-free leader handling for events (*Charles V*, *Roxelana*, *Henry II*, *Andrea Doria*, *Excommunication*, etc.).
+  - Piece-ID-free leader and reformer handling for events (*Charles V*, *Roxelana*, *Henry II*, *Andrea Doria*, *Luther*/*Zwingli*/*Calvin*/*Cranmer* `--excommunicate`, etc.).
 - **Diplomacy Grid Markers:**
   ```bash
   ./his diplo-mark <power_a> <power_b> (--war | --ally | --clear) [--actor P] [--override "<reason>"] [--force] [--dry-run]

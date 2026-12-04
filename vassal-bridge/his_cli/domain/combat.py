@@ -421,14 +421,19 @@ def compute_assault(
         warnings.append(f"{att_f['cavalry']} attacking cavalry roll 0 assault dice (still count for outnumbering & casualties).")
 
     empty_fort = def_f["total"] == 0
+    eff_att_non_cav = min(att_f["nonCavalry"], att_f["commandCap"])
+    if att_f["nonCavalry"] > att_f["commandCap"]:
+        warnings.append(
+            f"Rule 15.1 single-formation cap: only {att_f['commandCap']} of {att_f['nonCavalry']} non-cav units may participate in the assault."
+        )
     if empty_fort:
-        base_att = att_f["nonCavalry"]
-        att_dice = max(1, base_att + att_f["bestBattle"] + int(att_mod)) if att_f["nonCavalry"] > 0 else 0
-        def_dice = 0
+        base_att = eff_att_non_cav
+        att_dice = max(1, base_att + att_f["bestBattle"] + int(att_mod)) if eff_att_non_cav > 0 else 0
     else:
-        base_att = math.ceil(att_f["nonCavalry"] / 2.0) if att_f["nonCavalry"] > 0 else 0
+        base_att = math.ceil(eff_att_non_cav / 2.0) if eff_att_non_cav > 0 else 0
         att_dice = max(1, base_att + att_f["bestBattle"] + int(att_mod)) if (base_att > 0 or att_f["bestBattle"] > 0) else 0
-        def_dice = max(1, def_f["total"] + def_f["bestBattle"] + 1 + int(def_mod))
+    # Rule 15.1 Step 4: 1 die per non-cav defending unit + best defender leader + 1 defender die (even if empty fort).
+    def_dice = max(1, def_f["nonCavalry"] + def_f["bestBattle"] + 1 + int(def_mod))
 
     return {
         "space": sp_canon,

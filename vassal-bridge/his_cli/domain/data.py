@@ -293,7 +293,7 @@ def load_tables_json() -> dict:
 
 
 def card_meta_index() -> Tuple[Dict[int, dict], Dict[str, dict]]:
-    """Build (by_number, by_norm_title) lookup dicts over rules/cards.json."""
+    """Build (by_number, by_norm_title) lookup dicts over rules/cards.json (excluding 2P variant duplicates)."""
     try:
         cards = load_cards_json()
     except Exception:
@@ -301,16 +301,18 @@ def card_meta_index() -> Tuple[Dict[int, dict], Dict[str, dict]]:
     by_num: Dict[int, dict] = {}
     by_title: Dict[str, dict] = {}
     for c in cards:
+        if c.get("variant2P"):
+            continue
         num = c.get("number")
         if isinstance(num, int):
-            by_num[num] = c
+            by_num.setdefault(num, c)
         elif num is not None:
             try:
-                by_num[int(num)] = c
+                by_num.setdefault(int(num), c)
             except (TypeError, ValueError):
                 pass
         if c.get("title"):
-            by_title[norm_key(c["title"])] = c
+            by_title.setdefault(norm_key(c["title"]), c)
     return by_num, by_title
 
 
@@ -704,6 +706,7 @@ def decode_spaces(live_map: dict, map_json: dict) -> Tuple[Dict[str, dict], Dict
                     "count": int(m_land.group("count")),
                     "kind": kind,
                     "label": disp,
+                    "basicName": bn,
                 })
             elif is_naval_piece(p):
                 owner = infer_piece_owner(p) or (disp.split()[0] if disp.split() else "")

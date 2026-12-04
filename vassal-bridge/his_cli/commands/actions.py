@@ -14,6 +14,7 @@ from his_cli.domain import (
     MINOR_POWERS,
     NAVAL_LEADERS,
     POWERS,
+    REFORMER_NAMES,
     TRANSLATION_DEBATERS,
     DiplomacyState,
     compute_chateau_plan,
@@ -72,6 +73,7 @@ from .context import (
     check_phase_and_turn_block,
     deploy_electorate_if_needed,
     emit_override_audit,
+    emit_rule_warnings,
     enforce_power_ownership,
     fetch_commands_by_id,
     format_cp_summary,
@@ -105,139 +107,31 @@ TRACK_SPECS: Dict[str, dict] = {
 
 # ==================== Card Play & Hand Actions ====================
 
-def _card_play_effects(info: dict, mode: str, side: str) -> dict:
-    """Derive scoped CDG event effects, allowed phases, refo attempts, and deck draw budget from card metadata."""
+def _refo_event_bundle(info: dict, mode: str) -> Tuple[int, Optional[str], int]:
+    """Return `(attempts, zone, bonus_dice)` for multi-attempt Reformation/CR Event cards."""
+    if mode not in ("event", "mandatory"):
+        return 0, None, 0
     title_k = norm_key(info.get("title") or "")
+    if "95 theses" in title_k:
+        return 5, "German", 1
+    if "calvin" in title_k and "institute" in title_k:
+        return 5, "French", 1
+    if "defender of the faith" in title_k:
+        return 3, "All", 0
+    if "dissolution of the monasteries" in title_k:
+        return 3, "English", 0
     text_raw = str(info.get("text") or "")
+    m_refo = re.search(r"makes?\s+(\d+)\s+(?:Counter[\s-]Reformation|Reformation)\s+attempts?", text_raw, re.IGNORECASE)
+    if not m_refo:
+        return 0, None, 0
     text_l = text_raw.lower()
-
-    event_effects: List[str] = []
-    refo_attempts = 0
-    refo_zone: Optional[str] = None
-    refo_bonus_dice = 0
-    draw_allowed = 0
-    allowed_phases: Tuple[str, ...] = ("action",)
-    turn_event_key: Optional[str] = None
-
-    if mode in ("event", "mandatory"):
-        if "patron of the arts" in title_k:
-            event_effects.append("patron_of_the_arts")
-        elif "six wives" in title_k:
-            event_effects.append("six_wives")
-        elif "holy roman emperor" in title_k:
-            event_effects.append("holy_roman_emperor")
-        elif "leipzig debate" in title_k:
-            event_effects.append("leipzig_debate")
-        elif "papal bull" in title_k:
-            event_effects.append("papal_bull")
-            allowed_phases = ("diplomacy", "action")
-        elif "here i stand" in title_k:
-            event_effects.append("here_i_stand")
-            draw_allowed = 1
-        elif "spring preparations" in title_k:
-            event_effects.append("spring_preparations")
-            allowed_phases = ("spring", "action")
-            turn_event_key = "springPreparations"
-        elif "venetian informant" in title_k:
-            event_effects.append("venetian_informant")
-            allowed_phases = ("spring", "action")
-        elif "augsburg confession" in title_k:
-            event_effects.append("augsburg_confession")
-            turn_event_key = "augsburgConfession"
-        elif "smallpox" in title_k:
-            event_effects.append("smallpox")
-        elif "mercator" in title_k:
-            event_effects.append("mercator")
-        elif "sebastian cabot" in title_k:
-            event_effects.append("sebastian_cabot")
-        elif "95 theses" in title_k:
-            event_effects.append("95_theses")
-            refo_attempts = 5
-            refo_zone = "German"
-            refo_bonus_dice = 1
-        elif "calvin" in title_k and "institute" in title_k:
-            refo_attempts = 5
-            refo_zone = "French"
-            refo_bonus_dice = 1
-        elif "defender of the faith" in title_k:
-            refo_attempts = 3
-            refo_zone = "All"
-            if side == "England":
-                draw_allowed = 1
-        elif "dissolution of the monasteries" in title_k:
-            refo_attempts = 3
-            refo_zone = "English"
-            if side == "England":
-                draw_allowed = 2
-        elif any(k in title_k for k in ("papal inquisition", "spanish inquisition", "anabaptists")):
-            event_effects.append("direct_religion_flip")
-
-        if refo_attempts == 0:
-            m_refo = re.search(
-                r"makes?\s+(\d+)\s+(?:Counter[\s-]Reformation|Reformation)\s+attempts?",
-                text_raw,
-                re.IGNORECASE,
-            )
-            if m_refo:
-                refo_attempts = int(m_refo.group(1))
-                if "german language zone" in text_l:
-                    refo_zone = "German"
-                elif "french language zone" in text_l:
-                    refo_zone = "French"
-                elif "english language zone" in text_l or "english home spaces" in text_l:
-                    refo_zone = "English"
-                elif "all language zones" in text_l:
-                    refo_zone = "All"
-
-        if draw_allowed == 0:
-            m_dr = re.search(r"draw\s+(\d+)\s+(?:extra\s+)?cards?\s+from\s+(?:the\s+)?deck", text_raw, re.IGNORECASE)
-            if m_dr:
-                draw_allowed = min(2, int(m_dr.group(1)))
-            elif re.search(r"draw\s+(?:a|1)\s+(?:extra\s+)?card\s+from\s+(?:the\s+)?deck", text_raw, re.IGNORECASE):
-                draw_allowed = 1
-            elif "draw 2 cards" in text_l:
-                draw_allowed = 2
-            elif "draw 1 card" in text_l or "draw a card" in text_l:
-                draw_allowed = 1
-    elif mode == "response":
-        if "wartburg" in title_k:
-            event_effects.append("the_wartburg")
-            turn_event_key = "wartburgBlockedDebates"
-        elif "here i stand" in title_k:
-            event_effects.append("here_i_stand")
-            draw_allowed = 1
-        elif "professional rowers" in title_k:
-            event_effects.append("professional_rowers")
-        elif "foul weather" in title_k:
-            event_effects.append("foul_weather")
-        elif "gout" in title_k:
-            event_effects.append("gout")
-        elif "halley" in title_k:
-            event_effects.append("halleys_comet")
-
-    return {
-        "eventEffects": event_effects,
-        "refoAttempts": refo_attempts,
-        "refoZone": refo_zone,
-        "refoBonusDice": refo_bonus_dice,
-        "drawAllowed": draw_allowed,
-        "allowedPhases": allowed_phases,
-        "turnEventKey": turn_event_key,
-    }
-
-
-def _apply_turn_event_flag(rt: dict, turn_event_key: Optional[str], side: str) -> None:
-    """Persist turn-scoped event flags into `runtime['turnEvents']`."""
-    if not turn_event_key:
-        return
-    te = rt.setdefault("turnEvents", {})
-    if turn_event_key == "springPreparations":
-        lst = list(te.get("springPreparations") or [])
-        if side not in lst:
-            lst.append(side)
-        te["springPreparations"] = lst
-    else:
-        te[turn_event_key] = True
+    zone = (
+        "German" if "german language zone" in text_l else
+        "French" if "french language zone" in text_l else
+        "English" if ("english language zone" in text_l or "english home spaces" in text_l) else
+        "All" if "all language zones" in text_l else None
+    )
+    return int(m_refo.group(1)), zone, 0
 
 
 def _auto_commit_luther_for_wartburg(ctx: CliContext) -> Optional[str]:
@@ -348,16 +242,12 @@ def execute_play_card(
             print(f"[DRY-RUN] {side}: {give_cmd} on #{info['number']} {info['title']} ({pc['id']})")
             return 0, {"side": side, "mode": "give", "info": info, "piece": pc, "dryRun": True}
         if not is_gm_caller(ctx) and not eff_force:
-            give_blockers: List[str] = []
+            give_warns: List[str] = []
             if rt_pre is not None and not rt_pre.get("diplomacyOpen"):
-                give_blockers.append(
-                    "Rule 9.1: Cards may only be given during an open Diplomacy Negotiation Segment "
-                    "(diplomacyOpen=true; pass --override \"<reason>\" if authorized by an event)."
-                )
+                give_warns.append("Rule 9.1 check: giving a card outside an open Diplomacy Negotiation Segment.")
             if norm_key(info.get("category") or "") == "home":
-                give_blockers.append(f"Rule 9.1: Home Card '{info['title']}' cannot be given to another power.")
-            if give_blockers:
-                return print_blockers_and_fail(give_blockers), None
+                give_warns.append(f"Rule 9.1 check: Home Card '{info['title']}' normally cannot be given.")
+            emit_rule_warnings(give_warns)
         resp = http_post_json(
             ctx.base_url,
             "/api/pieces/command",
@@ -419,13 +309,13 @@ def execute_play_card(
     if eff_mode == "cp":
         chosen_cmd = find_cmd(("play for cp", "cp"))
     elif eff_mode == "mandatory":
-        chosen_cmd = find_cmd(("play mandatory", "mandatory"))
+        chosen_cmd = find_cmd(("play mandatory", "mandatory", "play as event", "event"))
     elif eff_mode == "event":
         chosen_cmd = find_cmd(("play as event", "play mandatory", "event"))
     elif eff_mode == "combat":
         chosen_cmd = find_cmd(("play as combat", "combat"))
     elif eff_mode == "response":
-        chosen_cmd = find_cmd(("play as response", "response"))
+        chosen_cmd = find_cmd(("play as response", "response", "play as event", "event"))
     else:
         print(f"ERROR: Unknown --as mode '{eff_mode}'. Choose: cp, event, mandatory, combat, response, discard.", file=sys.stderr)
         return 2, None
@@ -437,7 +327,8 @@ def execute_play_card(
         )
         return 2, None
 
-    effects = _card_play_effects(info, eff_mode, side)
+    title_k = norm_key(info.get("title") or "")
+    refo_attempts, refo_zone, refo_bonus_dice = _refo_event_bundle(info, eff_mode)
     dow_target: Optional[str] = None
     if dow:
         dow_target = normalize_power(dow)
@@ -447,15 +338,10 @@ def execute_play_card(
         if eff_mode != "event":
             print("ERROR: `--dow <Power>` is only valid with `--as event` (e.g. `#3 Six Wives of Henry VIII`).", file=sys.stderr)
             return 2, None
-        if "six_wives" in effects["eventEffects"] and not eff_force:
-            if dow_target not in ("France", "Hapsburgs", "Scotland"):
-                return print_blockers_and_fail([
-                    f"Card #3 (Six Wives of Henry VIII): --dow target must be France, Hapsburgs, or Scotland (got '{dow_target}')."
-                ]), None
-        elif "six_wives" not in effects["eventEffects"] and not eff_force:
-            return print_blockers_and_fail([
-                f"`--dow` is built for '#3 Six Wives of Henry VIII' (not '{info['title']}'; pass --override \"<reason>\" to force)."
-            ]), None
+        if "six wives" in title_k and not eff_force and dow_target not in ("France", "Hapsburgs", "Scotland"):
+            emit_rule_warnings([f"Card #3 (Six Wives): expected --dow target France/Hapsburgs/Scotland (got '{dow_target}')."])
+        elif "six wives" not in title_k and not eff_force:
+            emit_rule_warnings([f"`--dow` is normally used with '#3 Six Wives of Henry VIII' (not '{info['title']}')."])
 
     if dry_run and not react:
         dow_s = f", DOW {dow_target} + 5 CP" if dow_target else ""
@@ -464,28 +350,27 @@ def execute_play_card(
 
     pre_val = validate_play_posthoc(side, info, eff_mode, pieces, runtime=rt_pre)
     if not dry_run and not is_gm_caller(ctx) and not eff_force:
-        pre_blockers: List[str] = list(pre_val["violations"])
         if eff_mode in ("cp", "event", "mandatory"):
             cur_phase = str((rt_pre or {}).get("phase") or "action").strip().lower()
-            ph_blk = check_phase_and_turn_block(
+            check_phase_and_turn_block(
                 ctx,
                 rt_pre,
-                allowed_phases=effects["allowedPhases"],
-                require_active=(cur_phase == "action"),
+                allowed_phases=("action", "diplomacy", "spring") if ("papal bull" in title_k or "spring preparations" in title_k or "venetian informant" in title_k) else ("action",),
+                require_active=(cur_phase == "action" and "here i stand" not in title_k),
                 what=f"play '{info['title']}' (--as {eff_mode})",
                 force=eff_force,
             )
-            if ph_blk:
-                pre_blockers.append(ph_blk)
             if rt_pre is not None and cur_phase == "action":
                 imp_pre = rt_pre.get("impulse") or {}
                 if imp_pre.get("power") == side and imp_pre.get("card"):
-                    pre_blockers.append(
-                        f"Rule 11: {side} already played '{imp_pre['card']}' this impulse "
-                        "(max 1 impulse card per impulse; use --as combat/response, finish with `./his next`, or pass --override)."
-                    )
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, pre_val["warnings"]), None
+                    emit_rule_warnings([f"Rule 11 check: {side} already played '{imp_pre['card']}' this impulse."])
+        emit_rule_warnings(pre_val["warnings"])
+        # Hard-block only strict card-type impossibilities (Combat card as Event, Mandatory as pure CP)
+        hard_v = [v for v in pre_val["violations"] if ("Combat card" in v or "purely for CP" in v)]
+        soft_v = [v for v in pre_val["violations"] if v not in hard_v]
+        emit_rule_warnings(soft_v)
+        if hard_v:
+            return print_blockers_and_fail(hard_v), None
 
     cat_norm = norm_key(info.get("category") or "")
     is_mandatory = (eff_mode == "mandatory") or (cat_norm == "mandatory")
@@ -554,65 +439,39 @@ def execute_play_card(
     luther_note: Optional[str] = None
 
     if eff_mode == "event":
-        if "holy_roman_emperor" in effects["eventEffects"]:
+        if "holy roman emperor" in title_k:
             event_seeded_cp = 5
-        elif "six_wives" in effects["eventEffects"] and dow_target:
+        elif "six wives" in title_k and dow_target:
             event_seeded_cp = 5
             dow_region = _place_dow_war_marker(ctx, side, dow_target, actor=side)
-    elif eff_mode == "response" and "the_wartburg" in effects["eventEffects"]:
+    elif eff_mode == "response" and "wartburg" in title_k:
         luther_note = _auto_commit_luther_for_wartburg(ctx)
 
     if eff_mode in ("cp", "mandatory"):
         cp_val = int(info["cp"]) if info["cp"] is not None and str(info["cp"]).isdigit() else None
-
-        def _rec_cp_card(rt: dict) -> dict:
-            imp = record_impulse_card(
-                rt,
-                side,
-                info["title"],
-                cp_val,
-                card_mode=eff_mode,
-                event_effects=effects["eventEffects"],
-                refo_attempts=effects["refoAttempts"],
-                refo_zone=effects["refoZone"],
-                refo_bonus_dice=effects["refoBonusDice"],
-                draw_allowed=effects["drawAllowed"],
-            )
-            _apply_turn_event_flag(rt, effects["turnEventKey"], side)
-            return imp
-
-        update_impulse_runtime(ctx.session_path, ctx.session, _rec_cp_card)
+        update_impulse_runtime(
+            ctx.session_path,
+            ctx.session,
+            lambda rt: record_impulse_card(
+                rt, side, info["title"], cp_val, card_mode=eff_mode,
+                refo_attempts=refo_attempts, refo_zone=refo_zone, refo_bonus_dice=refo_bonus_dice,
+            ),
+        )
     elif eff_mode == "event":
-        def _rec_ev_card(rt: dict) -> dict:
-            imp = record_impulse_card(
-                rt,
-                side,
-                info["title"],
-                event_seeded_cp,
-                card_mode="event",
-                event_effects=effects["eventEffects"],
-                refo_attempts=effects["refoAttempts"],
-                refo_zone=effects["refoZone"],
-                refo_bonus_dice=effects["refoBonusDice"],
-                draw_allowed=effects["drawAllowed"],
-            )
-            _apply_turn_event_flag(rt, effects["turnEventKey"], side)
-            return imp
-
-        update_impulse_runtime(ctx.session_path, ctx.session, _rec_ev_card)
+        update_impulse_runtime(
+            ctx.session_path,
+            ctx.session,
+            lambda rt: record_impulse_card(
+                rt, side, info["title"], event_seeded_cp, card_mode="event",
+                refo_attempts=refo_attempts, refo_zone=refo_zone, refo_bonus_dice=refo_bonus_dice,
+            ),
+        )
     elif eff_mode in ("combat", "response"):
-        def _rec_combat_card(rt: dict) -> dict:
-            imp = record_combat_card(
-                rt,
-                side,
-                info["title"],
-                event_effects=effects["eventEffects"],
-                draw_allowed=effects["drawAllowed"],
-            )
-            _apply_turn_event_flag(rt, effects["turnEventKey"], side)
-            return imp
-
-        update_impulse_runtime(ctx.session_path, ctx.session, _rec_combat_card)
+        update_impulse_runtime(
+            ctx.session_path,
+            ctx.session,
+            lambda rt: record_combat_card(rt, side, info["title"]),
+        )
 
     rt = load_runtime_optional(ctx)
     val = validate_play_posthoc(side, info, eff_mode, pieces, runtime=rt)
@@ -637,7 +496,7 @@ def execute_play_card(
     if eff_mode in ("cp", "mandatory") and info["cp"] is not None:
         print(f"  Impulse CP budget initialized: {info['cp']} CP")
     elif event_seeded_cp is not None:
-        if "holy_roman_emperor" in effects["eventEffects"]:
+        if "holy roman emperor" in title_k:
             print(f"  Impulse CP budget initialized: {event_seeded_cp} CP (relocate Charles V via `./his leader \"Charles V\" --to <space> [--with Alva]`)")
         elif dow_target:
             reg_s = f" in '{dow_region}'" if dow_region else ""
@@ -646,10 +505,10 @@ def execute_play_card(
             print(f"  Impulse CP budget initialized: {event_seeded_cp} CP")
     if luther_note:
         print(f"  {luther_note}")
-    if effects["refoAttempts"] > 0:
-        z_s = f" in {effects['refoZone']} zone" if effects["refoZone"] else ""
-        b_s = f" (+{effects['refoBonusDice']}d6)" if effects["refoBonusDice"] else ""
-        print(f"  Event unlocked: {effects['refoAttempts']} free Reformation/CR attempt(s){z_s}{b_s}")
+    if refo_attempts > 0:
+        z_s = f" in {refo_zone} zone" if refo_zone else ""
+        b_s = f" (+{refo_bonus_dice}d6)" if refo_bonus_dice else ""
+        print(f"  Event unlocked: {refo_attempts} free Reformation/CR attempt(s){z_s}{b_s}")
     for ln in resp.get("newLogLines") or []:
         print(f"  {ln}")
     print_validation_lines(val)
@@ -691,27 +550,11 @@ def cmd_draw(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if not is_gm and not force:
         if caller and target != caller:
-            print(
-                f"ERROR: Draw guardrail: {caller} may only draw cards into its own hand by default (pass --override \"<reason>\" if an event draws for {target}).",
-                file=sys.stderr,
-            )
-            return 2
+            emit_rule_warnings([f"Cross-power draw: {caller} drawing {args.count} card(s) into {target}'s hand."])
         if args.count > 2:
-            print("ERROR: Standard Event draws are 1–2 cards (pass --override \"<reason>\" for larger event draws).", file=sys.stderr)
-            return 2
+            emit_rule_warnings([f"Large draw: {args.count} card(s) (standard Event draws are 1-2)."])
         if norm_key(args.deck) != "cards":
-            print("ERROR: Standard draws pull from the main 'Cards' deck (pass --override \"<reason>\" to override).", file=sys.stderr)
-            return 2
-        rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-        if rt_pre is not None and str(rt_pre.get("phase") or "action").strip().lower() == "action":
-            imp = rt_pre.get("impulse") or {}
-            allowed_n = int(imp.get("drawAllowed") or 0)
-            card_mode = imp.get("cardMode")
-            has_resp = any(c.get("power") == target for c in (imp.get("combatCards") or []))
-            if not (allowed_n >= int(args.count) or card_mode in ("event", "mandatory", "response") or has_resp):
-                return print_blockers_and_fail([
-                    f"Rule 11 draw guardrail: {target} cannot self-draw {args.count} card(s) without an active card-draw Event/Chateau/Response effect this impulse (pass --override \"<reason>\")."
-                ])
+            emit_rule_warnings([f"Non-standard deck draw: pulling from '{args.deck}' instead of 'Cards'."])
 
     actor = resolve_actor(args, ctx) if getattr(args, "actor", None) else (caller or target)
     res = http_post_json(
@@ -720,14 +563,6 @@ def cmd_draw(args: argparse.Namespace, ctx: CliContext) -> int:
         {"deck": args.deck, "count": int(args.count), "toSide": target, "actor": actor, "viewer": ctx.viewer},
     )
     emit_override_audit(ctx, "draw", override_reason, power=caller or target)
-    if not is_gm:
-        def _dec_draw(rt: dict) -> None:
-            imp = rt.get("impulse") or {}
-            if int(imp.get("drawAllowed") or 0) > 0:
-                imp["drawAllowed"] = max(0, int(imp["drawAllowed"]) - int(args.count))
-                rt["impulse"] = imp
-
-        update_impulse_runtime(ctx.session_path, ctx.session, _dec_draw)
 
     warnings: List[str] = []
     if norm_key(args.deck) != "cards" or int(args.count) < 1 or int(args.count) > 2:
@@ -791,18 +626,6 @@ def cmd_retrieve(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"[DRY-RUN] Retrieve #{info['number']} {info['title']} from Discard Pile -> {target} hand ({pc['id']})")
         return 0
 
-    if not is_gm_caller(ctx) and not force:
-        rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-        if rt_pre is not None and str(rt_pre.get("phase") or "action").strip().lower() == "action":
-            imp = rt_pre.get("impulse") or {}
-            effects = set(imp.get("eventEffects") or [])
-            has_resp = any(c.get("power") == target for c in (imp.get("combatCards") or []))
-            if not ("here_i_stand" in effects or imp.get("cardMode") in ("event", "mandatory", "response") or has_resp):
-                return print_blockers_and_fail([
-                    f"Rule 11 / Here I Stand guardrail: {target} cannot retrieve from Discard Pile without an active retrieval event "
-                    "(e.g. 'Here I Stand') or `--override \"<reason>\"`."
-                ])
-
     resp = http_post_json(
         ctx.base_url,
         "/api/pieces/move",
@@ -856,22 +679,15 @@ def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if not is_gm_caller(ctx) and not force:
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-        pre_blockers: List[str] = []
-        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture-key", force=force)
-        if ph_blk:
-            pre_blockers.append(ph_blk)
-        if val.get("violations"):
-            pre_blockers.extend(val["violations"])
+        check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture-key", force=force)
+        advisories: List[str] = list(val.get("violations") or [])
         sp_obj = decoded[plan["space"]]
         allies = diplo.allies_of(target_p)
-        has_friendly = any(u["owner"] in allies for u in sp_obj["landUnits"])
-        has_enemy = any(u["owner"] not in allies for u in sp_obj["landUnits"])
-        if has_enemy:
-            pre_blockers.append(f"Rule 15/12: Cannot capture Key {plan['space']} while enemy land units remain in the space (pass --override for events/treaties).")
-        if not has_friendly:
-            pre_blockers.append(f"Rule 15/12: Cannot capture Key {plan['space']} without friendly land units occupying the space (pass --override for events/treaties).")
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, val.get("warnings"))
+        if any(u["owner"] not in allies for u in sp_obj["landUnits"]):
+            advisories.append(f"Rule 15/12 check: capturing Key {plan['space']} while enemy land units are present.")
+        if not any(u["owner"] in allies for u in sp_obj["landUnits"]):
+            advisories.append(f"Rule 15/12 check: capturing Key {plan['space']} without friendly land units occupying the space.")
+        emit_rule_warnings(advisories)
 
     resp = post_batch(ctx, plan["actions"], actor=actor)
     emit_override_audit(ctx, "capture-key", override_reason, power=actor)
@@ -944,20 +760,8 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         print("ERROR: Specify at least one of --religion, --controller, or --unrest.", file=sys.stderr)
         return 2
 
-    # Pre-execution validation & mistake-catching checks (overridable via --override / --force / --free)
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
-    has_active_event = imp_pre.get("cardMode") in ("event", "mandatory")
     ctrl_cp_cost = 0
-    consume_debate_flip = False
-
-    if want_rel_val is not None and sp["religion"] != want_rel_val and rt_pre is not None:
-        rem_flips = int(imp_pre.get("debateFlipsRemaining") or 0)
-        flips_pwr = imp_pre.get("debateFlipsPower")
-        flips_zone = imp_pre.get("debateFlipsZone")
-        if rem_flips > 0 and (is_gm_caller(ctx) or flips_pwr == ctx.caller_role):
-            if not flips_zone or norm_key(sp.get("language")) == norm_key(flips_zone):
-                consume_debate_flip = True
 
     key_val: Optional[dict] = None
     if is_key_ctrl_transfer and want_ctrl_val is not None:
@@ -968,7 +772,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         key_val = validate_capture_key_posthoc(decoded, sp_name, want_ctrl_val)
 
     if not is_gm_caller(ctx) and not force:
-        pre_blockers: List[str] = []
+        advisories: List[str] = []
         base_val = validate_flip_posthoc(
             sp,
             want_rel=want_rel_val,
@@ -976,104 +780,40 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             want_unrest=want_unrest_val,
             sl_active=sl_active,
         )
-        pre_blockers.extend(base_val.get("violations") or [])
+        advisories.extend(base_val.get("violations") or [])
 
-        if want_unrest_val is True and not has_active_event:
-            pre_blockers.append(
-                "Unrest placement guardrail: placing unrest (`--unrest on`) requires an active Event card or `--override`."
-            )
         if want_unrest_val is False and sp["unrest"]:
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="clear unrest", force=force)
-            if ph_blk:
-                pre_blockers.append(ph_blk)
-            ctrl_maj = diplo.major_controller(sp["controller"])
-            if sp["controller"] != ctx.caller_role and ctrl_maj != ctx.caller_role:
-                pre_blockers.append(
-                    f"Rule 12.4: {ctx.caller_role} does not control {sp_name} (controlled by {sp['controller']}; pass --override for events)."
-                )
+            check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="clear unrest", force=force)
             un_pre = validate_unrest_posthoc(decoded, sp_name, actor, clear=True, cp_cost=(0 if is_free else 2), runtime=rt_pre)
-            pre_blockers.extend(un_pre.get("violations") or [])
-            pre_blockers.extend(w for w in (un_pre.get("warnings") or []) if "Rule 12.4:" in w)
-            cp_blk = check_cp_precondition(ctx, rt_pre, actor, 2, free=is_free, force=force)
-            if cp_blk:
-                pre_blockers.append(cp_blk)
+            advisories.extend(un_pre.get("violations") or [])
+            check_cp_precondition(ctx, rt_pre, actor, 2, free=is_free, force=force)
 
         if want_ctrl_val is not None and sp["controller"] != want_ctrl_val:
             if is_key_ctrl_transfer:
-                ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture key", force=force)
-                if ph_blk:
-                    pre_blockers.append(ph_blk)
+                check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture key", force=force)
                 if key_val and key_val.get("violations"):
-                    pre_blockers.extend(key_val["violations"])
-                allies = diplo.allies_of(want_ctrl_val)
-                has_friendly = any(u["owner"] in allies for u in sp["landUnits"])
-                has_enemy = any(u["owner"] not in allies for u in sp["landUnits"])
-                if has_enemy:
-                    pre_blockers.append(f"Rule 15/12: Cannot capture Key {sp_name} while enemy land units remain in the space (pass --override for events/treaties).")
-                if not has_friendly:
-                    pre_blockers.append(f"Rule 15/12: Cannot capture Key {sp_name} without friendly land units occupying the space (pass --override for events/treaties).")
+                    advisories.extend(key_val["violations"])
             else:
                 enforce_power_ownership(
                     ctx, want_ctrl_val, what="flip --controller", diplo=diplo, allow_allied_minor=True,
                     force=force, explicit_actor=getattr(args, "actor", None),
                 )
-                ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="control unfortified space", force=force)
-                if ph_blk:
-                    pre_blockers.append(ph_blk)
+                check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="control unfortified space", force=force)
                 if space_is_fortified(sp):
-                    pre_blockers.append(
-                        f"Rule 12.2: {sp_name} is fortified — cannot flip control via `./his flip` (besiege & assault, or pass --override for events/treaties)."
-                    )
+                    advisories.append(f"Rule 12.2 check: flipping control of fortified space {sp_name}.")
                 allies = diplo.allies_of(want_ctrl_val)
-                has_enemy = any(u["owner"] not in allies for u in sp["landUnits"])
-                if has_enemy:
-                    pre_blockers.append(f"Rule 12.2: Cannot control {sp_name} while enemy land units are present (pass --override for events/treaties).")
                 has_friendly_in = any(u["owner"] in allies for u in sp["landUnits"])
-                if not has_friendly_in:
+                if not has_friendly_in and not is_free:
                     adj_friendly = any(
                         any(u["owner"] in allies for u in decoded[adj]["landUnits"])
                         for adj in sp["roads"]
                         if adj in decoded
                     )
-                    if not adj_friendly:
-                        pre_blockers.append(
-                            f"Rule 12.2: {want_ctrl_val} has no friendly land units in or road-adjacent to {sp_name} (pass --override for events/treaties)."
-                        )
-                    elif not is_free:
+                    if adj_friendly:
                         ctrl_cp_cost = 1
                         cp_power = diplo.major_controller(want_ctrl_val) if want_ctrl_val not in MAJOR_POWERS else want_ctrl_val
-                        cp_blk = check_cp_precondition(ctx, rt_pre, cp_power, 1, free=is_free, force=force)
-                        if cp_blk:
-                            pre_blockers.append(cp_blk)
-
-        if want_rel_val is not None and sp["religion"] != want_rel_val:
-            if not has_active_event:
-                if want_rel_val == "Catholic" and ctx.caller_role != "Papacy":
-                    raise PermissionError(
-                        f"Rule 18 guardrail: Only Papacy may flip spaces to Catholic without an active Event (caller={ctx.caller_role}; pass --override to force)."
-                    )
-                if want_rel_val == "Protestant" and ctx.caller_role not in ("Protestant", "England"):
-                    raise PermissionError(
-                        f"Rule 18 guardrail: Only Protestant/England may flip spaces to Protestant without an active Event (caller={ctx.caller_role}; pass --override to force)."
-                    )
-            if rt_pre is not None and str(rt_pre.get("phase") or "action").strip().lower() == "action":
-                rem_flips = int(imp_pre.get("debateFlipsRemaining") or 0)
-                flips_pwr = imp_pre.get("debateFlipsPower")
-                flips_zone = imp_pre.get("debateFlipsZone")
-                if rem_flips > 0 and flips_pwr == ctx.caller_role:
-                    if flips_zone and norm_key(sp.get("language")) != norm_key(flips_zone):
-                        pre_blockers.append(
-                            f"Rule 18.5: Debate flips must be in the {flips_zone} language zone ({sp_name} is {sp.get('language') or 'None'}; pass --override to force)."
-                        )
-                elif not has_active_event:
-                    pre_blockers.append(
-                        "Rule 18 guardrail: Cannot arbitrarily flip space religion via `./his flip --religion` "
-                        "without winning a Theological Debate (`./his debate`), playing a religious Event card, or passing `--override` "
-                        "(for Reformation/CR attempts, use `./his refo --roll`)."
-                    )
-
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, (key_val or {}).get("warnings"))
+                        check_cp_precondition(ctx, rt_pre, cp_power, 1, free=is_free, force=force)
+        emit_rule_warnings(advisories)
 
     actions_done: List[str] = []
     unrest_val: Optional[dict] = None
@@ -1096,13 +836,6 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             )
             rel_or_unrest_mutated = True
             actions_done.append(f"religion -> {want_rel_val} (piece {marker_id})")
-            if consume_debate_flip:
-                def _dec_flip(rt: dict) -> None:
-                    imp = rt.get("impulse") or {}
-                    imp["debateFlipsRemaining"] = max(0, int(imp.get("debateFlipsRemaining") or 0) - 1)
-                    rt["impulse"] = imp
-
-                update_impulse_runtime(ctx.session_path, ctx.session, _dec_flip)
             if want_rel_val == "Protestant" and sp.get("electorate"):
                 deployed, note = deploy_electorate_if_needed(ctx.base_url, live_map, sp, sl_active)
                 if deployed:
@@ -1226,10 +959,7 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
         return 2
 
     if not is_gm_caller(ctx) and not force and not getattr(args, "actor", None) and ctx.caller_role not in (a, b):
-        raise PermissionError(
-            f"Power ownership guardrail: {ctx.caller_role} cannot modify diplomacy status between {a} and {b} "
-            "(pass --override or --actor if authorized by an event)."
-        )
+        emit_rule_warnings([f"Cross-power diplomacy marker: {ctx.caller_role} modifying {a} <-> {b}."])
 
     mode = "war" if args.war else ("ally" if args.ally else "clear")
     actor = resolve_actor(args, ctx)
@@ -1271,23 +1001,15 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if not is_gm_caller(ctx) and not force:
         rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-        pre_blockers: List[str] = list(val.get("violations") or [])
-        if rt_pre is not None:
-            cur_phase = str(rt_pre.get("phase") or "action").strip().lower()
-            imp_pre = rt_pre.get("impulse") or {}
-            has_ev = imp_pre.get("cardMode") in ("event", "mandatory")
-            if mode == "war":
-                if cur_phase != "dow" and not (cur_phase == "action" and has_ev):
-                    pre_blockers.append(
-                        f"Phase guardrail: DOW (`--war`) is only allowed in the 'dow' phase or via an Action Phase Event (current phase: '{cur_phase}'; pass --override to force)."
-                    )
-            else:
-                if cur_phase != "diplomacy" and not rt_pre.get("diplomacyOpen") and not (cur_phase == "action" and has_ev):
-                    pre_blockers.append(
-                        f"Phase guardrail: `--{mode}` is only allowed during Diplomacy or via an Action Phase Event (current phase: '{cur_phase}'; pass --override to force)."
-                    )
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, val.get("warnings"))
+        check_phase_and_turn_block(
+            ctx,
+            rt_pre,
+            allowed_phases=("diplomacy", "dow"),
+            require_active=False,
+            what=f"diplo-mark --{mode}",
+            force=force,
+        )
+        emit_rule_warnings(val.get("violations") or [])
 
     if actions:
         res = post_batch(ctx, actions, actor=actor)
@@ -1553,9 +1275,7 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if not is_gm_caller(ctx) and not force:
         if is_abs or num <= 0:
-            raise PermissionError(
-                "Track guardrail: advancing tracks uses a positive +N delta by default (pass --override for -N / =N adjustments)."
-            )
+            emit_rule_warnings([f"Track check: non-positive/absolute adjustment '{args.change}' on '{key}'."])
         enforce_power_ownership(
             ctx, spec["power"], what=f"track {key}",
             force=force, explicit_actor=getattr(args, "actor", None),
@@ -1590,8 +1310,6 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
                     f"Rule 18.1: {deb_bonus_raw} translates {deb_lang} Scripture, not {spec.get('lang')}."
                 )
             else:
-                if imp_pre.get("power") == "Protestant" and (imp_pre.get("translationBonusUsed") or imp_pre.get("debaterBonusUsed")):
-                    deb_blockers.append("Rule 18.2: A debater bonus was already used this impulse (max 1/impulse).")
                 debs = extract_active_debaters(state.get("maps") or {}, include_offboard=False, include_excomm_luther=False)
                 match_deb = next((d for d in debs if d.get("status") == "active" and norm_key(d["name"]) == dk), None)
                 if match_deb is None:
@@ -1742,9 +1460,6 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
             if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != eff_power):
                 imp = default_impulse_ledger(eff_power)
             imp["power"] = eff_power
-        if committed_deb is not None:
-            imp["translationBonusUsed"] = True
-            imp["debaterBonusUsed"] = True
         if nt_completed or bible_completed:
             imp["refoAttemptsRemaining"] = int(imp.get("refoAttemptsRemaining") or 0) + 6
             imp["refoTargetZone"] = spec.get("lang")
@@ -1838,8 +1553,6 @@ def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
         if dk not in ("loyola", "ignatius loyola"):
             violations.append(f"Rule 18.7: Only Loyola provides a Found Jesuit University discount (got '{deb_raw}').")
         else:
-            if imp_pre.get("power") == "Papacy" and imp_pre.get("debaterBonusUsed"):
-                violations.append("Rule 18.2: A debater bonus was already used this impulse (max 1/impulse).")
             debs = extract_active_debaters(state.get("maps") or {}, include_offboard=False, include_excomm_luther=False)
             match_deb = next((d for d in debs if d.get("status") == "active" and norm_key(d["name"]) == "loyola"), None)
             if match_deb is None:
@@ -1888,22 +1601,8 @@ def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
     cp_summary = ""
     cp_warn: Optional[str] = None
 
-    def _upd_jesuit(rt: dict) -> Tuple[dict, Optional[str]]:
-        w: Optional[str] = None
-        if cp_cost > 0:
-            imp, w = record_impulse_cp(rt, "Papacy", cp_cost)
-        else:
-            imp = rt.get("impulse")
-            if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != "Papacy"):
-                imp = default_impulse_ledger("Papacy")
-            imp["power"] = "Papacy"
-        if loyola_deb is not None:
-            imp["debaterBonusUsed"] = True
-        rt["impulse"] = imp
-        return imp, w
-
-    if cp_cost > 0 or loyola_deb is not None:
-        upd = update_impulse_runtime(ctx.session_path, ctx.session, _upd_jesuit)
+    if cp_cost > 0:
+        upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, "Papacy", cp_cost))
         if upd:
             imp, cp_warn = upd
             cp_summary = format_cp_summary(imp)
@@ -2151,16 +1850,17 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: --side must be Papacy or Protestant (got '{args.side}').", file=sys.stderr)
         return 2
     if not is_gm_caller(ctx) and not force and att_side != ctx.caller_role:
-        raise PermissionError(f"Power ownership guardrail: {ctx.caller_role} cannot call a debate as {att_side} (pass --override to force).")
+        emit_rule_warnings([f"Cross-power debate: {ctx.caller_role} calling a debate as {att_side}."])
     def_side = "Protestant" if att_side == "Papacy" else "Papacy"
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     imp_pre = (rt_pre.get("impulse") or {}) if rt_pre else {}
-    effects_set = set(imp_pre.get("eventEffects") or [])
-    turn_events = (rt_pre.get("turnEvents") or {}) if rt_pre else {}
-    is_leipzig = "leipzig_debate" in effects_set
-    is_papal_bull = "papal_bull" in effects_set
-    is_here_i_stand = "here_i_stand" in effects_set
+    imp_card_k = norm_key(imp_pre.get("card") or "")
+    is_free_event_debate = (
+        imp_pre.get("power") == att_side
+        and imp_pre.get("cardMode") == "event"
+        and any(k in imp_card_k for k in ("leipzig debate", "papal bull"))
+    )
     is_free = is_free_ov
     is_round2 = bool(getattr(args, "round2", False))
 
@@ -2178,103 +1878,22 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if not args.dry_run:
         if not force:
-            pre_blockers: List[str] = []
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="debate", force=force)
-            if ph_blk:
-                pre_blockers.append(ph_blk)
-            if not is_gm_caller(ctx) and att_side == "Protestant" and turn_events.get("wartburgBlockedDebates"):
-                pre_blockers.append(
-                    "Event guardrail (The Wartburg): Protestant cannot initiate a Theological Debate for the rest of this turn (pass --force to override)."
-                )
-            if pre_blockers:
-                return print_blockers_and_fail(pre_blockers)
-
-        if not is_gm_caller(ctx) and not force:
-            if args.draw:
-                if pending_matches:
-                    return print_blockers_and_fail([
-                        f"Rule 18.5: Debaters were already drawn this impulse ({pending.get('attacker')} vs {pending.get('defender')}) — "
-                        "run `--resolve` instead of re-drawing (or pass --force)."
-                    ])
-                if req_att and not (
-                    (is_leipzig and att_side == "Papacy")
-                    or (is_round2 and att_side == "Protestant" and norm_key(req_att) == "bullinger")
-                ):
-                    raise PermissionError(
-                        "Rule 18.5: Debate attacker is drawn randomly (explicit --attacker requires Leipzig Debate, Round 2 Bullinger, or --force)."
-                    )
-                if req_def and not (
-                    (is_here_i_stand and lang_zone == "German" and norm_key(req_def) == "luther")
-                    or (is_round2 and def_side == "Protestant" and norm_key(req_def) == "bullinger")
-                ):
-                    raise PermissionError(
-                        "Rule 18.5: Debate defender is drawn randomly (explicit --defender requires Here I Stand Luther, Round 2 Bullinger, or --force)."
-                    )
-                if excluded and not (is_leipzig and att_side == "Papacy" and len(excluded) == 1):
-                    raise PermissionError(
-                        "Rule 18.5: --exclude is only permitted for Papacy during Leipzig Debate (or pass --force)."
-                    )
-            else:
-                if pending_matches:
-                    if not req_att:
-                        req_att = pending.get("attacker")
-                    elif norm_key(req_att) != norm_key(pending.get("attacker")):
-                        if not (
-                            (is_here_i_stand and lang_zone == "German" and att_side == "Protestant" and norm_key(req_att) == "luther")
-                            or (is_round2 and att_side == "Protestant" and norm_key(req_att) == "bullinger")
-                        ):
-                            raise PermissionError(
-                                f"Rule 18.5: Must resolve drawn attacker '{pending.get('attacker')}', not '{req_att}' (or pass --force)."
-                            )
-                    if not req_def:
-                        req_def = pending.get("defender")
-                    elif norm_key(req_def) != norm_key(pending.get("defender")):
-                        if not (
-                            (is_here_i_stand and lang_zone == "German" and def_side == "Protestant" and norm_key(req_def) == "luther")
-                            or (is_round2 and def_side == "Protestant" and norm_key(req_def) == "bullinger")
-                        ):
-                            raise PermissionError(
-                                f"Rule 18.5: Must resolve drawn defender '{pending.get('defender')}', not '{req_def}' (or pass --force)."
-                            )
-                else:
-                    if req_att and not (
-                        (is_leipzig and att_side == "Papacy")
-                        or (is_round2 and att_side == "Protestant" and norm_key(req_att) == "bullinger")
-                    ):
-                        raise PermissionError(
-                            "Rule 18.5: Debate attacker is drawn randomly (run `--draw` first; explicit --attacker requires Leipzig Debate, Round 2 Bullinger, or --force)."
-                        )
-                    if req_def and not (
-                        (is_here_i_stand and lang_zone == "German" and norm_key(req_def) == "luther")
-                        or (is_round2 and def_side == "Protestant" and norm_key(req_def) == "bullinger")
-                    ):
-                        raise PermissionError(
-                            "Rule 18.5: Debate defender is drawn randomly (run `--draw` first; explicit --defender requires Here I Stand Luther, Round 2 Bullinger, or --force)."
-                        )
-                    if excluded and not (is_leipzig and att_side == "Papacy" and len(excluded) == 1):
-                        raise PermissionError(
-                            "Rule 18.5: --exclude is only permitted for Papacy during Leipzig Debate (or pass --force)."
-                        )
+            check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="debate", force=force)
+        if args.draw and pending_matches and not is_gm_caller(ctx) and not force:
+            emit_rule_warnings([
+                f"Rule 18.5 check: debaters were already drawn this impulse ({pending.get('attacker')} vs {pending.get('defender')})."
+            ])
         elif not args.draw and pending_matches:
             if not req_att:
                 req_att = pending.get("attacker")
             if not req_def:
                 req_def = pending.get("defender")
 
-    eff_cp = 0 if (args.dry_run or is_free or is_round2 or is_leipzig or is_papal_bull) else 3
+    eff_cp = 0 if (args.dry_run or is_free or is_round2 or is_free_event_debate) else 3
     if not args.dry_run and eff_cp > 0 and not force:
-        draw_charged = (rt_pre or {}).get("debateDrawCharged")
-        already_charged = (
-            not args.draw
-            and isinstance(draw_charged, dict)
-            and draw_charged.get("power") == att_side
-            and imp_pre.get("power") == att_side
-            and int(imp_pre.get("cpSpent") or 0) >= 3
-        )
+        already_charged = bool(not args.draw and pending_matches and pending.get("cpCharged"))
         if not already_charged:
-            cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
-            if cp_blk:
-                return print_blockers_and_fail([cp_blk])
+            check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
 
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Religion,Map,Power Cards"})
     all_debaters = extract_active_debaters(
@@ -2311,8 +1930,8 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
     rulers = extract_rulers((state.get("maps") or {}).get("Power Cards") or {})
     mary_i_active = "mary" in str(rulers.get("England") or "").lower()
     map_pieces = ((state.get("maps") or {}).get("Map") or {}).get("pieces") or []
-    augsburg_active = bool(turn_events.get("augsburgConfession")) or any(
-        "augsburg" in str(p.get("basicName") or p.get("name") or "").lower()
+    augsburg_active = any(
+        "augsburg confession" in f"{p.get('basicName') or ''} {p.get('name') or ''}".lower()
         for p in map_pieces
         if not p.get("deck")
     )
@@ -2382,15 +2001,9 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                     imp = default_impulse_ledger(att_side)
                 imp["power"] = att_side
                 if eff_cp > 0:
-                    prev_ch = rt.get("debateDrawCharged")
-                    if not (
-                        isinstance(prev_ch, dict)
-                        and prev_ch.get("power") == att_side
-                        and prev_ch.get("zone") == lang_zone
-                        and int(imp.get("cpSpent") or 0) >= 3
-                    ):
+                    prev_pd = imp.get("pendingDebate")
+                    if not (isinstance(prev_pd, dict) and prev_pd.get("cpCharged") and prev_pd.get("attSide") == att_side):
                         imp, w = record_impulse_cp(rt, att_side, eff_cp)
-                        rt["debateDrawCharged"] = {"power": att_side, "zone": lang_zone, "card": imp.get("card")}
                 imp["pendingDebate"] = {
                     "zone": lang_zone,
                     "attSide": att_side,
@@ -2398,6 +2011,7 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                     "attacker": attacker["name"],
                     "defender": defender["name"],
                     "round2": is_round2,
+                    "cpCharged": eff_cp > 0,
                 }
                 rt["impulse"] = imp
                 return imp, w
@@ -2511,19 +2125,10 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != att_side):
             imp = default_impulse_ledger(att_side)
         imp["power"] = att_side
-        prev_ch = rt.pop("debateDrawCharged", None)
-        if eff_cp > 0:
-            if not (
-                isinstance(prev_ch, dict)
-                and prev_ch.get("power") == att_side
-                and int(imp.get("cpSpent") or 0) >= 3
-            ):
-                imp, w = record_impulse_cp(rt, att_side, eff_cp)
+        prev_pd = imp.get("pendingDebate")
+        if eff_cp > 0 and not (isinstance(prev_pd, dict) and prev_pd.get("cpCharged") and prev_pd.get("attSide") == att_side):
+            imp, w = record_impulse_cp(rt, att_side, eff_cp)
         imp["pendingDebate"] = None
-        if winner and flips > 0 and not campeggio_ignored:
-            imp["debateFlipsRemaining"] = int(imp.get("debateFlipsRemaining") or 0) + int(flips)
-            imp["debateFlipsPower"] = winner
-            imp["debateFlipsZone"] = lang_zone
         rt["impulse"] = imp
         return imp, w
 
@@ -2706,26 +2311,11 @@ def cmd_debater(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     force, _free, override_reason = resolve_override(args, ctx)
-    if not is_gm_caller(ctx) and not force and not getattr(args, "actor", None):
-        rt_deb = load_runtime_optional(ctx, ignore_errors=True)
-        has_ev = bool(rt_deb and (rt_deb.get("impulse") or {}).get("cardMode") in ("event", "mandatory"))
-        if want_action == "commit":
-            if ctx.caller_role not in ("Papacy", "Protestant", "England"):
-                raise PermissionError(
-                    f"Power ownership guardrail: {ctx.caller_role} cannot commit debaters without --override."
-                )
-            if ctx.caller_role == "Papacy" and rel != "Catholic":
-                raise PermissionError(
-                    f"Power ownership guardrail: Papacy cannot commit non-Catholic debater {dname} ({rel}; pass --override for event effects)."
-                )
-            if ctx.caller_role in ("Protestant", "England") and rel == "Catholic":
-                raise PermissionError(
-                    f"Power ownership guardrail: {ctx.caller_role} cannot commit Catholic debater {dname} (pass --override for event effects)."
-                )
-        elif not has_ev and ctx.caller_role not in ("Papacy", "Protestant", "England"):
-            raise PermissionError(
-                f"Power ownership guardrail: {ctx.caller_role} cannot execute --{want_action.replace('_', '-')} without an active Event or --override."
-            )
+    if not is_gm_caller(ctx) and not force and not getattr(args, "actor", None) and want_action == "commit":
+        if ctx.caller_role == "Papacy" and rel != "Catholic":
+            emit_rule_warnings([f"Cross-religion debater commit: Papacy committing {dname} ({rel})."])
+        elif ctx.caller_role in ("Protestant", "England") and rel == "Catholic":
+            emit_rule_warnings([f"Cross-religion debater commit: {ctx.caller_role} committing Catholic debater {dname}."])
 
     cmd_needles = {
         "commit": ("commit",),
@@ -2785,14 +2375,16 @@ def cmd_debater(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def _find_leader_in_state(state: dict, query: str) -> Tuple[dict, str]:
-    """Locate a unique Army/Naval Leader piece on `Map` or `Power Cards` by exact or substring name."""
+    """Locate a unique Army/Naval Leader or Reformer piece on `Map` or `Power Cards` by exact or substring name."""
     q = norm_key(query)
     if not q:
-        raise ValueError("Provide a leader name (e.g. 'Charles V', 'Suleiman', 'Alva', 'Barbarossa').")
-    leader_keys = {norm_key(k) for k in LEADER_OWNERS}
+        raise ValueError("Provide a leader or reformer name (e.g. 'Charles V', 'Suleiman', 'Alva', 'Luther').")
+    leader_keys = {norm_key(k) for k in LEADER_OWNERS} | {norm_key(r) for r in REFORMER_NAMES}
     candidates: List[Tuple[dict, str]] = []
     for map_name in ("Map", "Power Cards"):
         for pc in ((state.get("maps") or {}).get(map_name) or {}).get("pieces") or []:
+            if "DebateVal" in (pc.get("properties") or {}):
+                continue
             dname = piece_display_name(pc)
             bn_k = norm_key(str(pc.get("basicName") or dname))
             if not (is_leader_piece(pc) or bn_k in leader_keys):
@@ -2800,7 +2392,7 @@ def _find_leader_in_state(state: dict, query: str) -> Tuple[dict, str]:
             if norm_key(dname) == q or bn_k == q or q in norm_key(dname) or q in bn_k:
                 candidates.append((pc, map_name))
     if not candidates:
-        raise ValueError(f"Leader '{query}' not found on Map or Power Cards.")
+        raise ValueError(f"Leader/Reformer '{query}' not found on Map or Power Cards.")
     if len(candidates) > 1:
         exact = [(pc, m) for pc, m in candidates if norm_key(piece_display_name(pc)) == q or norm_key(str(pc.get("basicName") or "")) == q]
         if len(exact) == 1:
@@ -2904,15 +2496,14 @@ def cmd_leader(args: argparse.Namespace, ctx: CliContext) -> int:
                 dest_sp = decoded[sp_dest]
                 check_owner = owner or ctx.caller_role or actor
                 allies = diplo.allies_of(check_owner)
-                blockers: List[str] = []
+                advisories: List[str] = []
                 if dest_sp["controller"] not in allies:
-                    blockers.append(f"Leader relocation guardrail: {sp_dest} is controlled by {dest_sp['controller']}, not {check_owner} (pass --override to force).")
+                    advisories.append(f"Leader relocation check: {sp_dest} is controlled by {dest_sp['controller']}, not {check_owner}.")
                 if dest_sp["unrest"]:
-                    blockers.append(f"Leader relocation guardrail: {sp_dest} is in Unrest (pass --override to force).")
+                    advisories.append(f"Leader relocation check: {sp_dest} is in Unrest.")
                 if any(u["owner"] not in allies for u in dest_sp["landUnits"]):
-                    blockers.append(f"Leader relocation guardrail: {sp_dest} contains enemy land units (pass --override to force).")
-                if blockers:
-                    return print_blockers_and_fail(blockers)
+                    advisories.append(f"Leader relocation check: {sp_dest} contains enemy land units.")
+                emit_rule_warnings(advisories)
 
         dest_pay = build_destination_payload(sp_dest or sea_dest or want_to, "Map", bool(sea_dest))
         for lpc, ln in leaders_to_move:
@@ -2924,11 +2515,8 @@ def cmd_leader(args: argparse.Namespace, ctx: CliContext) -> int:
         if not cap_power or cap_power not in MAJOR_POWERS:
             print(f"ERROR: --capture requires a Major Power (got '{want_capture}').", file=sys.stderr)
             return 2
-        if not is_gm_caller(ctx) and not force:
-            if ctx.caller_role not in (cap_power, owner):
-                raise PermissionError(
-                    f"Power ownership guardrail: {ctx.caller_role} cannot mark {lname} captured by {cap_power} (pass --override to force)."
-                )
+        if not is_gm_caller(ctx) and not force and ctx.caller_role not in (cap_power, owner):
+            emit_rule_warnings([f"Cross-power capture: {ctx.caller_role} marking {lname} captured by {cap_power}."])
         cmds = _piece_commands(ctx, pc)
         cap_cmd = next(
             (c for c in cmds if "captured" in c.lower() and cap_power.lower()[:4] in c.lower()),
@@ -2979,7 +2567,7 @@ def cmd_leader(args: argparse.Namespace, ctx: CliContext) -> int:
 
     elif want_excomm:
         if not is_gm_caller(ctx) and not force and ctx.caller_role != "Papacy":
-            raise PermissionError(f"Power ownership guardrail: Only Papacy may excommunicate {lname} (pass --override to force).")
+            emit_rule_warnings([f"Excommunication check: {ctx.caller_role} excommunicating {lname} (normally Papacy)."])
         cmds = _piece_commands(ctx, pc)
         ex_cmd = next((c for c in cmds if "excommunicat" in c.lower()), None)
         if not ex_cmd:
@@ -3024,18 +2612,9 @@ def cmd_chateau(args: argparse.Namespace, ctx: CliContext) -> int:
     if want_roll:
         if not is_gm_caller(ctx) and not force:
             rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-            pre_blockers: List[str] = list(plan["validation"].get("violations") or [])
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="chateau", force=force)
-            if ph_blk:
-                pre_blockers.append(ph_blk)
-            if rt_pre is not None and rt_pre.get("activePower") == "France":
-                imp_pre = rt_pre.get("impulse") or {}
-                if "patron_of_the_arts" not in (imp_pre.get("eventEffects") or []):
-                    pre_blockers.append(
-                        "Event guardrail: France must play 'Patron of the Arts' (`./his play \"Patron of the Arts\" --as event`) before rolling on the Chateau Table (or pass --override)."
-                    )
-            if pre_blockers:
-                return print_blockers_and_fail(pre_blockers, plan["validation"].get("warnings"))
+            check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="chateau", force=force)
+            if plan["validation"].get("violations"):
+                return print_blockers_and_fail(plan["validation"]["violations"], plan["validation"].get("warnings"))
 
         dice = roll_vassal_dice(ctx.base_url, count=1, actor="France", label="Patron of the Arts — Chateau Table")["dice"]
         raw = dice[0] if dice else 0
@@ -3058,25 +2637,14 @@ def cmd_chateau(args: argparse.Namespace, ctx: CliContext) -> int:
         grant_draw = int(m_draw.group(1)) if m_draw else (1 if "draw a card" in cards_txt or "draw 1" in cards_txt else 0)
         needs_discard = "discard" in cards_txt
         cards_drawn = 0
-        if grant_draw > 0:
-            if do_apply:
-                http_post_json(
-                    ctx.base_url,
-                    "/api/decks/draw",
-                    {"deck": "Cards", "count": grant_draw, "toSide": "France", "actor": "France", "viewer": ctx.viewer},
-                )
-                cards_drawn = grant_draw
-                post_act_silent(ctx.base_url, "France", f"Chateau Table: France drew {grant_draw} card(s).")
-            else:
-                def _grant_ch_draw(rt: dict) -> None:
-                    imp = rt.get("impulse")
-                    if not isinstance(imp, dict) or (imp.get("power") and imp.get("power") != "France"):
-                        imp = default_impulse_ledger("France")
-                    imp["power"] = "France"
-                    imp["drawAllowed"] = int(imp.get("drawAllowed") or 0) + grant_draw
-                    rt["impulse"] = imp
-
-                update_impulse_runtime(ctx.session_path, ctx.session, _grant_ch_draw)
+        if grant_draw > 0 and do_apply:
+            http_post_json(
+                ctx.base_url,
+                "/api/decks/draw",
+                {"deck": "Cards", "count": grant_draw, "toSide": "France", "actor": "France", "viewer": ctx.viewer},
+            )
+            cards_drawn = grant_draw
+            post_act_silent(ctx.base_url, "France", f"Chateau Table: France drew {grant_draw} card(s).")
         emit_override_audit(ctx, "chateau", override_reason, power="France")
         roll_res = {
             "die": raw,

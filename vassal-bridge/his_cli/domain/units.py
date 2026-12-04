@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
@@ -347,6 +348,22 @@ def _flip_cmd_for_kind(count: int, target_kind: str, available_cmds: Optional[Li
     return None
 
 
+_FLIP_DENOM_RE = re.compile(r"\b(\d+)/(\d+)\s*$")
+
+
+def _flip_alt_count(basic_name: str, cur_count: int) -> Optional[int]:
+    """For 2-sided minor/independent counters like 'Hungary 2/4' or 'Scotland 1/2', return the flipped strength."""
+    m = _FLIP_DENOM_RE.search(str(basic_name or ""))
+    if not m:
+        return None
+    a, b = int(m.group(1)), int(m.group(2))
+    if cur_count == a and b != a:
+        return b
+    if cur_count == b and a != b:
+        return a
+    return None
+
+
 def _pool_power_land_counters(pool_pieces: List[dict], power: str) -> List[dict]:
     """Return all available land counters in `Land/Naval Units` belonging to `power`."""
     out: List[dict] = []
@@ -358,11 +375,13 @@ def _pool_power_land_counters(pool_pieces: List[dict], power: str) -> List[dict]
         ow = infer_piece_owner(pc) or normalize_power(m.group("owner"))
         if ow != power:
             continue
+        cnt = int(m.group("count"))
         cur_kind = normalize_unit_kind(m.group("kind")) or "regular"
         cmds = [str(c.get("name") or "") for c in (pc.get("commands") or []) if c.get("name")]
         out.append({
             "id": pc["id"],
-            "count": int(m.group("count")),
+            "count": cnt,
+            "altCount": _flip_alt_count(str(pc.get("basicName") or ""), cnt),
             "kind": cur_kind,
             "label": disp,
             "cmds": cmds,
@@ -370,40 +389,45 @@ def _pool_power_land_counters(pool_pieces: List[dict], power: str) -> List[dict]
     return out
 
 
-def _solve_exact_subset(items: List[dict], target: int) -> Optional[List[dict]]:
+def _solve_exact_subset(items: List[dict], target: int, *, allow_flip: bool = False) -> Optional[List[dict]]:
     """
     Exact subset-sum minimizing:
-      1. Number of board mutations (items with `inSpace=True` cost 0 to keep, 1 to remove;
-         items with `inSpace=False` cost 1 to add, 0 to skip).
+      1. Number of board mutations (items with `inSpace=True` cost 0 to keep, 1 to flip or remove;
+         items with `inSpace=False` cost 1 to add, 2 to add+flip, 0 to skip).
       2. Total counter count in the final stack.
-    Returns the chosen subset summing to `target`, or None if impossible.
+    Returns the chosen subset summing to `target` (each item annotated with `flipped=bool`), or None.
     """
     if target == 0:
         return []
     ordered = sorted(items, key=lambda x: (-x["count"], 0 if x.get("inSpace") else 1, x["id"]))
-    max_sum = sum(x["count"] for x in ordered)
+    max_sum = sum(max(x["count"], x.get("altCount") or 0) if allow_flip else x["count"] for x in ordered)
     if target < 0 or target > max_sum:
         return None
 
-    dp: Dict[int, Tuple[int, int, Tuple[int, ...]]] = {0: (0, 0, ())}
+    dp: Dict[int, Tuple[int, int, Tuple[Tuple[int, bool], ...]]] = {0: (0, 0, ())}
     for idx, item in enumerate(ordered):
-        w = item["count"]
-        mut_delta = -1 if item.get("inSpace") else 1
+        in_sp = bool(item.get("inSpace"))
+        opts: List[Tuple[int, int, bool]] = [(item["count"], -1 if in_sp else 1, False)]
+        alt = item.get("altCount")
+        if allow_flip and alt is not None and alt > 0:
+            # Flipping an in-space piece avoids removing it (-1) and adds 1 Flip (+1) => net 0 vs removal (+1 vs keep)
+            opts.append((int(alt), 0 if in_sp else 2, True))
         next_dp = dict(dp)
         for s, (mc, pc_cnt, chosen) in dp.items():
-            ns = s + w
-            if ns > target:
-                continue
-            cand = (mc + mut_delta, pc_cnt + 1, chosen + (idx,))
-            cur = next_dp.get(ns)
-            if cur is None or (cand[0], cand[1]) < (cur[0], cur[1]):
-                next_dp[ns] = cand
+            for w, mut_delta, is_flipped in opts:
+                ns = s + w
+                if ns > target:
+                    continue
+                cand = (mc + mut_delta, pc_cnt + 1, chosen + ((idx, is_flipped),))
+                cur = next_dp.get(ns)
+                if cur is None or (cand[0], cand[1]) < (cur[0], cur[1]):
+                    next_dp[ns] = cand
         dp = next_dp
 
     ans = dp.get(target)
     if ans is None:
         return None
-    return [ordered[i] for i in ans[2]]
+    return [dict(ordered[i], flipped=fl) for i, fl in ans[2]]
 
 
 def build_pool_return_actions(
@@ -417,8 +441,18 @@ def build_pool_return_actions(
 ) -> List[dict]:
     """
     Build reset-command + move actions returning a land or naval counter back to
-    `Land/Naval Units` at `POOL_RETURN_COORDS = (200, 200)`.
+    `Land/Naval Units` at `POOL_RETURN_COORDS = (200, 200)` (or VASSAL `Eliminate` when available).
     """
+    # Use VASSAL's native `Eliminate` only for 2-sided minor/independent counters that lack
+    # major-power Regular/Mercenary/Cavalry/Squadron/Corsair flip commands (major counters
+    # reset to Regulars/Squadron and return to Land/Naval Units).
+    major_flip_tokens = ("regular", "mercenar", "cavalry", "squadron", "corsair")
+    if (
+        available_cmds
+        and "Eliminate" in available_cmds
+        and not any(tok in c.lower() for c in available_cmds for tok in major_flip_tokens)
+    ):
+        return [{"op": "command", "pieceId": piece_id, "command": "Eliminate", "actor": actor}]
     actions: List[dict] = []
     if kind in ("mercenary", "cavalry"):
         reg_cmd = _flip_cmd_for_kind(count, "regular", available_cmds)
@@ -552,9 +586,11 @@ def plan_unit_adjustment(
             continue
         uk = normalize_unit_kind(u["kind"]) or "regular"
         if uk == k:
+            cnt = int(u["count"])
             in_space.append({
                 "id": u["id"],
-                "count": int(u["count"]),
+                "count": cnt,
+                "altCount": _flip_alt_count(str(u.get("basicName") or ""), cnt),
                 "kind": uk,
                 "label": u["label"],
                 "inSpace": True,
@@ -571,6 +607,7 @@ def plan_unit_adjustment(
 
     chosen_add: Optional[List[dict]] = None
     chosen_remove: Optional[List[dict]] = None
+    chosen_flip: List[dict] = []
     if delta > 0:
         pure_add = _solve_exact_subset(pool_land, delta)
         if pure_add is not None:
@@ -584,7 +621,7 @@ def plan_unit_adjustment(
 
     if chosen_add is None or chosen_remove is None:
         combined = in_space + pool_land
-        final_stack = _solve_exact_subset(combined, target_total)
+        final_stack = _solve_exact_subset(combined, target_total, allow_flip=True)
         if final_stack is None:
             pool_sum = sum(x["count"] for x in pool_land)
             raise ValueError(
@@ -594,8 +631,12 @@ def plan_unit_adjustment(
         final_ids = {x["id"] for x in final_stack}
         chosen_remove = [x for x in in_space if x["id"] not in final_ids]
         chosen_add = [x for x in final_stack if not x.get("inSpace")]
+        chosen_flip = [x for x in final_stack if x.get("inSpace") and x.get("flipped")]
 
     actions = []
+    for flp in chosen_flip:
+        actions.append({"op": "command", "pieceId": flp["id"], "command": "Flip", "actor": actor})
+
     for rem in chosen_remove:
         actions.extend(
             build_pool_return_actions(
@@ -612,6 +653,8 @@ def plan_unit_adjustment(
             flip_to = _flip_cmd_for_kind(add["count"], k, cmds_map.get(add["id"]) or add.get("cmds"))
             if flip_to:
                 actions.append({"op": "command", "pieceId": add["id"], "command": flip_to, "actor": actor})
+        if add.get("flipped"):
+            actions.append({"op": "command", "pieceId": add["id"], "command": "Flip", "actor": actor})
         actions.append({"op": "move", "pieceId": add["id"], "actor": actor, **dest_payload})
 
     return {
@@ -622,7 +665,8 @@ def plan_unit_adjustment(
         "targetTotal": target_total,
         "delta": delta,
         "removed": [f"{x['count']} ({x['id']})" for x in chosen_remove],
-        "added": [f"{x['count']} ({x['id']})" for x in chosen_add],
+        "added": [f"{x['altCount'] if x.get('flipped') else x['count']} ({x['id']})" for x in chosen_add],
+        "flipped": [f"{x['count']}->{x['altCount']} ({x['id']})" for x in chosen_flip],
         "actions": actions,
     }
 

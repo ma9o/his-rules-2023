@@ -596,6 +596,16 @@ def require_gm_flag(ctx: CliContext, flag_name: str, is_set: bool, *, hint: str 
     return None
 
 
+def emit_rule_warnings(warnings: Iterable[Optional[str]]) -> None:
+    """Print non-empty advisory rule warnings to stderr without blocking execution."""
+    seen: set[str] = set()
+    for w in warnings:
+        ws = str(w or "").strip()
+        if ws and ws not in seen:
+            seen.add(ws)
+            print(f"WARN: {ws}", file=sys.stderr)
+
+
 def enforce_power_ownership(
     ctx: CliContext,
     target_power: str,
@@ -608,18 +618,17 @@ def enforce_power_ownership(
     explicit_actor: Optional[str] = None,
 ) -> None:
     """
-    Verify that `target_power` is permitted by rules (`allowed_powers`) and that a Power AI
-    caller acts for its own major power (or an allied minor when `allow_allied_minor=True`),
-    unless explicitly overridden via `force=True` or matching `explicit_actor`.
+    Advisory check for `allowed_powers` and cross-power mutations: logs `WARN:` to stderr
+    without hard-blocking CDG events/treaties (fog-of-war & GM lifecycle stay hard-blocked
+    in `enforce_role_guardrails`).
     """
     canon = normalize_power(target_power) or target_power
     if allowed_powers is not None and not force:
         allowed_set = set(allowed_powers)
         if canon not in allowed_set:
-            raise ValueError(
-                f"Rule restriction: {canon} cannot perform {what} "
-                f"(allowed: {', '.join(sorted(allowed_set))}; pass --force to override)."
-            )
+            emit_rule_warnings([
+                f"Rule check: {canon} normally cannot perform {what} (expected: {', '.join(sorted(allowed_set))})."
+            ])
     if force or is_gm_caller(ctx):
         return
     if canon == ctx.caller_role:
@@ -631,10 +640,9 @@ def enforce_power_ownership(
         exp_norm = normalize_role(explicit_actor) or normalize_power(explicit_actor) or str(explicit_actor)
         if exp_norm in (canon, "GM"):
             return
-    raise PermissionError(
-        f"Power ownership guardrail: {ctx.caller_role} cannot execute {what} for {canon} "
-        f"(pass --force or --actor {canon} if authorized by an event or treaty)."
-    )
+    emit_rule_warnings([
+        f"Cross-power action: {ctx.caller_role} executing {what} for {canon} (verify event/treaty authorization)."
+    ])
 
 
 def check_phase_and_turn_block(
@@ -647,8 +655,8 @@ def check_phase_and_turn_block(
     force: bool = False,
 ) -> Optional[str]:
     """
-    Return a blocker message if a Power AI invokes `what` outside `allowed_phases` or
-    out of turn (`activePower != caller_role`), unless `force=True`, GM caller, or no runtime.
+    Advisory phase/turn-order check: emits `WARN:` to stderr when a Power AI invokes `what`
+    outside `allowed_phases` or out of turn, without hard-blocking CDG off-turn events.
     """
     if force or is_gm_caller(ctx) or rt is None:
         return None
@@ -656,17 +664,17 @@ def check_phase_and_turn_block(
     if allowed_phases is not None:
         allowed_norm = {str(p).strip().lower() for p in allowed_phases}
         if cur_phase not in allowed_norm:
-            return (
-                f"Phase guardrail: cannot perform {what} during '{cur_phase}' phase "
-                f"(requires: {', '.join(sorted(allowed_norm))}; pass --force to override)."
-            )
+            emit_rule_warnings([
+                f"Phase check: {what} during '{cur_phase}' phase (normally {', '.join(sorted(allowed_norm))})."
+            ])
+            return None
     if require_active:
         active = rt.get("activePower")
         if active and active != ctx.caller_role:
-            return (
-                f"Turn-order guardrail: it is currently {active}'s impulse/turn, "
-                f"not {ctx.caller_role}'s (pass --force to override)."
-            )
+            emit_rule_warnings([
+                f"Turn-order check: executing {what} as {ctx.caller_role} while active power is {active}."
+            ])
+            return None
     return None
 
 
@@ -680,9 +688,8 @@ def check_cp_precondition(
     force: bool = False,
 ) -> Optional[str]:
     """
-    Pre-execution Rule 11 CP budget check for Power AIs. Blocks overspending an active
-    impulse budget, spending CP after playing a non-CP Event card, or spending CP on an
-    active Action Phase impulse before playing a card (overridable via `--free` or `--force`).
+    Advisory Rule 11 CP budget check: emits `WARN:` to stderr on overspend or unplayed card
+    without hard-blocking event-granted free actions.
     """
     if force or free or is_gm_caller(ctx) or cp_cost <= 0 or rt is None:
         return None
@@ -696,24 +703,21 @@ def check_cp_precondition(
     if imp_power == power and budget is not None:
         if spent + int(cp_cost) > int(budget):
             rem = max(0, int(budget) - spent)
-            return (
-                f"Rule 11 CP budget: {power} needs {cp_cost} CP ({spent + int(cp_cost)} total) "
-                f"but only has {rem} CP remaining of {budget} CP from '{imp.get('card') or 'card'}' "
-                "(pass --free or --force if granted by an event)."
-            )
+            emit_rule_warnings([
+                f"Rule 11 CP check: {power} spending {cp_cost} CP ({spent + int(cp_cost)}/{budget} from '{imp.get('card') or 'card'}', {rem} left)."
+            ])
         return None
 
     if imp_power == power and imp.get("card") and imp.get("cardMode") == "event" and budget is None:
-        return (
-            f"Rule 11 CP budget: {power} played '{imp['card']}' as Event "
-            f"(0 CP available; need {cp_cost} CP — pass --free or --force if granted by the event)."
-        )
+        emit_rule_warnings([
+            f"Rule 11 CP check: {power} spending {cp_cost} CP after playing '{imp['card']}' as Event (pass --free if event-granted)."
+        ])
+        return None
 
     if cur_phase == "action" and active_power == power and not imp.get("card"):
-        return (
-            f"Rule 11 CP budget: {power} has not played a card this impulse "
-            f"(need {cp_cost} CP; play a card via `./his play \"<card>\" --as cp` first, or pass --free / --force)."
-        )
+        emit_rule_warnings([
+            f"Rule 11 CP check: {power} spending {cp_cost} CP before playing a card this impulse."
+        ])
     return None
 
 
