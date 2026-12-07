@@ -61,6 +61,39 @@ public final class ChitConsolidator {
       Map.entry("Venice", 1050),
       Map.entry("Independent", 1250));
 
+  private static final Map<String, Point> DEFAULT_NAVAL_POOL_COORDS = Map.ofEntries(
+      Map.entry("Ottoman", new Point(925, 250)),
+      Map.entry("Hapsburgs", new Point(925, 450)),
+      Map.entry("England", new Point(925, 650)),
+      Map.entry("France", new Point(925, 850)),
+      Map.entry("Papacy", new Point(725, 1050)),
+      Map.entry("Scotland", new Point(1325, 650)),
+      Map.entry("Genoa", new Point(1325, 850)),
+      Map.entry("Venice", new Point(1325, 1050)));
+
+  /** Canonical Force Pool slot metadata for a land or naval counter on {@code Land/Naval Units}. */
+  static final class PoolSlotInfo {
+    final String power;
+    final boolean naval;
+    final int denom;
+    final int landKind;
+    final boolean dualMinorHalf;
+    final boolean dualMinorTwoFour;
+    final Point point;
+
+    PoolSlotInfo(
+        String power, boolean naval, int denom, int landKind,
+        boolean dualMinorHalf, boolean dualMinorTwoFour, Point point) {
+      this.power = power;
+      this.naval = naval;
+      this.denom = denom;
+      this.landKind = landKind;
+      this.dualMinorHalf = dualMinorHalf;
+      this.dualMinorTwoFour = dualMinorTwoFour;
+      this.point = point;
+    }
+  }
+
   private ChitConsolidator() {}
 
   /** Parsed denomination, power, and consolidation eligibility for a land chit. */
@@ -122,11 +155,10 @@ public final class ChitConsolidator {
     }
   }
 
-  /** Snapshot of available major-power chits and observed pool coordinates. */
+  /** Snapshot of available major-power chits in the force pool. */
   static final class PoolState {
     final VASSAL.build.module.Map poolMap;
     final Map<String, List<PoolChit>> majorByPower = new HashMap<>();
-    final Map<String, Point> observedCoords = new HashMap<>();
 
     PoolState(VASSAL.build.module.Map poolMap) {
       this.poolMap = poolMap;
@@ -336,12 +368,101 @@ public final class ChitConsolidator {
     if (spec == null) return;
 
     if (MAJOR_POWERS.contains(spec.power)) {
-      state.observedCoords.putIfAbsent(spec.power + ":" + spec.denom, new Point(pos));
       state.majorByPower
           .computeIfAbsent(spec.power, k -> new ArrayList<>())
           .add(buildPoolChitFromPiece(p, spec.power, spec.landKind, spec.denom));
-    } else {
-      state.observedCoords.putIfAbsent(spec.power, new Point(pos));
+    }
+  }
+
+  /**
+   * Resolves the canonical {@code Land/Naval Units} SetupStack slot coordinate and unit metadata
+   * for any land or naval counter (honoring VASSAL's native {@code ForcePoolX}/{@code ForcePoolY}
+   * piece properties on ships, including loaned squadrons).
+   */
+  static PoolSlotInfo resolveCanonicalPoolSlot(GamePiece p) {
+    if (p == null) return null;
+    String layer = PieceSerializer.normalizeKey(PieceSerializer.strProp(p, "Layer"));
+    String basicName = StackSorter.getBasicName(p);
+    String normBasic = PieceSerializer.normalizeKey(basicName);
+    String shipType = StackSorter.resolveShipTypeProp(p);
+    String displayName = StackSorter.resolveDisplayName(p, shipType, basicName);
+    String normDisplay = PieceSerializer.normalizeKey(displayName);
+
+    // 1. Naval counters (always prefer VASSAL's native ForcePoolX/ForcePoolY properties)
+    boolean isNaval = "navalunit".equals(layer)
+        || !PieceSerializer.isBlank(shipType)
+        || normDisplay.contains("squadron")
+        || normDisplay.contains("corsair")
+        || normBasic.contains("squadron")
+        || normBasic.contains("corsair");
+    if (isNaval) {
+      String shipOwner = StackSorter.inferPowerFromText(PieceSerializer.normalizeKey(
+          !PieceSerializer.isBlank(shipType) ? shipType : basicName));
+      if (shipOwner == null) {
+        shipOwner = StackSorter.inferPowerFromText(normDisplay);
+      }
+      Integer fpx = tryParseIntProp(p, "ForcePoolX");
+      Integer fpy = tryParseIntProp(p, "ForcePoolY");
+      if (fpx != null && fpy != null && fpx > 0 && fpy > 0) {
+        return new PoolSlotInfo(
+            shipOwner != null ? shipOwner : "Naval", true, 1, LAND_OTHER,
+            false, false, new Point(fpx, fpy));
+      }
+      if (shipOwner != null) {
+        Point pt = DEFAULT_NAVAL_POOL_COORDS.get(shipOwner);
+        if (pt != null) {
+          return new PoolSlotInfo(shipOwner, true, 1, LAND_OTHER, false, false, new Point(pt));
+        }
+      }
+      return null;
+    }
+
+    // 2. Knights of St. John (VASSAL Eliminate sends to Independent stack at 1125, 1250)
+    if (normBasic.contains("knights") || normDisplay.contains("knights")) {
+      return new PoolSlotInfo(
+          "Independent", false, 1, LAND_REGULAR, false, false,
+          new Point(MINOR_POOL_X, DEFAULT_POOL_Y.get("Independent")));
+    }
+
+    // 3. Standard land unit counters (major powers 1/2/4/6, minor/independent 1/2 & 2/4)
+    if ("reformer".equals(layer) || StackSorter.REFORMER_NAMES.contains(normBasic)
+        || StackSorter.isKnownLeader(normBasic, normDisplay)
+        || p.getProperty("Captured") != null) {
+      return null;
+    }
+    String unitType = StackSorter.resolveUnitTypeProp(p);
+    if (!"landunit".equals(layer) && PieceSerializer.isBlank(unitType)
+        && !normDisplay.contains("regular")
+        && !normDisplay.contains("mercenar")
+        && !normDisplay.contains("cavalry")) {
+      return null;
+    }
+    ChitSpec spec = extractChitSpec(p, basicName, unitType, displayName, null, null);
+    if (spec.power == null || !DEFAULT_POOL_Y.containsKey(spec.power)) {
+      return null;
+    }
+    if (MAJOR_POWERS.contains(spec.power)) {
+      int denom = spec.denom > 0 ? spec.denom : extractExplicitDenomination(normBasic);
+      Integer x = DEFAULT_MAJOR_POOL_X.get(denom);
+      Integer y = DEFAULT_POOL_Y.get(spec.power);
+      if (x == null || y == null) return null;
+      return new PoolSlotInfo(
+          spec.power, false, denom, spec.landKind, false, false, new Point(x, y));
+    }
+    int denom = spec.denom > 0 ? spec.denom : 1;
+    int y = DEFAULT_POOL_Y.get(spec.power);
+    return new PoolSlotInfo(
+        spec.power, false, denom, spec.landKind,
+        spec.dualMinorHalf, spec.dualMinorTwoFour, new Point(MINOR_POOL_X, y));
+  }
+
+  private static Integer tryParseIntProp(GamePiece p, String key) {
+    String raw = PieceSerializer.strProp(p, key);
+    if (PieceSerializer.isBlank(raw)) return null;
+    try {
+      return Integer.parseInt(raw.trim());
+    } catch (NumberFormatException ignored) {
+      return null;
     }
   }
 
@@ -687,7 +808,7 @@ public final class ChitConsolidator {
       ChitSpec spec = tryExtractEligibleLandChit(e.piece, null, result.virtualDenoms);
       if (spec == null) continue;
       KeyCommand flipCmd = PieceSerializer.findMatchingKeyCommand(e.piece, "Flip", null);
-      if (flipCmd == null || resolveKeyStroke(flipCmd) == null) continue;
+      if (flipCmd == null || PieceSerializer.resolveKeyStroke(flipCmd) == null) continue;
       if (spec.dualMinorHalf && spec.denom == 1) {
         halfSmall.add(e);
       } else if (spec.dualMinorTwoFour && spec.denom == 2) {
@@ -767,11 +888,6 @@ public final class ChitConsolidator {
   }
 
   private static Point resolvePoolSlotPoint(PoolState poolState, String power, int denom) {
-    String key = MAJOR_POWERS.contains(power) ? (power + ":" + denom) : power;
-    Point observed = poolState.observedCoords.get(key);
-    if (observed != null) {
-      return new Point(observed);
-    }
     int y = DEFAULT_POOL_Y.getOrDefault(power, 250);
     int x = MAJOR_POWERS.contains(power)
         ? DEFAULT_MAJOR_POOL_X.getOrDefault(denom, 125)
@@ -779,7 +895,7 @@ public final class ChitConsolidator {
     return new Point(x, y);
   }
 
-  private static KeyCommand findFlipCommand(GamePiece p, int targetLandKind, int denom) {
+  static KeyCommand findFlipCommand(GamePiece p, int targetLandKind, int denom) {
     String[] candidates;
     if (targetLandKind == LAND_REGULAR) {
       candidates = denom == 1
@@ -796,24 +912,15 @@ public final class ChitConsolidator {
     }
     for (String name : candidates) {
       KeyCommand kc = PieceSerializer.findMatchingKeyCommand(p, name, null);
-      if (kc != null && resolveKeyStroke(kc) != null) {
+      if (kc != null && PieceSerializer.resolveKeyStroke(kc) != null) {
         return kc;
       }
     }
     return null;
   }
 
-  private static KeyStroke resolveKeyStroke(KeyCommand kc) {
-    if (kc == null) return null;
-    KeyStroke ks = kc.getKeyStroke();
-    if (ks == null && kc.getNamedKeyStroke() != null) {
-      ks = kc.getNamedKeyStroke().getKeyStroke();
-    }
-    return ks;
-  }
-
-  private static Command invokeKeyCommand(GamePiece p, KeyCommand kc) {
-    KeyStroke ks = resolveKeyStroke(kc);
+  static Command invokeKeyCommand(GamePiece p, KeyCommand kc) {
+    KeyStroke ks = PieceSerializer.resolveKeyStroke(kc);
     if (ks == null) return new NullCommand();
     Command c = p.keyEvent(ks);
     return c != null ? c : new NullCommand();

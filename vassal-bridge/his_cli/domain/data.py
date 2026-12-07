@@ -11,12 +11,7 @@ import json
 import math
 import os
 import re
-import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
-
-_BRIDGE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _BRIDGE_DIR not in sys.path:
-    sys.path.insert(0, _BRIDGE_DIR)
 
 from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power, repo_root
 
@@ -145,26 +140,32 @@ MINOR_POWERS: Set[str] = {
     if not meta["isMajor"] and name != "Independent"
 }
 
+LEADER_RATINGS: Dict[str, dict] = {
+    "Suleiman": {"battle": 2, "command": 12, "piracy": 0, "type": "army", "owner": "Ottoman"},
+    "Ibrahim": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Ottoman"},
+    "Barbarossa": {"battle": 2, "command": 0, "piracy": 1, "type": "naval", "owner": "Ottoman"},
+    "Dragut": {"battle": 1, "command": 0, "piracy": 2, "type": "naval", "owner": "Ottoman"},
+    "Charles V": {"battle": 2, "command": 10, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
+    "Ferdinand": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
+    "Duke of Alva": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
+    "Andrea Doria": {"battle": 2, "command": 0, "piracy": 0, "type": "naval", "owner": "Genoa"},
+    "Doria": {"battle": 2, "command": 0, "piracy": 0, "type": "naval", "owner": "Genoa"},
+    "Henry VIII": {"battle": 1, "command": 8, "piracy": 0, "type": "army", "owner": "England"},
+    "Brandon": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "England"},
+    "Dudley": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "England"},
+    "Francis I": {"battle": 1, "command": 8, "piracy": 0, "type": "army", "owner": "France"},
+    "Henry II": {"battle": 0, "command": 8, "piracy": 0, "type": "army", "owner": "France"},
+    "Montmorency": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "France"},
+    "Philip of Hesse": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
+    "John Frederick": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
+    "Maurice of Saxony": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
+    "Renegade": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": None},
+}
+_LEADER_RATINGS_NORM: Dict[str, dict] = {
+    norm_key(name): {"name": name, **info} for name, info in LEADER_RATINGS.items()
+}
 LEADER_OWNERS: Dict[str, Optional[str]] = {
-    "Suleiman": "Ottoman",
-    "Ibrahim": "Ottoman",
-    "Barbarossa": "Ottoman",
-    "Dragut": "Ottoman",
-    "Charles V": "Hapsburgs",
-    "Ferdinand": "Hapsburgs",
-    "Duke of Alva": "Hapsburgs",
-    "Andrea Doria": "Hapsburgs",
-    "Doria": "Hapsburgs",
-    "Henry VIII": "England",
-    "Brandon": "England",
-    "Dudley": "England",
-    "Francis I": "France",
-    "Henry II": "France",
-    "Montmorency": "France",
-    "Philip of Hesse": "Protestant",
-    "John Frederick": "Protestant",
-    "Maurice of Saxony": "Protestant",
-    "Renegade": None,
+    name: info["owner"] for name, info in LEADER_RATINGS.items()
 }
 _LEADER_OWNERS_NORM: Dict[str, Optional[str]] = {
     norm_key(name): owner for name, owner in LEADER_OWNERS.items()
@@ -172,7 +173,9 @@ _LEADER_OWNERS_NORM: Dict[str, Optional[str]] = {
 
 NON_CHRISTIAN_SPACES: Set[str] = {"Algiers", "Tunis", "Oran", "Tripoli"}
 REFORMER_NAMES: Set[str] = {"Luther", "Zwingli", "Calvin", "Cranmer"}
-NAVAL_LEADERS: Set[str] = {"Barbarossa", "Dragut", "Andrea Doria", "Doria"}
+NAVAL_LEADERS: Set[str] = {
+    name for name, info in LEADER_RATINGS.items() if info["type"] == "naval"
+}
 _NAVAL_LEADERS_NORM: Set[str] = {norm_key(n) for n in NAVAL_LEADERS}
 MAX_BOARD_SNAP_DIST_PX = 85.0
 
@@ -226,6 +229,86 @@ UNIT_KIND_ALIASES: Dict[str, str] = {
 LAND_UNIT_KINDS: Tuple[str, ...] = ("regular", "mercenary", "cavalry")
 NAVAL_UNIT_KINDS: Tuple[str, ...] = ("squadron", "corsair")
 POOL_RETURN_COORDS: Tuple[int, int] = (200, 200)
+
+# Canonical SetupStack / ForcePoolX,ForcePoolY coordinates on `Land/Naval Units` (Forces board).
+POOL_MAJOR_LAND_X: Dict[int, int] = {1: 125, 2: 325, 4: 525, 6: 725}
+POOL_MINOR_LAND_X: int = 1125
+POOL_POWER_Y: Dict[str, int] = {
+    "Ottoman": 250,
+    "Hapsburgs": 450,
+    "England": 650,
+    "France": 850,
+    "Papacy": 1050,
+    "Protestant": 1250,
+    "Hungary": 450,
+    "Scotland": 650,
+    "Genoa": 850,
+    "Venice": 1050,
+    "Independent": 1250,
+}
+POOL_NAVAL_COORDS: Dict[str, Tuple[int, int]] = {
+    "Ottoman": (925, 250),
+    "Hapsburgs": (925, 450),
+    "England": (925, 650),
+    "France": (925, 850),
+    "Papacy": (725, 1050),
+    "Scotland": (1325, 650),
+    "Genoa": (1325, 850),
+    "Venice": (1325, 1050),
+}
+
+
+def resolve_pool_return_coords(
+    power: Optional[str],
+    count: int = 1,
+    kind: str = "regular",
+    *,
+    piece: Optional[dict] = None,
+) -> Tuple[int, int]:
+    """
+    Resolve the canonical `(x, y)` Force Pool stack coordinate on `Land/Naval Units`
+    for a land or naval counter. Honors VASSAL's native `ForcePoolX`/`ForcePoolY`
+    properties on ships (including loaned ships) before falling back to the
+    module's SetupStack coordinate table.
+    """
+    if piece:
+        props = piece.get("properties") or {}
+        raw_x = props.get("ForcePoolX")
+        raw_y = props.get("ForcePoolY")
+        if raw_x is not None and raw_y is not None:
+            try:
+                fx, fy = int(str(raw_x).strip()), int(str(raw_y).strip())
+                if fx > 0 and fy > 0:
+                    return fx, fy
+            except ValueError:
+                pass
+        bn = norm_key(str(piece.get("basicName") or piece.get("name") or ""))
+        if "knights" in bn:
+            return POOL_MINOR_LAND_X, POOL_POWER_Y["Independent"]
+
+    norm_kind = normalize_unit_kind(kind) or norm_key(kind)
+    pwr = normalize_power(power or "")
+    if not pwr and piece:
+        ship_type = str((piece.get("properties") or {}).get("ShipType") or "").strip()
+        if ship_type:
+            pwr = normalize_power(ship_type.split()[0])
+        if not pwr:
+            pwr = infer_piece_owner(piece)
+    if not pwr:
+        return POOL_RETURN_COORDS
+
+    if norm_kind in NAVAL_UNIT_KINDS:
+        return POOL_NAVAL_COORDS.get(pwr, POOL_RETURN_COORDS)
+
+    if pwr in MAJOR_POWERS:
+        px = POOL_MAJOR_LAND_X.get(int(count))
+        py = POOL_POWER_Y.get(pwr)
+        if px is not None and py is not None:
+            return px, py
+    elif pwr in POOL_POWER_Y:
+        return POOL_MINOR_LAND_X, POOL_POWER_Y[pwr]
+
+    return POOL_RETURN_COORDS
 
 UNIT_SPEC_TOKEN_RE = re.compile(
     r"^(?P<count>\d+)\s*(?P<kind>reg(?:ulars?)?|merc(?:enar(?:y|ies)|s)?|cav(?:alry)?|sq(?:dns?|uadron)?s?|cor(?:sair)?s?|ships?)$",
@@ -323,6 +406,29 @@ def card_meta_index() -> Tuple[Dict[int, dict], Dict[str, dict]]:
         if c.get("title"):
             by_title.setdefault(norm_key(c["title"]), c)
     return by_num, by_title
+
+
+_CARD_IMAGE_NUM_RE = re.compile(r"HIS-(\d+)", re.IGNORECASE)
+
+
+def resolve_card_meta(
+    piece: dict,
+    by_num: Optional[Dict[int, dict]] = None,
+    by_title: Optional[Dict[str, dict]] = None,
+) -> Tuple[Optional[int], dict]:
+    """Resolve `(card_number, card_meta_dict)` for a VASSAL card piece from image `HIS-NNN` or title."""
+    if by_num is None or by_title is None:
+        by_num, by_title = card_meta_index()
+    m = _CARD_IMAGE_NUM_RE.search(str(piece.get("image") or ""))
+    num: Optional[int] = int(m.group(1)) if m else None
+    raw_name = str(piece.get("name") or piece.get("basicName") or "").strip()
+    meta = (by_num.get(num) if num is not None else None) or by_title.get(norm_key(raw_name)) or {}
+    if num is None and meta.get("number") is not None:
+        try:
+            num = int(meta["number"])
+        except (TypeError, ValueError):
+            pass
+    return num, meta
 
 
 def debater_bonus_map() -> Dict[str, dict]:
@@ -459,11 +565,17 @@ def infer_piece_owner(piece: dict) -> Optional[str]:
     return None
 
 
-def is_unrest_prop(val: Any) -> bool:
+def is_truthy_prop(val: Any) -> bool:
+    """Return True if a VASSAL property value is non-empty and not a falsy sentinel."""
     if val is None:
         return False
-    s = str(val).strip().lower()
-    return s not in ("", "n", "0", "false", "no", "none")
+    return str(val).strip().lower() not in ("", "0", "false", "no", "none")
+
+
+def is_unrest_prop(val: Any) -> bool:
+    if not is_truthy_prop(val):
+        return False
+    return str(val).strip().lower() != "n"
 
 
 def is_naval_piece(p: dict) -> bool:
@@ -531,16 +643,14 @@ def is_schmalkaldic_active(
       - Else falls back to `diplo` Protestant-at-war-with-Hapsburgs/Papacy check.
     """
     if global_props is not None and "SLeague" in global_props and global_props.get("SLeague") is not None:
-        return str(global_props.get("SLeague")).strip().lower() not in ("", "no", "false", "0", "none")
+        return is_truthy_prop(global_props.get("SLeague"))
     if diplo is not None:
         prot_enemies = diplo.enemies_of("Protestant")
         return ("Hapsburgs" in prot_enemies) or ("Papacy" in prot_enemies)
     return False
 
 
-def _naval_piece_owner(p: dict) -> Optional[str]:
-    """Infer canonical owning power of a naval unit piece."""
-    return infer_piece_owner(p)
+_naval_piece_owner = infer_piece_owner
 
 
 def _is_naval_or_naval_leader(p: dict) -> bool:

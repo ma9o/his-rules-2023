@@ -37,11 +37,8 @@ from his_cli.infra import (
     MAJOR_POWERS,
     BridgeConnectionError,
     _is_barrier_expired,
-    advance_baton,
     any_pane_queue_has_items,
     append_chronicle_event,
-    can_open_parallel_religion_check,
-    consume_on_deck_prepped,
     deliver_tmux,
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
@@ -50,7 +47,6 @@ from his_cli.infra import (
     format_baton_recap,
     format_duration,
     format_on_deck_message,
-    format_parallel_check_messages,
     get_active_power_entries,
     get_recent_baton_history,
     gm_queue_path_for,
@@ -62,10 +58,9 @@ from his_cli.infra import (
     load_session_optional,
     norm_key,
     normalize_role,
-    open_parallel_religion_check,
     pane_queue_has_items,
     parse_pane_spec,
-    plan_on_deck_dispatches,
+    plan_baton_handoff,
     post_act_silent,
     resolve_on_deck_config,
     run_tmux,
@@ -359,84 +354,24 @@ def _fast_handoff_human_turn(
                 return None, None, False
 
             hand_counts = fetch_hand_counts(cfg.url, viewer=human_p) if phase == "action" else None
-            outcome = advance_baton(
+            handoff = plan_baton_handoff(
                 rt,
                 from_power=human_p,
                 phase=phase,
                 passed=passed,
                 human_power=human_p,
+                panes=cfg.panes,
                 hand_counts=hand_counts,
-                skip_empty=True,
                 summary=fallback_summary,
+                parallel_religion_enabled=par_rel_enabled,
+                on_deck_enabled=on_deck_enabled,
+                on_deck_depth=on_deck_depth,
+                skip_empty=True,
             )
-            if (
-                not outcome.get("parallelJoined")
-                and not outcome.get("parallelWaiting")
-                and not outcome.get("parallelLane")
-                and not outcome.get("parallelAutoActivated")
-            ):
-                can_par, rel_powers = can_open_parallel_religion_check(
-                    phase=phase,
-                    from_power=human_p,
-                    next_power=outcome["nextPower"],
-                    phase_ended=outcome["phaseEnded"],
-                    consecutive_passes=outcome["consecutivePasses"],
-                    human_power=human_p,
-                    panes=cfg.panes,
-                    hand_counts=hand_counts,
-                    enabled=par_rel_enabled,
-                )
-                if can_par:
-                    consec_before = (
-                        outcome["consecBeforeReligion"]
-                        if outcome.get("consecBeforeReligion") is not None
-                        else outcome["consecutivePasses"]
-                    )
-                    open_parallel_religion_check(
-                        rt,
-                        from_power=human_p,
-                        rel_powers=rel_powers,
-                        consec_before_fork=consec_before,
-                        pre_skipped=outcome["skipped"],
-                        hand_counts=hand_counts,
-                    )
-                    rt["onDeckPower"] = None
-                    parallel_check_powers = rel_powers
-                    waiting_hist = (
-                        get_recent_baton_history(rt, for_power=rel_powers[1], limit=DEFAULT_BATON_RECAP_LIMIT)
-                        if len(rel_powers) > 1
-                        else None
-                    )
-                    parallel_check_msgs = format_parallel_check_messages(
-                        from_power=human_p,
-                        summary=outcome["summary"],
-                        rel_powers=rel_powers,
-                        skipped=outcome["skipped"],
-                        active_history=outcome.get("recentHistory") or [],
-                        waiting_history=waiting_hist,
-                    )
-            if outcome.get("nextPower"):
-                consume_on_deck_prepped(rt, outcome["nextPower"], phase=phase)
-            if (
-                on_deck_enabled
-                and not outcome["phaseEnded"]
-                and not parallel_check_msgs
-                and not outcome.get("parallelWaiting")
-                and outcome.get("nextPower")
-                and outcome["nextPower"] != human_p
-                and outcome["nextPower"] in cfg.panes
-            ):
-                on_deck_deliveries = plan_on_deck_dispatches(
-                    rt,
-                    anchor_power=outcome["nextPower"],
-                    active_label=outcome["nextPower"],
-                    phase=phase,
-                    human_power=human_p,
-                    panes=cfg.panes,
-                    hand_counts=hand_counts,
-                    consecutive_passes=outcome["consecutivePasses"],
-                    depth=on_deck_depth,
-                )
+            outcome = handoff["baton"]
+            parallel_check_powers = handoff["parallelCheckPowers"]
+            parallel_check_msgs = handoff["parallelCheckMsgs"]
+            on_deck_deliveries = handoff["onDeckDeliveries"]
             if not cfg.dry_run:
                 save_runtime_atomic(config_path, rt)
     except Exception:

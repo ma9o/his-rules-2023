@@ -13,7 +13,6 @@ from his_cli.domain import (
     HOME_CARD_RULER_ZONES,
     LEADER_OWNERS,
     MINOR_POWERS,
-    NAVAL_LEADERS,
     POWERS,
     REFORMER_NAMES,
     TRANSLATION_DEBATERS,
@@ -75,16 +74,21 @@ from his_cli.infra import (
 from .context import (
     CliContext,
     SubparserAdder,
+    add_override_flags,
+    add_react_flags,
     build_destination_payload,
     check_cp_precondition,
     check_phase_and_turn_block,
+    debit_impulse_cp,
     deploy_electorate_if_needed,
     emit_override_audit,
     emit_rule_warnings,
     enforce_power_ownership,
     fetch_commands_by_id,
     filter_noop_free_audit,
+    find_unrest_command,
     format_cp_summary,
+    has_map_marker,
     is_gm_caller,
     load_runtime_optional,
     match_hand_card,
@@ -95,6 +99,7 @@ from .context import (
     resolve_override,
     resolve_override_values,
     resolve_palette_slot,
+    resolve_wait_arg,
     run_debater_turn_setup,
 )
 from .orchestration import check_reactions
@@ -361,8 +366,7 @@ def execute_play_card(
                 {"pieceId": pc["id"], "deck": "Discard Pile", "actor": side, "viewer": ctx.viewer},
             )
         emit_override_audit(ctx, "play --as discard", override_reason, power=side, dry_run=bool(dry_run))
-        rt = load_runtime_optional(ctx)
-        val = validate_play_posthoc(side, info, eff_mode, pieces, runtime=rt)
+        val = pre_val
         if ctx.as_json:
             print(json.dumps({**resp, "dest": dest_lbl, "validation": val}, indent=2))
         else:
@@ -576,24 +580,17 @@ def execute_play_card(
     elif eff_mode == "response" and ev_spec.get("autoCommitLuther"):
         luther_note = _auto_commit_luther_for_wartburg(ctx)
 
-    if eff_mode in ("cp", "mandatory"):
-        cp_val = int(info["cp"]) if info["cp"] is not None and str(info["cp"]).isdigit() else None
+    if eff_mode in ("cp", "mandatory", "event"):
+        cp_val = (
+            event_seeded_cp
+            if eff_mode == "event"
+            else (int(info["cp"]) if info["cp"] is not None and str(info["cp"]).isdigit() else None)
+        )
         update_impulse_runtime(
             ctx.session_path,
             ctx.session,
             lambda rt: record_impulse_card(
                 rt, side, info["title"], cp_val, card_mode=eff_mode,
-                refo_attempts=refo_attempts, refo_zone=refo_zone,
-                refo_bonus_dice=refo_bonus_dice, refo_die_mod=refo_die_mod,
-                refo_side=refo_side, refo_source="event" if refo_attempts > 0 else None,
-            ),
-        )
-    elif eff_mode == "event":
-        update_impulse_runtime(
-            ctx.session_path,
-            ctx.session,
-            lambda rt: record_impulse_card(
-                rt, side, info["title"], event_seeded_cp, card_mode="event",
                 refo_attempts=refo_attempts, refo_zone=refo_zone,
                 refo_bonus_dice=refo_bonus_dice, refo_die_mod=refo_die_mod,
                 refo_side=refo_side, refo_source="event" if refo_attempts > 0 else None,
@@ -685,6 +682,7 @@ def execute_play_card(
 
 
 def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
+    wait_arg, wait_timeout = resolve_wait_arg(args)
     rc, _res = execute_play_card(
         ctx,
         card=args.card,
@@ -696,8 +694,8 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
         to=list(getattr(args, "to", None) or []),
         label=str(getattr(args, "label", "") or ""),
         include_halleys=bool(getattr(args, "include_halleys", False)),
-        wait=(True if getattr(args, "wait", False) else (False if getattr(args, "no_wait", False) else None)),
-        wait_timeout=float(getattr(args, "wait_timeout", 90.0) or 90.0),
+        wait=wait_arg,
+        wait_timeout=wait_timeout,
         explicit_actor=getattr(args, "actor", None),
         override=getattr(args, "override", None),
         force=bool(getattr(args, "force", False)),
@@ -1007,6 +1005,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         key_val = validate_capture_key_posthoc(decoded, sp_name, want_ctrl_val)
 
+    base_val: Optional[dict] = None
     if not is_gm_caller(ctx) and not force:
         advisories: List[str] = []
         base_val = validate_flip_posthoc(
@@ -1078,9 +1077,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             if not marker_id:
                 print(f"ERROR: No marker found in {sp_name} for unrest toggle.", file=sys.stderr)
                 return 1
-            detail = http_get_json(ctx.base_url, "/api/piece", {"id": marker_id, "viewer": ctx.viewer})
-            cmds = [c.get("name", "") for c in ((detail.get("piece") or detail).get("commands") or [])]
-            cmd_name = next((c for c in cmds if "unrest" in c.lower()), "Unrest")
+            cmd_name = find_unrest_command(ctx, marker_id)
             http_post_json(
                 ctx.base_url,
                 "/api/pieces/command",
@@ -1091,10 +1088,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             if not want_unrest_val:
                 unrest_cp = 0 if is_free else 1
                 if not is_free:
-                    upd_res = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, actor, 1))
-                    if upd_res:
-                        imp, _ = upd_res
-                        cp_summary = format_cp_summary(imp)
+                    _, _, cp_summary = debit_impulse_cp(ctx, actor, 1)
                 rt = load_runtime_optional(ctx)
                 unrest_val = validate_unrest_posthoc(
                     decoded,
@@ -1137,10 +1131,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             actions_done.append(f"controller -> {want_ctrl_val} (piece {marker_id})")
             if ctrl_cp_cost > 0:
                 cp_power = diplo.major_controller(want_ctrl_val) if want_ctrl_val not in MAJOR_POWERS else want_ctrl_val
-                upd_res = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, cp_power, ctrl_cp_cost))
-                if upd_res:
-                    imp, _ = upd_res
-                    cp_summary = format_cp_summary(imp)
+                _, _, cp_summary = debit_impulse_cp(ctx, cp_power, ctrl_cp_cost)
 
     if want_add_marker:
         already_has = any(norm_key(m.get("label") or "") == norm_key(want_add_marker) for m in (sp.get("markers") or []))
@@ -1166,7 +1157,7 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
 
     flip_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=(raw_unrest_cp + raw_ctrl_cp))
     emit_override_audit(ctx, "flip", flip_audit, power=actor)
-    val = validate_flip_posthoc(
+    val = base_val if base_val is not None else validate_flip_posthoc(
         sp,
         want_rel=want_rel_val,
         want_ctrl=(None if is_key_ctrl_transfer else want_ctrl_val),
@@ -1540,7 +1531,6 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
     raw_target = num if is_abs else (cur_val + num)
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    imp_pre = get_impulse_ledger(rt_pre, spec["power"]) if rt_pre else {}
 
     committed_deb: Optional[dict] = None
     deb_blockers: List[str] = []
@@ -1681,15 +1671,11 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
     if not is_gm_caller(ctx) and not force:
         pre_blockers: List[str] = list(deb_blockers)
         if spec.get("cpTrack"):
-            ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what=f"advance track '{key}'", force=force)
-            if ph_blk:
-                pre_blockers.append(ph_blk)
+            check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what=f"advance track '{key}'", force=force)
         for v in pre_val.get("violations") or []:
             if v not in pre_blockers:
                 pre_blockers.append(v)
-        cp_blk = check_cp_precondition(ctx, rt_pre, eff_power, charge_cp, free=is_free, force=force)
-        if cp_blk:
-            pre_blockers.append(cp_blk)
+        check_cp_precondition(ctx, rt_pre, eff_power, charge_cp, free=is_free, force=force)
         if pre_blockers:
             return print_blockers_and_fail(pre_blockers, pre_val.get("warnings"))
     elif deb_blockers and not force:
@@ -1786,7 +1772,6 @@ def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
     sp = decoded[sp_name]
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    imp_pre = get_impulse_ledger(rt_pre, "Papacy") if rt_pre else {}
     violations: List[str] = []
     warnings: List[str] = []
     notes: List[str] = []
@@ -1837,28 +1822,14 @@ def cmd_jesuit(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     if not force:
-        pre_blockers: List[str] = list(violations)
-        ph_blk = check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="found Jesuit University", force=force)
-        if ph_blk:
-            pre_blockers.append(ph_blk)
-        cp_blk = check_cp_precondition(ctx, rt_pre, "Papacy", cp_cost, free=is_free, force=force)
-        if cp_blk:
-            pre_blockers.append(cp_blk)
-        if pre_blockers and not is_gm_caller(ctx):
-            return print_blockers_and_fail(pre_blockers, warnings)
-        if violations and is_gm_caller(ctx):
+        check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="found Jesuit University", force=force)
+        check_cp_precondition(ctx, rt_pre, "Papacy", cp_cost, free=is_free, force=force)
+        if violations:
             return print_blockers_and_fail(violations, warnings)
 
     resp = post_batch(ctx, actions, actor=actor)
     emit_override_audit(ctx, "jesuit", override_reason, power="Papacy")
-    cp_summary = ""
-    cp_warn: Optional[str] = None
-
-    if cp_cost > 0:
-        upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, "Papacy", cp_cost))
-        if upd:
-            imp, cp_warn = upd
-            cp_summary = format_cp_summary(imp)
+    _, cp_warn, cp_summary = debit_impulse_cp(ctx, "Papacy", cp_cost)
     if cp_warn:
         val = make_validation(list(val.get("violations") or []) + [cp_warn], warnings, notes)
 
@@ -2238,12 +2209,9 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
 
     rulers = extract_rulers((state.get("maps") or {}).get("Power Cards") or {})
     mary_i_active = "mary" in str(rulers.get("England") or "").lower()
-    map_pieces = ((state.get("maps") or {}).get("Map") or {}).get("pieces") or []
-    augsburg_active = any(
-        "augsburg confession" in f"{p.get('basicName') or ''} {p.get('name') or ''}".lower()
-        for p in map_pieces
-        if not p.get("deck")
-    )
+    live_map_d = (state.get("maps") or {}).get("Map") or {}
+    map_pieces = live_map_d.get("pieces") or []
+    augsburg_active = has_map_marker(live_map_d, "augsburg confession")
 
     notes: List[str] = list(r2_pool_notes)
     att_val = int(attacker["val"])
@@ -2559,6 +2527,8 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
 def cmd_sort_stacks(args: argparse.Namespace, ctx: CliContext) -> int:
     """Sort and consolidate mixed map stacks cleanly bottom-to-top via `POST /api/map/sort-stacks`."""
     map_name = (args.map or "Map").strip() or "Map"
+    if norm_key(map_name) in ("pool", "forcepool", "force pool", "land/naval units"):
+        map_name = "Land/Naval Units"
     raw_spaces = split_csv_args(args.spaces)
     spaces: List[str] = []
     if raw_spaces:
@@ -3119,27 +3089,28 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_play.add_argument("--as", dest="mode", default=None, choices=["cp", "event", "mandatory", "combat", "response", "discard"], help="How to play the card")
     p_play.add_argument("--give", default=None, help="Give card to another major power (e.g. --give France)")
     p_play.add_argument("--dow", default=None, help="DOW target power for `#3 Six Wives` (5 CP) or `#40 Machiavelli: The Prince` (2 CP) with `--as event`")
-    p_play.add_argument("--react", action="store_true", help="Run zero-leak event reaction check (auto-setting mandatory/non-papal-home) BEFORE executing Play as Event")
-    p_play.add_argument("--wait", action="store_true", help="With --react/auto-Wartburg gate, block synchronously until reactions complete")
-    p_play.add_argument("--no-wait", action="store_true", help="Return immediately on reaction barriers even when session syncReact is enabled")
-    p_play.add_argument("--wait-timeout", type=float, default=90.0, help="Max seconds for --wait before async fallback (default: 90)")
-    p_play.add_argument("--announce", default="", help="Silent [ACT] narration posted to VASSAL chat (forwarded to --react if set)")
-    p_play.add_argument("--to", action="append", default=[], help="Explicit board/intervention target power(s) for --react (e.g. --to France)")
-    p_play.add_argument("--label", default="", help="Custom label for --react barrier")
-    p_play.add_argument("--include-halleys", action="store_true", help="Also gate Halley's Comet during --react")
-    p_play.add_argument("--actor", default=None, help="Power playing the card (auto-detected via HIS_ROLE)")
-    p_play.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force)")
-    p_play.add_argument("--force", action="store_true", help="Override phase / turn-order / Diplomacy-give guardrails")
-    p_play.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
+    add_react_flags(
+        p_play,
+        react_help="Run zero-leak event reaction check (auto-setting mandatory/non-papal-home) BEFORE executing Play as Event",
+        announce_help="Silent [ACT] narration posted to VASSAL chat (forwarded to --react if set)",
+    )
+    add_override_flags(
+        p_play,
+        with_dry_run=True,
+        actor_help="Power playing the card (auto-detected via HIS_ROLE)",
+        force_help="Override phase / turn-order / Diplomacy-give guardrails",
+    )
     p_play.set_defaults(func=cmd_play)
 
     p_ret = add_sub("retrieve", help="Retrieve a card by title/# from Discard Pile into your hand (e.g. `#7 Here I Stand`).")
     p_ret.add_argument("card", help="Card title, unique substring, or card # in Discard Pile")
     p_ret.add_argument("--to", default=None, help="Target Major Power hand (defaults to own role)")
-    p_ret.add_argument("--actor", default=None, help="Actor attribution (auto-detected via HIS_ROLE)")
-    p_ret.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force)")
-    p_ret.add_argument("--force", action="store_true", help="Override active-event retrieval guardrail")
-    p_ret.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
+    add_override_flags(
+        p_ret,
+        with_dry_run=True,
+        actor_help="Actor attribution (auto-detected via HIS_ROLE)",
+        force_help="Override active-event retrieval guardrail",
+    )
     p_ret.set_defaults(func=cmd_retrieve)
 
     p_ldr = add_sub("leader", help="Piece-ID-free leader actions (--to [--with], --capture, --ransom, --eliminate, --excommunicate).")
@@ -3151,19 +3122,24 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     ldr_g.add_argument("--eliminate", action="store_true", help="Eliminate naval leader (e.g. Barbarossa/Doria)")
     ldr_g.add_argument("--excommunicate", action="store_true", help="Excommunicate ruler (Papal Bull)")
     p_ldr.add_argument("--with", dest="with_leader", default=None, help="Second leader to relocate together with --to (e.g. --with Alva)")
-    p_ldr.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected via HIS_ROLE)")
-    p_ldr.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force)")
-    p_ldr.add_argument("--force", action="store_true", help="Override ownership / destination guardrails")
-    p_ldr.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
+    add_override_flags(
+        p_ldr,
+        with_dry_run=True,
+        actor_help="Actor attribution / override (auto-detected via HIS_ROLE)",
+        force_help="Override ownership / destination guardrails",
+    )
     p_ldr.set_defaults(func=cmd_leader)
 
     p_ck = add_sub("capture-key", help="Transfer a Key space cleanly (alias of `./his flip <Key> --controller <Power>`).")
     p_ck.add_argument("space", help="Key space name (accent-insensitive)")
     p_ck.add_argument("--by", required=True, help="Capturing power (e.g. France, Hapsburgs, Ottoman, England, Papacy, Protestant)")
-    p_ck.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected via HIS_ROLE)")
-    p_ck.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force)")
-    p_ck.add_argument("--force", action="store_true", help="Override occupancy / phase / ownership guardrails (e.g. events or peace treaties)")
-    p_ck.add_argument("--dry-run", action="store_true", help="Preview Key swap without mutating")
+    add_override_flags(
+        p_ck,
+        with_dry_run=True,
+        actor_help="Actor attribution / override (auto-detected via HIS_ROLE)",
+        force_help="Override occupancy / phase / ownership guardrails (e.g. events or peace treaties)",
+        dry_run_help="Preview Key swap without mutating",
+    )
     p_ck.set_defaults(func=cmd_capture_key)
 
     p_flip = add_sub("flip", help="Flip space religion (auto-deploying Electorate regulars), control (Key/non-Key), unrest, or space markers.")
@@ -3173,11 +3149,14 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_flip.add_argument("--unrest", default=None, help="clear/off or on")
     p_flip.add_argument("--marker", default=None, help="Spawn a space marker from the palette (e.g. Fortress, 'Pirate Haven')")
     p_flip.add_argument("--remove-marker", dest="remove_marker", default=None, help="Delete matching space marker(s) from the space")
-    p_flip.add_argument("--free", action="store_true", help="Skip CP charge when clearing unrest (2 CP) or controlling unfortified space (1 CP); --religion/--marker are 0 CP")
-    p_flip.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force; add --free if 0 CP)")
-    p_flip.add_argument("--force", action="store_true", help="Override religion / fortified / phase / ownership guardrails (e.g. events or treaties)")
-    p_flip.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected via HIS_ROLE)")
-    p_flip.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL")
+    add_override_flags(
+        p_flip,
+        with_free=True,
+        with_dry_run=True,
+        actor_help="Actor attribution / override (auto-detected via HIS_ROLE)",
+        free_help="Skip CP charge when clearing unrest (1 CP) or controlling unfortified space (1 CP); --religion/--marker are 0 CP",
+        force_help="Override religion / fortified / phase / ownership guardrails (e.g. events or treaties)",
+    )
     p_flip.set_defaults(func=cmd_flip)
 
     p_cmd = add_sub("command", help="Invoke a right-click command on 1+ visible piece IDs (e.g. `./his command <id> Commit`).")
@@ -3239,10 +3218,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     dm_g.add_argument("--war", action="store_true", help="Place 'At War' marker (also prints Rule 9.6 DOW cost & warnings).")
     dm_g.add_argument("--ally", action="store_true", help="Place 'Allied' marker.")
     dm_g.add_argument("--clear", action="store_true", help="Remove At War / Allied marker from this pair's box.")
-    p_dm.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
-    p_dm.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force).")
-    p_dm.add_argument("--force", action="store_true", help="Override phase / ownership / permanent religious war guardrails.")
-    p_dm.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    add_override_flags(p_dm, with_dry_run=True, force_help="Override phase / ownership / permanent religious war guardrails.")
     p_dm.set_defaults(func=cmd_diplo_mark)
 
     p_am = add_sub("activate-minor", help="Atomically activate or --deactivate Venice/Scotland/Hungary/Genoa for a Major Power.")
@@ -3250,41 +3226,40 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_am.add_argument("--by", required=True, help="Activating Major Power.")
     p_am.add_argument("--from", dest="from_power", default=None, help="Previous major ally whose control markers on minor spaces should transfer (auto-detected if omitted).")
     p_am.add_argument("--deactivate", action="store_true", help="Deactivate minor alliance and return minor spaces.")
-    p_am.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
-    p_am.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force).")
-    p_am.add_argument("--force", action="store_true", help="Override ownership / validation guardrails.")
     p_am.add_argument("--quiet", action="store_true", help="Skip silent [ACT] narration.")
-    p_am.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    add_override_flags(p_am, with_dry_run=True, force_help="Override ownership / validation guardrails.")
     p_am.set_defaults(func=cmd_activate_minor)
 
     p_dr = add_sub("draw", help="Draw cards from a deck into a hand (fog-of-war safe; pass --override for >2 or cross-power event draws).")
     p_dr.add_argument("count", nargs="?", type=int, default=1, help="Number of cards to draw (default: 1).")
     p_dr.add_argument("--to", default=None, help="Target Major Power (defaults to own role; cross-power draws remain redacted).")
     p_dr.add_argument("--deck", default="Cards", help="Source deck (default: Cards).")
-    p_dr.add_argument("--actor", default=None, help="Actor attribution.")
-    p_dr.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force).")
-    p_dr.add_argument("--force", action="store_true", help="Override 1-2 card / active-event / self-only draw guardrails.")
+    add_override_flags(p_dr, force_help="Override 1-2 card / active-event / self-only draw guardrails.")
     p_dr.set_defaults(func=cmd_draw)
 
     p_tr = add_sub("track", help="Advance Power Card CP tracks (stpeters-cp, *-nt, *-bible) or adjust VP tracks (chateaux, piracy, stpeters-vp).")
     p_tr.add_argument("name", help="Track name: stpeters-cp, german/english/french-nt, german/english/french-bible, chateaux, piracy, stpeters-vp.")
     p_tr.add_argument("change", help="Delta (+N, or -N / =N with --override/--force).")
     p_tr.add_argument("--debater-bonus", default=None, help="Commit eligible Scripture translation debater (Luther, Melanchthon, Tyndale, Coverdale, Olivetan) for +1 free space.")
-    p_tr.add_argument("--actor", default=None, help="Acting power / override (auto-detected).")
-    p_tr.add_argument("--free", action="store_true", help="Do not debit CP on CP tracks (stpeters-cp, translations); VP tracks (piracy, chateaux, stpeters-vp) are always 0 CP")
-    p_tr.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force; add --free if 0 CP).")
-    p_tr.add_argument("--force", action="store_true", help="Override phase / ownership / -N / =N guardrails.")
-    p_tr.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    add_override_flags(
+        p_tr,
+        with_free=True,
+        with_dry_run=True,
+        free_help="Do not debit CP on CP tracks (stpeters-cp, translations); VP tracks (piracy, chateaux, stpeters-vp) are always 0 CP",
+        force_help="Override phase / ownership / -N / =N guardrails.",
+    )
     p_tr.set_defaults(func=cmd_track)
 
     p_jes = add_sub("jesuit", help="Rule 18.7 Found Jesuit University in a Catholic space (Papacy: 3 CP, 2 CP with --debater-bonus Loyola, or --free).")
     p_jes.add_argument("space", help="Catholic Christian space without an existing Jesuit University.")
     p_jes.add_argument("--debater-bonus", default=None, help="Commit Loyola to found for 2 CP instead of 3 CP.")
-    p_jes.add_argument("--actor", default=None, help="Actor attribution / override (auto-detected).")
-    p_jes.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (e.g. Society of Jesus).")
-    p_jes.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force; add --free if 0 CP).")
-    p_jes.add_argument("--force", action="store_true", help="Override phase / ownership / eligibility guardrails.")
-    p_jes.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    add_override_flags(
+        p_jes,
+        with_free=True,
+        with_dry_run=True,
+        free_help="Do not charge CP to impulse ledger (e.g. Society of Jesus).",
+        force_help="Override phase / ownership / eligibility guardrails.",
+    )
     p_jes.set_defaults(func=cmd_jesuit)
 
     p_dbt = add_sub("debate", help="Draw (`--draw`) or resolve (`--resolve`, auto-applies burn/disgrace) a Theological Debate.")
@@ -3300,11 +3275,16 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_dbt.add_argument("--resolve", action="store_true", help="Stage 2: roll dice, auto-roll Campeggio, commit debaters, and burn/disgrace if fatal (default when --draw omitted)")
     p_dbt.add_argument("--apply", action="store_true", help="(Default on --resolve; retained for compatibility)")
     p_dbt.add_argument("--no-apply", action="store_true", help="Skip auto burn/disgrace on fatal margin")
-    p_dbt.add_argument("--free", action="store_true", help="Do not charge 3 CP to attacker's impulse ledger (Round 2 and Leipzig/Papal Bull/Thomas More/Inquisition event debates are already 0 CP)")
-    p_dbt.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force; add --free if 0 CP)")
-    p_dbt.add_argument("--force", action="store_true", help="Override debater-selection / phase / turn-order / pause guardrails")
     p_dbt.add_argument("--round2", action="store_true", help="Round 2 tiebreaker debate (skip 3 CP charge)")
-    p_dbt.add_argument("--dry-run", action="store_true", help="Preview without rolling or committing")
+    add_override_flags(
+        p_dbt,
+        with_actor=False,
+        with_free=True,
+        with_dry_run=True,
+        free_help="Do not charge 3 CP to attacker's impulse ledger (Round 2 and Leipzig/Papal Bull/Thomas More/Inquisition event debates are already 0 CP)",
+        force_help="Override debater-selection / phase / turn-order / pause guardrails",
+        dry_run_help="Preview without rolling or committing",
+    )
     p_dbt.set_defaults(func=cmd_debate)
 
     p_sort = add_sub("sort-stacks", aliases=["tidy", "sort"], help="Sort and consolidate mixed map stacks cleanly bottom-to-top.")
@@ -3325,10 +3305,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     db_g.add_argument("--disgrace", action="store_true", help="Disgrace Catholic debater.")
     db_g.add_argument("--return-pool", action="store_true", help="Return debater to its Religion pool (e.g. from offboard).")
     db_g.add_argument("--turn-setup", type=int, default=None, help="[GM] Uncommit all debaters & add Turn N debaters onto Religion.")
-    p_db.add_argument("--actor", default=None, help="Actor attribution / override.")
-    p_db.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force).")
-    p_db.add_argument("--force", action="store_true", help="Override ownership / validation guardrails.")
-    p_db.add_argument("--dry-run", action="store_true", help="Preview without mutating VASSAL.")
+    add_override_flags(p_db, with_dry_run=True, force_help="Override ownership / validation guardrails.")
     p_db.set_defaults(func=cmd_debater)
 
     p_ch = add_sub("chateau", help="France's Patron of the Arts Chateau Table (`--roll` auto-updates ChateauxVP and draws card(s)).")
@@ -3337,9 +3314,7 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_ch.add_argument("--no-apply", action="store_true", help="Roll only without mutating ChateauxVP or drawing cards.")
     p_ch.add_argument("--tournament", action="store_true", help="Include +1 Tournament Scenario modifier.")
     p_ch.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
-    p_ch.add_argument("--actor", default=None, help="Actor attribution / override.")
-    p_ch.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force).")
-    p_ch.add_argument("--force", action="store_true", help="Override phase / played-card guardrails.")
+    add_override_flags(p_ch, force_help="Override phase / played-card guardrails.")
     p_ch.set_defaults(func=cmd_chateau)
 
     p_pr = add_sub("pregnancy", help="England's Henry's Wives Pregnancy Chart (`--advance` moves Marital Status right; `--roll` auto-bumps and applies the Wife marker).")
@@ -3349,7 +3324,5 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_pr.add_argument("--no-apply", action="store_true", help="Roll only without mutating the Wife marker.")
     p_pr.add_argument("--wife", default=None, help="Override current wife name (auto-detected from Henry's Marital Status).")
     p_pr.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
-    p_pr.add_argument("--actor", default=None, help="Actor attribution / override.")
-    p_pr.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force).")
-    p_pr.add_argument("--force", action="store_true", help="Override ownership / validation guardrails.")
+    add_override_flags(p_pr, force_help="Override ownership / validation guardrails.")
     p_pr.set_defaults(func=cmd_pregnancy)

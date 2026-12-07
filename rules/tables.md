@@ -217,7 +217,7 @@ Roll `1d6` (`+1` for Jane Seymour). If that result already has a wife marker, mo
 | **England** | Mary I | 1 | +0 | English troops Catholic; 50% Papal card hijack in England |
 | **England** | Elizabeth I | 2 | +1 | English troops Protestant; ends Mary hijacking |
 | **France** | Francis I | 1 | +1 | Battle 1, Command 8 |
-| **France** | Henry II | 1 | +0 | Battle 1, Command 8; *Patron of the Arts* Event unusable |
+| **France** | Henry II | 1 | +0 | Battle 0, Command 8; *Patron of the Arts* Event unusable |
 | **Papacy** | Leo X | 0 | +0 | — |
 | **Papacy** | Clement VII | 1 | +0 | — |
 | **Papacy** | Paul III | 1 | +1 | Papacy wins target-zone ties on Counter-Reformations |

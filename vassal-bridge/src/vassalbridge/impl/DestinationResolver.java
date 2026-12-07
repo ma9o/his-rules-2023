@@ -390,16 +390,34 @@ public final class DestinationResolver {
       targetMap = findMapRequired("Map");
     }
 
+    String zoneName = Json.str(spec, "zone");
+    String regionName = Json.str(spec, "region");
+    if (PieceSerializer.isBlank(regionName)) regionName = Json.str(spec, "location");
+
+    // Moves to Land/Naval Units without custom coordinates (or using legacy placeholder 200,200)
+    // automatically route each counter to its canonical SetupStack / ForcePoolX,Y slot.
+    boolean hasExplicitXY = spec.get("x") != null && spec.get("y") != null;
+    if ("land/naval units".equals(PieceSerializer.normalizeKey(targetMap.getMapName()))
+        && movingPiece != null
+        && PieceSerializer.isBlank(zoneName)
+        && PieceSerializer.isBlank(regionName)) {
+      boolean isPlaceholderXY = hasExplicitXY
+          && Json.integer(spec, "x", 0) == 200
+          && Json.integer(spec, "y", 0) == 200;
+      if (!hasExplicitXY || isPlaceholderXY) {
+        ChitConsolidator.PoolSlotInfo slot = ChitConsolidator.resolveCanonicalPoolSlot(movingPiece);
+        if (slot != null) {
+          return new Destination(targetMap, new Point(slot.point), false, false);
+        }
+      }
+    }
+
     // Explicit (x, y) coordinates always take precedence when provided (even alongside zone/region labels).
-    if (spec.get("x") != null && spec.get("y") != null) {
+    if (hasExplicitXY) {
       int x = Json.integer(spec, "x", 0);
       int y = Json.integer(spec, "y", 0);
       return new Destination(targetMap, new Point(x, y), false, false);
     }
-
-    String zoneName = Json.str(spec, "zone");
-    String regionName = Json.str(spec, "region");
-    if (PieceSerializer.isBlank(regionName)) regionName = Json.str(spec, "location");
     if (!PieceSerializer.isBlank(regionName)) {
       String normRegion = PieceSerializer.normalizeKey(regionName);
       List<RegionInfo> regions = null;

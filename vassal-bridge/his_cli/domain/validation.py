@@ -20,6 +20,7 @@ from .data import (
     is_leader_piece,
     is_naval_piece,
     is_schmalkaldic_active,
+    is_truthy_prop,
     lookup_event_card_spec,
     normalize_unit_kind,
     piece_display_name,
@@ -132,8 +133,7 @@ def validate_build_posthoc(
     if p != "Ottoman" and k in ("cavalry", "corsair"):
         violations.append(f"Rule 12: Only Ottoman can build {k} units.")
     if k == "corsair" and not event_adjust and global_props is not None and "BarbaryPirates" in global_props:
-        bp = global_props.get("BarbaryPirates")
-        if str(bp).strip().lower() in ("false", "0", "no", ""):
+        if not is_truthy_prop(global_props.get("BarbaryPirates")):
             violations.append("Rule 16.4: Ottoman cannot build corsairs until Barbary Pirates has been played.")
 
     if sp is None:
@@ -563,8 +563,7 @@ def validate_piracy_posthoc(
         )
 
     if global_props is not None and "BarbaryPirates" in global_props:
-        bp = global_props.get("BarbaryPirates")
-        if str(bp).strip().lower() in ("false", "0", "no", ""):
+        if not is_truthy_prop(global_props.get("BarbaryPirates")):
             violations.append("Rule 16.4: Global property BarbaryPirates is False — Ottoman cannot initiate piracy until Barbary Pirates has been played.")
 
     # Check Piracy markers on live_map (Rule 16.4: max 4/turn, max 1/sea zone/turn)

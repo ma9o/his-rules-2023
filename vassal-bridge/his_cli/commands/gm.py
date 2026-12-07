@@ -10,6 +10,7 @@ import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from his_cli.domain import (
+    COLONY_OWNER_MAP,
     compute_new_world_plan,
     compute_new_world_riches_plan,
     compute_turn_draw_counts,
@@ -18,20 +19,19 @@ from his_cli.domain import (
     load_map_json,
     load_tables_json,
     make_validation,
+    pick_open_colony_slot,
     plan_winter_cleanup,
     resolve_new_world_outcome,
 )
 from his_cli.infra import (
     MAJOR_POWERS,
     auto_checkpoint_save,
-    clear_baton_history,
     clear_sitrep_snapshot,
     http_get_json,
     http_post_json,
     norm_key,
     normalize_power,
     normalize_role,
-    record_impulse_cp,
     roll_vassal_dice,
     split_csv_args,
     transition_runtime_phase,
@@ -41,12 +41,13 @@ from his_cli.infra import (
 from .context import (
     CliContext,
     SubparserAdder,
+    add_override_flags,
     check_cp_precondition,
     check_phase_and_turn_block,
+    debit_impulse_cp,
     emit_override_audit,
     enforce_power_ownership,
     fetch_commands_by_id,
-    format_cp_summary,
     is_gm_caller,
     load_runtime_optional,
     post_batch,
@@ -327,7 +328,7 @@ def cmd_deck(args: argparse.Namespace, ctx: CliContext) -> int:
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
     else:
-        print(f"Sent deck '{args.name}' -> '{resp.get('toDeck', args.to or 'target')}' (moved={resp.get('movedCount', '?')})")
+        print(f"Sent deck '{args.name}' -> '{resp.get('targetDeck', resp.get('toDeck', args.to or 'target'))}' (moved={resp.get('movedCount', '?')})")
     return 0
 
 
@@ -703,11 +704,7 @@ def _new_world_launch(
 
     else:  # colonize
         cp_cost = 0 if is_free else (2 if pwr == "Hapsburgs" else 3)
-        colony_names = {
-            "Hapsburgs": ("puerto rico", "hispaniola", "cuba"),
-            "England": ("roanoke", "jamestown"),
-            "France": ("montreal", "charlesbourg"),
-        }[pwr]
+        colony_names = tuple(k for k, v in COLONY_OWNER_MAP.items() if v == pwr and k != "potosi")
         col_cap = 3 if pwr == "Hapsburgs" else 2
         pool_cols = [
             p for p in live_pieces
@@ -719,7 +716,11 @@ def _new_world_launch(
             if (str(p.get("zone") or "") == "Crossing Atlantic" or str(p.get("location") or "") == "Crossing Atlantic")
             and norm_key(str(p.get("basicName") or "")) in colony_names
         ]
-        active_cols = [c for c in plan["colonies"] if norm_key(c["basicName"]) in colony_names]
+        active_cols = [
+            c for c in plan["colonies"]
+            if norm_key(c["basicName"]) in colony_names
+            or (norm_key(c["basicName"]) == "potosi" and c.get("power") == pwr)
+        ]
         if crossing_cols:
             violations.append(f"Rule 20.1: {pwr} already launched a Colony this turn ({crossing_cols[0].get('name')}).")
         if len(active_cols) + len(crossing_cols) >= col_cap:
@@ -742,8 +743,7 @@ def _new_world_launch(
         return 0
 
     if not is_gm_caller(ctx) and not force:
-        pre_blockers: List[str] = []
-        ph_blk = check_phase_and_turn_block(
+        check_phase_and_turn_block(
             ctx,
             rt_pre,
             allowed_phases=("action",),
@@ -751,26 +751,16 @@ def _new_world_launch(
             what=f"new-world --launch {launch_kind}",
             force=force,
         )
-        if ph_blk:
-            pre_blockers.append(ph_blk)
-        pre_blockers.extend(violations)
-        cp_blk = check_cp_precondition(ctx, rt_pre, pwr, cp_cost, free=is_free, force=force)
-        if cp_blk:
-            pre_blockers.append(cp_blk)
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, warnings)
+        check_cp_precondition(ctx, rt_pre, pwr, cp_cost, free=is_free, force=force)
+        if violations:
+            return print_blockers_and_fail(violations, warnings)
 
     assert op_call is not None
     http_post_json(ctx.base_url, op_call[0], op_call[1])
     emit_override_audit(ctx, f"new-world --launch {launch_kind}", override_reason, power=pwr)
-    cp_summary = ""
-    if cp_cost > 0:
-        upd = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, pwr, cp_cost))
-        if upd:
-            imp, cp_warn = upd
-            cp_summary = format_cp_summary(imp)
-            if cp_warn:
-                violations.append(cp_warn)
+    _, cp_warn, cp_summary = debit_impulse_cp(ctx, pwr, cp_cost)
+    if cp_warn:
+        violations.append(cp_warn)
     val = make_validation(violations, warnings, notes)
     if ctx.as_json:
         print(json.dumps({"launch": launch_kind, "power": pwr, "cpCost": cp_cost, "action": action_desc, "validation": val}, indent=2))
@@ -1426,7 +1416,8 @@ def _new_world_marker(
         print(f"Removed {len(target_ids)} '{marker_kind}' marker(s) for {pwr}: {target_ids}")
         return 0
 
-    payload = {
+    live_map = (state.get("maps") or {}).get("Map") or {}
+    payload: Dict[str, Any] = {
         "slot": slot_name,
         "map": "Map",
         "zone": zone_name,
@@ -1434,12 +1425,19 @@ def _new_world_marker(
         "actor": actor,
         "viewer": ctx.viewer,
     }
+    slot_info: Optional[Tuple[int, int, int]] = None
+    if marker_kind == "potosi":
+        slot_info = pick_open_colony_slot(live_map, pwr)
+        if slot_info is not None:
+            payload["x"] = slot_info[1]
+            payload["y"] = slot_info[2]
+    box_note = f" box #{slot_info[0] + 1} ({slot_info[1]}, {slot_info[2]})" if slot_info is not None else ""
     if is_dry:
         if ctx.as_json:
             print(json.dumps({"dryRun": True, "marker": marker_kind, "power": pwr, "spawn": payload}, indent=2))
             return 0
         flip_note = " (+ flip to Native Uprising)" if marker_kind == "uprising" else ""
-        print(f"[DRY-RUN] Spawn '{slot_name}' -> Map/{zone_name}/{region_name} for {pwr}{flip_note}")
+        print(f"[DRY-RUN] Spawn '{slot_name}' -> Map/{zone_name}/{region_name}{box_note} for {pwr}{flip_note}")
         return 0
 
     resp = http_post_json(ctx.base_url, "/api/pieces/spawn", payload)
@@ -1453,9 +1451,14 @@ def _new_world_marker(
             http_post_json(ctx.base_url, "/api/pieces/command", {"pieceId": pid, "command": flip_cmd, "actor": actor, "viewer": ctx.viewer})
             flipped = True
     if ctx.as_json:
-        print(json.dumps({"marker": marker_kind, "power": pwr, "pieceId": pid, "zone": zone_name, "region": region_name, "flipped": flipped}, indent=2))
+        out_obj: Dict[str, Any] = {"marker": marker_kind, "power": pwr, "pieceId": pid, "zone": zone_name, "region": region_name, "flipped": flipped}
+        if slot_info is not None:
+            out_obj["slotIndex"] = slot_info[0] + 1
+            out_obj["x"] = slot_info[1]
+            out_obj["y"] = slot_info[2]
+        print(json.dumps(out_obj, indent=2))
         return 0
-    print(f"Placed New World marker '{marker_kind}' ({slot_name}, id={pid}) -> Map/{zone_name}/{region_name} for {pwr}.")
+    print(f"Placed New World marker '{marker_kind}' ({slot_name}, id={pid}) -> Map/{zone_name}/{region_name}{box_note} for {pwr}.")
     return 0
 
 
@@ -1464,20 +1467,11 @@ def _new_world_settle(
     ctx: CliContext,
     state: dict,
 ) -> int:
-    """Move Crossing Atlantic colonies into each power's exact national region inside Map/Colonies."""
+    """Move Crossing Atlantic colonies into each power's next open national box inside Map/Colonies."""
     actor = resolve_actor(args, ctx)
     is_dry = bool(getattr(args, "dry_run", False))
     live_map = (state.get("maps") or {}).get("Map") or {}
-    col_owner = {
-        "roanoke": ("England", "England"),
-        "jamestown": ("England", "England"),
-        "montreal": ("France", "France"),
-        "charlesbourg": ("France", "France"),
-        "puerto rico": ("Hapsburgs", "Hapsburg"),
-        "cuba": ("Hapsburgs", "Hapsburg"),
-        "hispaniola": ("Hapsburgs", "Hapsburg"),
-        "potosi": ("Hapsburgs", "Hapsburg"),
-    }
+    power_order = {"England": 0, "France": 1, "Hapsburgs": 2}
     to_settle: List[dict] = []
     for p in live_map.get("pieces") or []:
         if p.get("deck"):
@@ -1485,27 +1479,62 @@ def _new_world_settle(
         if str(p.get("zone") or "") != "Crossing Atlantic" and str(p.get("location") or "") != "Crossing Atlantic":
             continue
         nk = norm_key(str(p.get("basicName") or p.get("name") or ""))
-        if nk in col_owner:
-            pwr, reg = col_owner[nk]
+        pwr = COLONY_OWNER_MAP.get(nk)
+        if pwr:
+            reg = "Hapsburg" if pwr == "Hapsburgs" else pwr
             to_settle.append({"id": p["id"], "name": p.get("name") or p.get("basicName"), "power": pwr, "region": reg})
     if not to_settle:
         print("No colonies currently in Crossing Atlantic to settle.")
         return 0
+    to_settle.sort(key=lambda c: (power_order.get(c["power"], 9), str(c["name"]), str(c["id"])))
+
+    extra_occupied: List[Tuple[int, int]] = []
+    for c in to_settle:
+        slot_info = pick_open_colony_slot(
+            live_map,
+            c["power"],
+            extra_occupied=extra_occupied,
+            exclude_piece_ids={str(c["id"])},
+        )
+        if slot_info is not None:
+            c["slotIndex"] = slot_info[0] + 1
+            c["x"] = slot_info[1]
+            c["y"] = slot_info[2]
+            extra_occupied.append((slot_info[1], slot_info[2]))
+
     if is_dry:
+        if ctx.as_json:
+            print(json.dumps({"dryRun": True, "settled": to_settle}, indent=2))
+            return 0
         print("=== [DRY-RUN] Settle Crossing Atlantic Colonies ===")
         for c in to_settle:
-            print(f"  {c['power']}:{c['name']} (id={c['id']}) -> Map/Colonies/{c['region']}")
+            box_s = f" box #{c['slotIndex']} ({c['x']}, {c['y']})" if "slotIndex" in c else ""
+            print(f"  {c['power']}:{c['name']} (id={c['id']}) -> Map/Colonies/{c['region']}{box_s}")
         return 0
     for c in to_settle:
-        http_post_json(
-            ctx.base_url,
-            "/api/pieces/move",
-            {"pieceId": c["id"], "map": "Map", "zone": "Colonies", "region": c["region"], "actor": actor, "viewer": ctx.viewer},
-        )
+        move_payload: Dict[str, Any] = {
+            "pieceId": c["id"],
+            "map": "Map",
+            "zone": "Colonies",
+            "region": c["region"],
+            "actor": actor,
+            "viewer": ctx.viewer,
+        }
+        if "x" in c and "y" in c:
+            move_payload["x"] = c["x"]
+            move_payload["y"] = c["y"]
+        http_post_json(ctx.base_url, "/api/pieces/move", move_payload)
     if ctx.as_json:
         print(json.dumps({"settled": to_settle}, indent=2))
         return 0
-    print("Settled colonies into Map/Colonies: " + ", ".join(f"{c['power']}:{c['name']} -> {c['region']}" for c in to_settle))
+    print(
+        "Settled colonies into Map/Colonies: "
+        + ", ".join(
+            f"{c['power']}:{c['name']} -> {c['region']}"
+            + (f"#{c['slotIndex']}" if "slotIndex" in c else "")
+            for c in to_settle
+        )
+    )
     return 0
 
 
@@ -1548,7 +1577,7 @@ def cmd_turn(args: argparse.Namespace, ctx: CliContext) -> int:
         auto_checkpoint_save(ctx.base_url, "pre-turn-next", ctx.session_path)
     payload: Dict[str, Any] = {"action": args.turn_action, "actor": actor}
     if args.value is not None:
-        payload["value"] = str(args.value)
+        payload["state"] = str(args.value)
     resp = http_post_json(ctx.base_url, "/api/turn", payload)
     if args.turn_action == "next":
         update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: transition_runtime_phase(rt, "card_draw"))
@@ -1650,7 +1679,7 @@ def cmd_undo(args: argparse.Namespace, ctx: CliContext) -> int:
     if ctx.as_json:
         print(json.dumps(resp, indent=2))
         return 0
-    print(f"Undid {resp.get('undone', args.count)} VASSAL command(s) (logSeq=#{resp.get('logSeq', '?')})")
+    print(f"Undid {resp.get('undoneCount', resp.get('undone', args.count))} VASSAL command(s) (logSeq=#{resp.get('logSeq', '?')})")
     return 0
 
 
@@ -1753,15 +1782,18 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_nw.add_argument("--remove", action="store_true", help="With `--marker`: remove matching New World marker(s) for `--power`.")
     p_nw.add_argument("--settle", action="store_true", help="Phase 8: move Crossing Atlantic colonies into each power's national box inside Map/Colonies.")
     p_nw.add_argument("--power", default=None, help="Power launching a New World action (auto-detected).")
-    p_nw.add_argument("--actor", default=None, help="Actor attribution / override.")
     p_nw.add_argument("--cabot", action="store_true", help="With --launch explore: launch Sebastian Cabot (0 CP).")
     p_nw.add_argument("--smallpox", action="store_true", help="With --launch conquer: free launch via Smallpox event (0 CP).")
     p_nw.add_argument("--charted", action="store_true", help="With --launch explore: force '0: Charts Available' side.")
     p_nw.add_argument("--uncharted", action="store_true", help="With --launch explore: force '-1: Uncharted' side.")
-    p_nw.add_argument("--free", action="store_true", help="With --launch: do not charge impulse CP ledger.")
-    p_nw.add_argument("--override", default=None, help="With --launch: audited card/rule override reason (implies --force; add --free if 0 CP).")
-    p_nw.add_argument("--force", action="store_true", help="With --launch: override phase / 1-per-turn / event guardrails.")
-    p_nw.add_argument("--dry-run", action="store_true", help="Preview without rolling VASSAL dice or mutating state.")
+    add_override_flags(
+        p_nw,
+        with_free=True,
+        with_dry_run=True,
+        free_help="With --launch: do not charge impulse CP ledger.",
+        force_help="With --launch: override phase / 1-per-turn / event guardrails.",
+        dry_run_help="Preview without rolling VASSAL dice or mutating state.",
+    )
     p_nw.add_argument("--riches", action="store_true", help="Phase 2 Card Draw: roll New World Riches (Rule 20.4) + Raiders.")
     p_nw.add_argument("--apply", action="store_true", help="With --riches: automatically execute 'Depleted' on depleted conquests.")
     p_nw.add_argument("--draw", action="store_true", help="Randomly draw & persist available Explorers/Conquistadors in Rule 20.2/20.3 order.")

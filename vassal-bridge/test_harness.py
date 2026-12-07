@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Offline unit & integration test suite for the unified `./his` CLI, `his_cli/`
-(`commands/`, `domain/`, `infra/`), `board.py` / `bridge_common.py` facades, and `chat_watcher.py`.
+(`commands/`, `domain/`, `infra/`), and `chat_watcher.py`.
 
 Runs entirely against an in-process mock HTTP VASSAL bridge and temp directories
 (never touches live VASSAL or live tmux).
@@ -27,8 +27,8 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import board
-import bridge_common
+import his_cli.domain as board
+import his_cli.infra as bridge_common
 import chat_watcher
 import his
 import his_cli.commands as his_commands
@@ -1751,11 +1751,9 @@ class TestPyInfraAndSupervisor(unittest.TestCase):
         self.assertEqual(his_infra.drain_gm_queue(qpath), ["msg 1"])
         self.assertFalse(his_infra.pane_queue_has_items(qpath))
 
-        # Backwards-compatible facade invariants
-        self.assertEqual(bridge_common.ALL_POWERS, his_infra.MAJOR_POWERS)
-        self.assertIs(bridge_common.transition_runtime_phase, his_infra.transition_runtime_phase)
-        self.assertTrue(os.path.isfile(os.path.join(bridge_common.repo_root(), "rules", "map.json")))
-        self.assertTrue(bridge_common._is_barrier_expired({"expiresAt": 10.0}, 20.0))
+        # Core infra invariants
+        self.assertTrue(os.path.isfile(os.path.join(his_infra.repo_root(), "rules", "map.json")))
+        self.assertTrue(his_infra._is_barrier_expired({"expiresAt": 10.0}, 20.0))
 
 
 class TestLiveGameBugFixes(unittest.TestCase):
@@ -1814,10 +1812,10 @@ class TestLiveGameBugFixes(unittest.TestCase):
             "barriers": {},
         })
 
-        # 1. React escalation to Human clears activePower while preserving impulse ledger
+        # 1. Explicit GM react escalation to Human clears activePower while preserving impulse ledger
         with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
             rc, out, err = _run_his(
-                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--label", "France -> Genoa"],
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--include-human", "--label", "France -> Genoa"],
                 {"HIS_ROLE": "France"},
             )
         self.assertEqual(rc, 0, err)
@@ -2661,7 +2659,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         sent_a = []
         with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda d, **kw: (sent_a.extend(d), [])[1]):
             rc, out, err = _run_his(
-                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--label", "France -> Genoa"],
+                ["--config", self.cfg_path, "react", "--trigger", "field_battle_step1", "--to", "Hapsburgs", "--label", "France -> Genoa"],
                 {"HIS_ROLE": "France"},
             )
         self.assertEqual(rc, 0, err)
@@ -2675,7 +2673,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         sent_b = []
         with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda d, **kw: (sent_b.extend(d), [])[1]):
             rc2, out2, err2 = _run_his(
-                ["--config", self.cfg_path, "react", "--trigger", "move", "--to", "Hapsburgs", "--label", "France -> Genoa 2"],
+                ["--config", self.cfg_path, "react", "--trigger", "field_battle_step1", "--to", "Hapsburgs", "--label", "France -> Genoa 2"],
                 {"HIS_ROLE": "France"},
             )
         self.assertEqual(rc2, 0, err2)
@@ -6935,6 +6933,323 @@ class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
             events = [json.loads(ln) for ln in f if ln.strip()]
         self.assertEqual([e for e in events if e.get("kind") == "whisper"], [])
         self.assertEqual(len([e for e in events if e.get("kind") == "secret_diplo"]), 1)
+
+
+class TestBestEffortMoveProtocol(unittest.TestCase):
+    """Best-effort optimistic move/sail/transport/assault/piracy protocol vs Human (never stalls on GM pre-move)."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.bridge.eligible_sides = []
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.mem_dir = os.path.join(self.tmpdir.name, "mem")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Hapsburgs",
+            "memoryDir": self.mem_dir,
+            "syncReact": False,
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "England": "test:2.2",
+                "France": "test:2.3",
+                "Papacy": "test:2.4",
+                "Protestant": "test:2.5",
+            },
+            "paneIds": {"GM": "%1", "Ottoman": "%2", "England": "%3", "France": "%4", "Papacy": "%5", "Protestant": "%6"},
+            "harnesses": {"GM": "agy", "Ottoman": "agy", "England": "codex", "France": "agy", "Papacy": "agy", "Protestant": "codex"},
+        }
+        bridge_common.atomic_write_json(self.cfg_path, self.session)
+        self._set_impulse("Ottoman", 5)
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def _set_impulse(self, power: str, cp_budget: int = 5):
+        bridge_common.save_runtime_atomic(
+            self.cfg_path,
+            {
+                "diplomacyOpen": False,
+                "phase": "action",
+                "activePower": power,
+                "activeSince": time.time(),
+                "impulse": {
+                    "power": power,
+                    "card": "Test Card",
+                    "cpBudget": cp_budget,
+                    "cpSpent": 0,
+                    "refoSpaces": [],
+                    "debaterBonusUsed": False,
+                    "siegesStarted": [],
+                    "battleLosers": [],
+                },
+                "impulsePassers": [],
+                "watchRules": {},
+                "barriers": {},
+            },
+        )
+
+    def _xy(self, loc: str):
+        mj = board.load_map_json()
+        if loc in (mj.get("spaces") or {}):
+            sp = mj["spaces"][loc]
+            return sp["x"], sp["y"]
+        sz = (mj.get("seaZones") or {}).get(loc) or {}
+        return sz.get("x", 100), sz.get("y", 100)
+
+    def _sp_piece(self, pid: str, loc: str, basic: str, name: str, props: dict):
+        x, y = self._xy(loc)
+        return {"id": pid, "basicName": basic, "name": name, "location": loc, "zone": "", "x": x, "y": y, "properties": props}
+
+    def test_march_react_optimistic_human_intercept_and_outnumbered_fort_withdraw(self):
+        # Ottoman at war with Hapsburgs (Human).
+        # Ottoman 6reg + Ibrahim in Sofia; Hapsburgs 1reg in Belgrade (fortified Hapsburg Key); Nezh empty Ottoman.
+        self.bridge.map_pieces.extend([
+            {"id": "war_oh", "basicName": "At War", "name": "At War", "location": "Ottoman and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100, "properties": {}},
+            self._sp_piece("sofia_hex", "Sofia", "", "N", {"Status": "0", "Unrest": "N"}),
+            self._sp_piece("nezh_hex", "Nezh", "", "N", {"Status": "0", "Unrest": "N"}),
+            self._sp_piece("belg_key", "Belgrade", "Hapsburg Key", "N", {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("ot_6r", "Sofia", "Ottoman 6", "6 Ottoman regulars", {"Type": "6 Ottoman regulars"}),
+            self._sp_piece("ot_ibrahim", "Sofia", "Ibrahim", "Ibrahim", {"Type": "Army Leader"}),
+            self._sp_piece("hap_1r_belg", "Belgrade", "Hapsburg 1", "1 Hapsburg regular", {"Type": "1 Hapsburg regular"}),
+        ])
+
+        delivered = []
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            # 1. Sofia -> Nezh: Hapsburgs (Human) in Belgrade can optionally intercept -> MUST NOT escalate to GM, MUST execute immediately!
+            rc1, out1, err1 = _run_his(
+                ["--config", self.cfg_path, "march", "Sofia", "Nezh", "--all", "--react"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn("[ALL CLEAR (BEST-EFFORT)]", out1)
+        self.assertIn("Marched Ottoman: Sofia -> Nezh", out1)
+        self.assertNotIn("[ESCALATED TO GM]", out1)
+        self.assertNotIn("[HOLD]", out1)
+        self.assertEqual(delivered, [])  # ZERO GM wakeups!
+        # Verify /api/batch actually executed the move to Nezh in VASSAL!
+        batch_ops = [a for _, p, b in self.bridge.requests if p == "/api/batch" for a in (b.get("actions") or [])]
+        self.assertTrue(any(a.get("pieceId") == "ot_6r" and a.get("region") == "Nezh" for a in batch_ops), batch_ops)
+        # Update mock piece positions so subsequent decode_spaces sees them in Nezh
+        nx, ny = self._xy("Nezh")
+        for pid in ("ot_6r", "ot_ibrahim"):
+            pc = next(p for p in self.bridge.map_pieces if p["id"] == pid)
+            pc["location"] = "Nezh"
+            pc["x"], pc["y"] = nx, ny
+        # Verify silent [ACT] chat includes best-effort + /pause
+        chats = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
+        self.assertTrue(any("best-effort" in c.lower() and "/pause" in c for c in chats), chats)
+
+        # 2. Nezh -> Belgrade: Hapsburgs (Human) has 1reg in Belgrade fort (outnumbered 6 vs 1) ->
+        #    MUST execute immediately AND assume best-effort Rule 13.4 Withdraw into Fortifications!
+        delivered.clear()
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc2, out2, err2 = _run_his(
+                ["--config", self.cfg_path, "march", "Nezh", "Belgrade", "--all", "--react"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("Marched Ottoman: Nezh -> Belgrade", out2)
+        self.assertIn("SIEGE STARTED (BEST-EFFORT)", out2)
+        self.assertNotIn("[ESCALATED TO GM]", out2)
+        self.assertEqual(delivered, [])  # ZERO GM wakeups!
+        batch_ops2 = [a for _, p, b in self.bridge.requests if p == "/api/batch" for a in (b.get("actions") or [])]
+        self.assertTrue(any(a.get("pieceId") == "ot_6r" and a.get("region") == "Belgrade" for a in batch_ops2), batch_ops2)
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertIn("Belgrade", (rt.get("impulse") or {}).get("siegesStarted") or [])
+        chats2 = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
+        self.assertTrue(any("withdraws 1u into Belgrade fortifications" in c for c in chats2), chats2)
+        # Verify chronicle logged best_effort_human events
+        cpath = os.path.join(self.mem_dir, "chronicle.jsonl")
+        with open(cpath, "r", encoding="utf-8") as f:
+            be_evs = [json.loads(ln) for ln in f if ln.strip() and json.loads(ln).get("kind") == "best_effort_human"]
+        self.assertGreaterEqual(len(be_evs), 2)
+
+    def test_march_react_field_battle_vs_human_executes_move_first_then_flags_battle(self):
+        # France marches 4reg from Milan into unfortified Pavia held by Hapsburgs (Human) 2reg.
+        self._set_impulse("France", 5)
+        self.bridge.map_pieces.extend([
+            self._sp_piece("pavia_hex", "Pavia", "", "N", {"Status": "2", "Unrest": "N"}),
+            self._sp_piece("hap_2r_pav", "Pavia", "Hapsburg 2", "2 Hapsburg regulars", {"Type": "2 Hapsburg regulars"}),
+        ])
+        delivered = []
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "march", "Milan", "Pavia", "--units", "4reg", "--react"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Marched France: Milan -> Pavia", out)
+        self.assertIn("FIELD BATTLE vs Hapsburgs (Human) in Pavia", out)
+        self.assertNotIn("[ESCALATED TO GM]", out)
+        self.assertEqual(delivered, [])  # Move executed first; AI can check battle + Step 4 card in 1 turn!
+        batch_ops = [a for _, p, b in self.bridge.requests if p == "/api/batch" for a in (b.get("actions") or [])]
+        self.assertTrue(any(a.get("pieceId") == "fr_4reg" and a.get("region") == "Pavia" for a in batch_ops), batch_ops)
+
+    def test_transport_react_optimistic_human_withdraw(self):
+        # England at war with Hapsburgs (Human); English squadron in North Sea;
+        # England transports 4reg London -> [North Sea] -> Antwerp where Hapsburgs (Human) has 1reg in fort.
+        self._set_impulse("England", 5)
+        self.bridge.map_pieces.extend([
+            {"id": "war_eh", "basicName": "At War", "name": "At War", "location": "England and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100, "properties": {}},
+            self._sp_piece("lon_key", "London", "English Key", "N", {"Power": "England", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("ant_key", "Antwerp", "Hapsburg Key", "N", {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("eng_4r_lon", "London", "England 4", "4 English regulars", {"Type": "4 English regulars"}),
+            self._sp_piece("eng_sq_ns", "North Sea", "English squadron", "English squadron", {"ShipType": "English squadron"}),
+            self._sp_piece("hap_1r_ant", "Antwerp", "Hapsburg 1", "1 Hapsburg regular", {"Type": "1 Hapsburg regular"}),
+        ])
+        delivered = []
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "transport", "London", "Antwerp", "--all", "--react"],
+                {"HIS_ROLE": "England"},
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Transported England: London -> [North Sea] -> Antwerp", out)
+        self.assertIn("SIEGE STARTED (BEST-EFFORT)", out)
+        self.assertNotIn("[ESCALATED TO GM]", out)
+        self.assertEqual(delivered, [])
+        batch_ops = [a for _, p, b in self.bridge.requests if p == "/api/batch" for a in (b.get("actions") or [])]
+        self.assertTrue(any(a.get("pieceId") == "eng_4r_lon" and a.get("region") == "Antwerp" for a in batch_ops), batch_ops)
+
+    def test_march_react_with_human_and_ai_response_uses_ai_owner_not_gm(self):
+        # France marches Milan -> Pavia (Human defenders) while England (AI) holds Foul Weather.
+        # Barrier MUST be owned by France (NOT GM!), and GM MUST NOT be woken!
+        self._set_impulse("France", 5)
+        self.bridge.eligible_sides = ["England"]
+        self.bridge.map_pieces.extend([
+            self._sp_piece("pavia_hex", "Pavia", "", "N", {"Status": "2", "Unrest": "N"}),
+            self._sp_piece("hap_2r_pav", "Pavia", "Hapsburg 2", "2 Hapsburg regulars", {"Type": "2 Hapsburg regulars"}),
+        ])
+        delivered = []
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc, out, err = _run_his(
+                ["--config", self.cfg_path, "march", "Milan", "Pavia", "--units", "4reg", "--react"],
+                {"HIS_ROLE": "France"},
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("[ESCALATED TO GM]", out)
+        self.assertIn("[WAITING]", out)
+        self.assertEqual([r for r, _, _ in delivered], ["England"])  # Only England AI pinged; ZERO GM!
+        self.assertIn("--to France", delivered[0][2])
+        rt = bridge_common.load_runtime(self.cfg_path, self.session)
+        self.assertIn("France", rt.get("barriers") or {})
+        self.assertNotIn("GM", rt.get("barriers") or {})
+
+    def test_sail_react_ignores_neutral_and_runs_best_effort_vs_human(self):
+        # England at war with Hapsburgs (Human), NOT at war with France (AI).
+        # English sqdn in Portsmouth & London; Hapsburg sqdn in Antwerp port (bordering North Sea); French sqdn in Rouen (bordering English Channel).
+        self._set_impulse("England", 5)
+        self.bridge.map_pieces.extend([
+            {"id": "war_eh", "basicName": "At War", "name": "At War", "location": "England and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100, "properties": {}},
+            self._sp_piece("eng_sq1", "Portsmouth", "English squadron", "English squadron", {"ShipType": "English squadron"}),
+            self._sp_piece("eng_sq2", "London", "English squadron", "English squadron", {"ShipType": "English squadron"}),
+            self._sp_piece("hap_sq_ant", "Antwerp", "Hapsburg squadron", "Hapsburg squadron", {"ShipType": "Hapsburg squadron"}),
+            self._sp_piece("fr_sq_rou", "Rouen", "French squadron", "French squadron", {"ShipType": "French squadron"}),
+        ])
+        delivered = []
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            # 1. Sail London -> North Sea: Hapsburgs in Antwerp port is optional naval intercept -> executes immediately, 0 GM wakeups!
+            rc1, out1, err1 = _run_his(
+                ["--config", self.cfg_path, "sail", "London", "North Sea", "--all", "--react"],
+                {"HIS_ROLE": "England"},
+            )
+            # 2. Sail Portsmouth -> English Channel: France in Rouen is NOT at war -> France NOT woken!
+            rc2, out2, err2 = _run_his(
+                ["--config", self.cfg_path, "sail", "Portsmouth", "English Channel", "--all", "--react"],
+                {"HIS_ROLE": "England"},
+            )
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn("[ALL CLEAR (BEST-EFFORT)]", out1)
+        self.assertIn("Sailed England: London -> North Sea", out1)
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("[ALL CLEAR]", out2)
+        self.assertIn("Sailed England: Portsmouth -> English Channel", out2)
+        self.assertEqual(delivered, [])  # Neither GM nor neutral France woken!
+
+        # 3. Sail North Sea -> Antwerp (enemy-occupied Human port): executes immediately AND flags NAVAL COMBAT!
+        ns_x, ns_y = self._xy("North Sea")
+        sq2 = next(p for p in self.bridge.map_pieces if p["id"] == "eng_sq2")
+        sq2["location"] = "North Sea"
+        sq2["x"], sq2["y"] = ns_x, ns_y
+        self._set_impulse("England", 5)
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc3, out3, err3 = _run_his(
+                ["--config", self.cfg_path, "sail", "North Sea", "Antwerp", "--all", "--react"],
+                {"HIS_ROLE": "England"},
+            )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("Sailed England: North Sea -> Antwerp", out3)
+        self.assertIn("NAVAL COMBAT vs Hapsburgs (Human) in Antwerp", out3)
+        self.assertEqual(delivered, [])
+
+    def test_assault_and_piracy_react_never_block_on_gm_or_cardless_ai(self):
+        # 1. Assault on Human fort (Belgrade): 0 eligible AI cards -> rolls immediately, 0 GM wakeups!
+        self._set_impulse("Ottoman", 5)
+        self.bridge.map_pieces.extend([
+            {"id": "war_oh", "basicName": "At War", "name": "At War", "location": "Ottoman and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100, "properties": {}},
+            self._sp_piece("belg_key", "Belgrade", "Hapsburg Key", "N", {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("nezh_hex", "Nezh", "", "N", {"Status": "0", "Unrest": "N"}),
+            self._sp_piece("sofia_hex", "Sofia", "", "N", {"Status": "0", "Unrest": "N"}),
+            self._sp_piece("edirne_hex", "Edirne", "", "N", {"Status": "0", "Unrest": "N"}),
+            self._sp_piece("ot_6r_belg", "Belgrade", "Ottoman 6", "6 Ottoman regulars", {"Type": "6 Ottoman regulars"}),
+            self._sp_piece("hap_1r_belg", "Belgrade", "Hapsburg 1", "1 Hapsburg regular", {"Type": "1 Hapsburg regular"}),
+        ])
+        self.bridge.pc_pieces.extend([
+            {"id": "oslot0", "basicName": "", "name": "", "zone": "Ottoman Keys", "x": 110, "y": 500, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "okey_card0", "basicName": "Ottoman Key", "name": "N", "zone": "Ottoman Keys", "x": 110, "y": 500, "properties": {"Power": "Ottoman", "Religion": "1", "Unrest": "N"}},
+        ])
+        delivered = []
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_a, out_a, err_a = _run_his(
+                ["--config", self.cfg_path, "assault", "Belgrade", "--roll", "--react"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+        self.assertEqual(rc_a, 0, err_a)
+        self.assertIn("[ALL CLEAR (BEST-EFFORT)]", out_a)
+        self.assertIn("Roll Attacker", out_a)
+        self.assertNotIn("[ESCALATED TO GM]", out_a)
+        self.assertEqual(delivered, [])
+
+        # 2. Assault on AI fort (Milan) when France holds 0 eligible cards -> 0ms ALL CLEAR (France NOT falsely woken!)
+        self._set_impulse("Ottoman", 5)
+        self.bridge.map_pieces.extend([
+            {"id": "war_of", "basicName": "At War", "name": "At War", "location": "Ottoman and France", "zone": "MajorPowerDiplomacy", "x": 100, "y": 100, "properties": {}},
+        ])
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_ai, out_ai, err_ai = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "assault", "--dest", "Milan"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+        self.assertEqual(rc_ai, 0, err_ai)
+        self.assertIn("[ALL CLEAR]", out_ai)
+        self.assertEqual(delivered, [])  # Cardless France defender NOT woken!
+
+        # 3. Piracy targeting Human (Hapsburgs) with 0 eligible AI Foul Weather -> rolls immediately, 0 GM wakeups!
+        self._set_impulse("Ottoman", 5)
+        self.bridge.global_props["BarbaryPirates"] = "true"
+        self.bridge.map_pieces.append(
+            self._sp_piece("ot_cor1", "Ionian Sea", "Ottoman corsair", "Ottoman corsair", {"ShipType": "Ottoman corsair"})
+        )
+        self.bridge.pc_pieces.append(
+            {"id": "pir_m1", "basicName": "Piracy", "name": "Piracy", "zone": "Ottoman", "x": 10, "y": 10, "properties": {}}
+        )
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_p, out_p, err_p = _run_his(
+                ["--config", self.cfg_path, "piracy", "Ionian Sea", "--target", "Hapsburgs", "--roll", "--react"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+        self.assertEqual(rc_p, 0, err_p)
+        self.assertIn("[ALL CLEAR]", out_p)
+        self.assertIn("Piracy Roll", out_p)
+        self.assertNotIn("[ESCALATED TO GM]", out_p)
+        self.assertEqual(delivered, [])
 
 
 if __name__ == "__main__":

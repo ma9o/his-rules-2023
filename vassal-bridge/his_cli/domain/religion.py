@@ -98,106 +98,67 @@ def evaluate_refo_debater_bonus(
     rule = _REFO_DEBATER_RULES.get(dk)
     expected_camp = "Catholic" if is_counter else "Protestant"
 
-    if rule is None:
+    def _fail(error: str, debater: Optional[dict] = None) -> dict:
         return {
             "ok": False,
-            "error": (
-                f"Rule 18.2: '{debater_name}' does not provide a "
-                f"{'Counter-Reformation' if is_counter else 'Reformation'} bonus."
-            ),
+            "error": error,
             "dice": 0,
             "extraAttempts": 0,
-            "debater": None,
+            "debater": debater,
             "notes": [],
         }
 
+    if rule is None:
+        return _fail(
+            f"Rule 18.2: '{debater_name}' does not provide a "
+            f"{'Counter-Reformation' if is_counter else 'Reformation'} bonus."
+        )
     if rule["camp"] != expected_camp:
-        return {
-            "ok": False,
-            "error": (
-                f"Rule 18.2: '{debater_name}' is a {rule['camp']} debater and cannot be used for "
-                f"{'Counter-Reformation' if is_counter else 'Reformation'}."
-            ),
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": None,
-            "notes": [],
-        }
+        return _fail(
+            f"Rule 18.2: '{debater_name}' is a {rule['camp']} debater and cannot be used for "
+            f"{'Counter-Reformation' if is_counter else 'Reformation'}."
+        )
 
     match = next(
         (d for d in active_debaters if norm_key(d.get("name")) == dk and d.get("status") == "active"),
         None,
     )
     if match is None:
-        return {
-            "ok": False,
-            "error": f"Rule 18.2: Debater '{debater_name}' is not active on the Religion board (offboard/burned/disgraced).",
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": None,
-            "notes": [],
-        }
+        return _fail(
+            f"Rule 18.2: Debater '{debater_name}' is not active on the Religion board (offboard/burned/disgraced)."
+        )
     if match.get("committed") and not allow_committed:
-        return {
-            "ok": False,
-            "error": f"Rule 18.2: Debater '{match['name']}' is already committed and cannot provide a bonus this turn.",
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": match,
-            "notes": [],
-        }
+        return _fail(
+            f"Rule 18.2: Debater '{match['name']}' is already committed and cannot provide a bonus this turn.",
+            match,
+        )
 
     sp = decoded.get(target_space)
     if sp is None:
-        return {
-            "ok": False,
-            "error": f"Unknown target space '{target_space}'.",
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": match,
-            "notes": [],
-        }
-
+        return _fail(f"Unknown target space '{target_space}'.", match)
     if rule.get("electorateOnly") and not sp.get("electorate"):
-        return {
-            "ok": False,
-            "error": f"Rule 18.2: {match['name']} bonus applies only against an Electorate ({target_space} is not an Electorate).",
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": match,
-            "notes": [],
-        }
+        return _fail(
+            f"Rule 18.2: {match['name']} bonus applies only against an Electorate ({target_space} is not an Electorate).",
+            match,
+        )
     if rule.get("zone") and norm_key(sp.get("language")) != norm_key(rule["zone"]):
-        return {
-            "ok": False,
-            "error": f"Rule 18.2: {match['name']} bonus applies only in the {rule['zone']} language zone ({target_space} is {sp.get('language') or 'None'}).",
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": match,
-            "notes": [],
-        }
+        return _fail(
+            f"Rule 18.2: {match['name']} bonus applies only in the {rule['zone']} language zone ({target_space} is {sp.get('language') or 'None'}).",
+            match,
+        )
     if rule.get("homes") and sp.get("home") not in rule["homes"]:
-        return {
-            "ok": False,
-            "error": f"Rule 18.2: {match['name']} bonus applies only in {'/'.join(rule['homes'])} home spaces ({target_space} is {sp.get('home')}).",
-            "dice": 0,
-            "extraAttempts": 0,
-            "debater": match,
-            "notes": [],
-        }
+        return _fail(
+            f"Rule 18.2: {match['name']} bonus applies only in {'/'.join(rule['homes'])} home spaces ({target_space} is {sp.get('home')}).",
+            match,
+        )
     if rule.get("anchorSpace"):
         anchor = rule["anchorSpace"]
         max_st = int(rule.get("maxSteps", 2))
-        dist = _land_step_distance(decoded, anchor, target_space, max_steps=max_st)
-        if dist is None:
-            return {
-                "ok": False,
-                "error": f"Rule 18.2: {match['name']} bonus applies only within {max_st} spaces of {anchor} ({target_space} is out of range).",
-                "dice": 0,
-                "extraAttempts": 0,
-                "debater": match,
-                "notes": [],
-            }
+        if _land_step_distance(decoded, anchor, target_space, max_steps=max_st) is None:
+            return _fail(
+                f"Rule 18.2: {match['name']} bonus applies only within {max_st} spaces of {anchor} ({target_space} is out of range).",
+                match,
+            )
     if rule.get("anchorLeader"):
         ldr_q = norm_key(rule["anchorLeader"])
         ldr_space = next(
@@ -206,14 +167,10 @@ def evaluate_refo_debater_bonus(
         )
         max_st = int(rule.get("maxSteps", 2))
         if not ldr_space or _land_step_distance(decoded, ldr_space, target_space, max_steps=max_st) is None:
-            return {
-                "ok": False,
-                "error": f"Rule 18.2: {match['name']} bonus applies only within {max_st} spaces of {rule['anchorLeader']} (currently at {ldr_space or 'not on map'}).",
-                "dice": 0,
-                "extraAttempts": 0,
-                "debater": match,
-                "notes": [],
-            }
+            return _fail(
+                f"Rule 18.2: {match['name']} bonus applies only within {max_st} spaces of {rule['anchorLeader']} (currently at {ldr_space or 'not on map'}).",
+                match,
+            )
 
     notes: List[str] = []
     if rule.get("dice"):
@@ -289,38 +246,24 @@ def analyze_refo_space(
         elig_reasons_err = f"{sp_name} is already {target['religion']} (must be {wanted_current})."
     else:
         elig_reasons_err = None
-        if not is_counter:
-            if target["reformers"]:
-                elig_reasons.append("contains Reformer")
-            for adj_name in target["roads"] + target["passes"]:
-                adj = decoded.get(adj_name)
-                if adj and adj["religion"] == "Protestant" and not adj["unrest"]:
-                    via = " (via pass)" if adj_name in target["passes"] else ""
-                    elig_reasons.append(f"adj Protestant space {adj_name}{via}")
-            for sea_name in target["ports"]:
-                for port_name in (map_json["seaZones"].get(sea_name) or {}).get("ports") or []:
-                    if port_name == sp_name:
-                        continue
-                    psp = decoded.get(port_name)
-                    if psp and psp["religion"] == "Protestant" and not psp["unrest"]:
-                        elig_reasons.append(f"shared sea {sea_name} with Protestant port {port_name}")
-                        break
-        else:
-            if space_has_jesuit(target):
-                elig_reasons.append("contains Jesuit University")
-            for adj_name in target["roads"] + target["passes"]:
-                adj = decoded.get(adj_name)
-                if adj and adj["christian"] and adj["religion"] == "Catholic" and not adj["unrest"]:
-                    via = " (via pass)" if adj_name in target["passes"] else ""
-                    elig_reasons.append(f"adj Catholic space {adj_name}{via}")
-            for sea_name in target["ports"]:
-                for port_name in (map_json["seaZones"].get(sea_name) or {}).get("ports") or []:
-                    if port_name == sp_name:
-                        continue
-                    psp = decoded.get(port_name)
-                    if psp and psp["christian"] and psp["religion"] == "Catholic" and not psp["unrest"]:
-                        elig_reasons.append(f"shared sea {sea_name} with Catholic port {port_name}")
-                        break
+        source_rel = "Catholic" if is_counter else "Protestant"
+        if not is_counter and target["reformers"]:
+            elig_reasons.append("contains Reformer")
+        elif is_counter and space_has_jesuit(target):
+            elig_reasons.append("contains Jesuit University")
+        for adj_name in target["roads"] + target["passes"]:
+            adj = decoded.get(adj_name)
+            if adj and (not is_counter or adj["christian"]) and adj["religion"] == source_rel and not adj["unrest"]:
+                via = " (via pass)" if adj_name in target["passes"] else ""
+                elig_reasons.append(f"adj {source_rel} space {adj_name}{via}")
+        for sea_name in target["ports"]:
+            for port_name in (map_json["seaZones"].get(sea_name) or {}).get("ports") or []:
+                if port_name == sp_name:
+                    continue
+                psp = decoded.get(port_name)
+                if psp and (not is_counter or psp["christian"]) and psp["religion"] == source_rel and not psp["unrest"]:
+                    elig_reasons.append(f"shared sea {sea_name} with {source_rel} port {port_name}")
+                    break
 
     prot_sources: List[str] = []
     cath_sources: List[str] = []

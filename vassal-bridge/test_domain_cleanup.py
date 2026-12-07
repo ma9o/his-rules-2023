@@ -14,8 +14,6 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import board
-import bridge_common
 import his_cli.domain as domain
 import his_cli.infra as infra
 from his_cli.infra import BridgeHttpError, roll_vassal_dice
@@ -156,22 +154,24 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.map_json = load_map_json()
         self.tables_json = load_tables_json()
 
-    def test_integrated_package_structure_and_board_facade_reexports(self) -> None:
-        # After merging py-infra, py-domain, and py-cli, his_cli packages and commands exist.
+    def test_integrated_package_structure_and_domain_exports(self) -> None:
+        # Verify canonical his_cli package structure and key public domain exports.
         self.assertTrue(os.path.exists(os.path.join(_SCRIPT_DIR, "his_cli", "__init__.py")))
         self.assertTrue(os.path.exists(os.path.join(_SCRIPT_DIR, "his_cli", "commands", "__init__.py")))
-        self.assertIs(board.plan_march, domain.plan_march)
-        self.assertIs(board._collect_side_forces, domain._collect_side_forces)
-        self.assertIs(board.infer_piece_owner, domain.infer_piece_owner)
-        self.assertIs(board.is_schmalkaldic_active, domain.is_schmalkaldic_active)
-        self.assertIs(board.find_shortest_land_path, domain.find_shortest_land_path)
-        self.assertIs(board.trace_friendly_path, domain.trace_friendly_path)
-        self.assertIs(board.plan_electorate_deploy, domain.plan_electorate_deploy)
-        self.assertIs(board.extract_active_debaters, domain.extract_active_debaters)
-        self.assertIs(board.check_winter_violations, domain.check_winter_violations)
-        self.assertIs(board.plan_winter_cleanup, domain.plan_winter_cleanup)
-        self.assertIs(board._nw_match_piece_cmd, domain._nw_match_piece_cmd)
-        self.assertIs(board.resolve_new_world_outcome, domain.resolve_new_world_outcome)
+        for sym in (
+            "plan_march",
+            "infer_piece_owner",
+            "is_schmalkaldic_active",
+            "find_shortest_land_path",
+            "trace_friendly_path",
+            "plan_electorate_deploy",
+            "extract_active_debaters",
+            "check_winter_violations",
+            "plan_winter_cleanup",
+            "resolve_new_world_outcome",
+        ):
+            self.assertIn(sym, domain.__all__)
+            self.assertTrue(hasattr(domain, sym), f"his_cli.domain missing {sym}")
         self.assertEqual(LAND_UNIT_KINDS, ("regular", "mercenary", "cavalry"))
         self.assertEqual(NAVAL_UNIT_KINDS, ("squadron", "corsair"))
         self.assertEqual(POOL_RETURN_COORDS, (200, 200))
@@ -636,7 +636,8 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             "compute_pregnancy_plan",
             "evaluate_pregnancy_roll",
         ):
-            self.assertIs(getattr(board, sym), getattr(domain, sym))
+            self.assertIn(sym, domain.__all__)
+            self.assertTrue(hasattr(domain, sym))
 
         self.assertEqual(parse_unit_spec("2sq, 1cor, 3ships"), {"squadron": 5, "corsair": 1})
         self.assertEqual(format_leader_badge("Suleiman"), "Suleiman[B2/C12]")
@@ -794,14 +795,7 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
     def test_wave3_naval_snap_combat_retreat_and_validators(self) -> None:
         for sym in (
             "NAVAL_LEADERS",
-            "_NAVAL_LEADERS_NORM",
-            "_naval_piece_owner",
-            "_is_naval_or_naval_leader",
-            "_nearest_sea_zone",
             "sea_zone_move_payload",
-            "_gather_naval_location",
-            "_summarize_naval_forces",
-            "_legal_naval_retreats",
             "compute_naval_casualties",
             "compute_naval_battle",
             "plan_retreat",
@@ -815,7 +809,8 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             "validate_capture_key_posthoc",
             "validate_unrest_posthoc",
         ):
-            self.assertIs(getattr(board, sym), getattr(domain, sym))
+            self.assertIn(sym, domain.__all__)
+            self.assertTrue(hasattr(domain, sym))
 
         self.assertEqual(MAX_BOARD_SNAP_DIST_PX, 85.0)
         self.assertIn("Barbarossa", NAVAL_LEADERS)
@@ -953,20 +948,18 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         af = compute_all_forces(dec, seas, diplo)
         self.assertEqual(af["France"]["armies"][0]["units"], {"m": 2})
 
-    def test_facade_export_parity_and_no_duplicates(self) -> None:
-        self.assertEqual(len(bridge_common.__all__), len(set(bridge_common.__all__)))
-        self.assertEqual(set(bridge_common.__all__), set(infra.__all__) | {"ALL_POWERS"})
-        self.assertEqual(bridge_common.ALL_POWERS, infra.MAJOR_POWERS)
+    def test_barrel_exports_no_duplicates_or_private_leaks(self) -> None:
+        self.assertEqual(len(infra.__all__), len(set(infra.__all__)))
         for sym in infra.__all__:
-            self.assertIs(getattr(bridge_common, sym), getattr(infra, sym))
-        self.assertTrue(bridge_common._is_barrier_expired({"expiresAt": 10.0}, 20.0))
-        self.assertIs(bridge_common.roll_vassal_dice, roll_vassal_dice)
+            self.assertTrue(hasattr(infra, sym), f"his_cli.infra missing {sym}")
+        self.assertTrue(infra._is_barrier_expired({"expiresAt": 10.0}, 20.0))
+        self.assertIs(infra.roll_vassal_dice, roll_vassal_dice)
 
-        self.assertEqual(len(board.__all__), len(set(board.__all__)))
-        self.assertEqual(set(board.__all__), set(domain.__all__))
+        self.assertEqual(len(domain.__all__), len(set(domain.__all__)))
+        self.assertEqual([s for s in domain.__all__ if s.startswith("_")], [])
         for sym in domain.__all__:
-            self.assertIs(getattr(board, sym), getattr(domain, sym))
-        self.assertIs(board.get_space_lookup, get_space_lookup)
+            self.assertTrue(hasattr(domain, sym), f"his_cli.domain missing {sym}")
+        self.assertIs(domain.get_space_lookup, get_space_lookup)
 
     def test_roll_vassal_dice_payload_and_parsing(self) -> None:
         with mock.patch("his_cli.infra.http.http_post_json") as m_post:
@@ -1906,7 +1899,7 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         import inspect
         flip_src = inspect.getsource(actions_mod.cmd_flip)
         self.assertIn("raw_unrest_cp = 1 if", flip_src)
-        self.assertIn("record_impulse_cp(rt, actor, 1)", flip_src)
+        self.assertIn("debit_impulse_cp(ctx, actor, 1)", flip_src)
 
     def test_new_world_dry_run_and_colony_owner(self):
         import argparse
@@ -2050,6 +2043,298 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         with redirect_stderr(err):
             rc_ai = gm_mod.cmd_deck(e_args, ai_ctx)
         self.assertEqual(rc_ai, 2)
+
+    def test_colony_box_slot_selection_and_settle(self):
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from his_cli.commands import gm as gm_mod
+        from his_cli.domain import COLONY_BOX_COORDS, pick_open_colony_slot
+
+        empty_map = {"pieces": []}
+        self.assertEqual(pick_open_colony_slot(empty_map, "England"), (0, 176, 1132))
+        self.assertEqual(pick_open_colony_slot(empty_map, "France"), (0, 176, 1354))
+        self.assertEqual(pick_open_colony_slot(empty_map, "Hapsburgs"), (0, 176, 1580))
+
+        # Live-like board: Roanoke in England box 1, Montreal 2px off-center in France box 2,
+        # Puerto Rico in Hapsburg box 1; Jamestown/Charlesbourg/Hispaniola in Crossing Atlantic.
+        live_map = {
+            "pieces": [
+                _piece("en1", name="Roanoke", basic="Roanoke", zone="Colonies", loc="England", x=176, y=1132, props={"Owner": "English"}),
+                _piece("fr1", name="Montreal", basic="Montreal", zone="Colonies", loc="France", x=178, y=1465, props={"Owner": "French"}),
+                _piece("ha1", name="Puerto Rico", basic="Puerto Rico", zone="Colonies", loc="Hapsburg", x=176, y=1580, props={"Owner": "Hapsburg"}),
+                _piece("en2", name="Jamestown", basic="Jamestown", zone="Crossing Atlantic", loc="Crossing Atlantic", x=860, y=2237, props={"Owner": "English"}),
+                _piece("fr2", name="Charlesbourg", basic="Charlesbourg", zone="Crossing Atlantic", loc="Crossing Atlantic", x=860, y=2237, props={"Owner": "French"}),
+                _piece("ha2", name="Hispaniola", basic="Hispaniola", zone="Crossing Atlantic", loc="Crossing Atlantic", x=860, y=2237, props={"Owner": "Hapsburg"}),
+            ]
+        }
+        self.assertEqual(pick_open_colony_slot(live_map, "England"), (1, 177, 1244))
+        self.assertEqual(pick_open_colony_slot(live_map, "France"), (0, 176, 1354))
+        self.assertEqual(pick_open_colony_slot(live_map, "Hapsburgs"), (1, 176, 1691))
+        self.assertEqual(
+            pick_open_colony_slot(live_map, "Hapsburgs", extra_occupied=[(176, 1691)]),
+            (2, 176, 1804),
+        )
+
+        # `--settle` moves each Crossing Atlantic colony into its power's exact open square
+        ctx = SimpleNamespace(
+            base_url="http://127.0.0.1:18421", viewer="gm", caller_role="GM", actor="GM",
+            as_json=False, session={}, session_path=Path(".his-session.json"),
+        )
+        s_args = argparse.Namespace(actor="GM", dry_run=False)
+        moved = []
+        with mock.patch.object(gm_mod, "http_post_json", side_effect=lambda u, p, body: (moved.append((p, body)) or {"ok": True})):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = gm_mod._new_world_settle(s_args, ctx, {"maps": {"Map": live_map}})
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(moved), 3)
+        by_id = {body["pieceId"]: body for _, body in moved}
+        self.assertEqual((by_id["en2"]["x"], by_id["en2"]["y"]), COLONY_BOX_COORDS["England"][1])
+        self.assertEqual((by_id["fr2"]["x"], by_id["fr2"]["y"]), COLONY_BOX_COORDS["France"][0])
+        self.assertEqual((by_id["ha2"]["x"], by_id["ha2"]["y"]), COLONY_BOX_COORDS["Hapsburgs"][1])
+        self.assertEqual(by_id["en2"]["zone"], "Colonies")
+        self.assertEqual(by_id["fr2"]["region"], "France")
+        self.assertEqual(by_id["ha2"]["region"], "Hapsburg")
+
+        # `--marker potosi --power Hapsburgs` picks open box #3 when boxes #1 and #2 are occupied
+        haps_two = {
+            "maps": {
+                "Map": {
+                    "pieces": [
+                        _piece("ha1", name="Puerto Rico", basic="Puerto Rico", zone="Colonies", loc="Hapsburg", x=176, y=1580, props={"Owner": "Hapsburg"}),
+                        _piece("ha2", name="Hispaniola", basic="Hispaniola", zone="Colonies", loc="Hapsburg", x=176, y=1691, props={"Owner": "Hapsburg"}),
+                    ]
+                }
+            }
+        }
+        p_args = argparse.Namespace(marker="potosi", power="Hapsburgs", actor="GM", remove=False, dry_run=False)
+        spawned = []
+        with mock.patch.object(gm_mod, "http_post_json", side_effect=lambda u, p, body: (spawned.append((p, body)) or {"piece": {"id": "pot1"}})):
+            with redirect_stdout(io.StringIO()):
+                rc_p = gm_mod._new_world_marker(p_args, ctx, haps_two, "potosi")
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(spawned[0][1]["zone"], "Colonies")
+        self.assertEqual(spawned[0][1]["region"], "Hapsburg")
+        self.assertEqual((spawned[0][1]["x"], spawned[0][1]["y"]), (176, 1804))
+
+    def test_force_pool_return_coordinates(self):
+        from his_cli.domain import resolve_pool_return_coords
+
+        # Major land units -> exact SetupStack (x=125/325/525/725, y=250..1250)
+        self.assertEqual(resolve_pool_return_coords("Ottoman", 1, "regular"), (125, 250))
+        self.assertEqual(resolve_pool_return_coords("Ottoman", 6, "regular"), (725, 250))
+        self.assertEqual(resolve_pool_return_coords("Hapsburgs", 2, "mercenary"), (325, 450))
+        self.assertEqual(resolve_pool_return_coords("England", 4, "regular"), (525, 650))
+        self.assertEqual(resolve_pool_return_coords("France", 4, "mercenary"), (525, 850))
+        self.assertEqual(resolve_pool_return_coords("Papacy", 2, "regular"), (325, 1050))
+        self.assertEqual(resolve_pool_return_coords("Protestant", 4, "regular"), (525, 1250))
+
+        # Minor & Independent land units + Knights -> x=1125
+        self.assertEqual(resolve_pool_return_coords("Hungary", 4, "regular"), (1125, 450))
+        self.assertEqual(resolve_pool_return_coords("Scotland", 2, "regular"), (1125, 650))
+        self.assertEqual(resolve_pool_return_coords("Genoa", 1, "regular"), (1125, 850))
+        self.assertEqual(resolve_pool_return_coords("Venice", 2, "regular"), (1125, 1050))
+        self.assertEqual(resolve_pool_return_coords("Independent", 2, "regular"), (1125, 1250))
+        self.assertEqual(
+            resolve_pool_return_coords(None, 1, "regular", piece=_piece("k1", name="Knights of St. John", basic="Knights of St. John")),
+            (1125, 1250),
+        )
+
+        # Naval units (including Papacy x=725, minor x=1325, and native ForcePoolX/Y on loaned ship)
+        self.assertEqual(resolve_pool_return_coords("Ottoman", 1, "corsair"), (925, 250))
+        self.assertEqual(resolve_pool_return_coords("Hapsburgs", 1, "squadron"), (925, 450))
+        self.assertEqual(resolve_pool_return_coords("Papacy", 1, "squadron"), (725, 1050))
+        self.assertEqual(resolve_pool_return_coords("Scotland", 1, "squadron"), (1325, 650))
+        self.assertEqual(resolve_pool_return_coords("Venice", 1, "squadron"), (1325, 1050))
+        loaned_fr_ship = _piece(
+            "sh_fr",
+            name="None",
+            basic="French squadron",
+            props={"ShipType": "French squadron", "Loan": "England", "ForcePoolX": "925", "ForcePoolY": "850"},
+        )
+        self.assertEqual(resolve_pool_return_coords("England", 1, "squadron", piece=loaned_fr_ship), (925, 850))
+
+        # `build_pool_return_actions(..., power=...)` uses exact canonical coords + resets face
+        acts_merc = build_pool_return_actions("fr_4m", 4, "mercenary", "France", power="France", snap=False)
+        self.assertEqual(acts_merc[0]["command"], "Regulars")
+        self.assertEqual((acts_merc[1]["x"], acts_merc[1]["y"]), (525, 850))
+
+        acts_cor = build_pool_return_actions("ot_cor", 1, "corsair", "Ottoman", power="Ottoman")
+        self.assertEqual(acts_cor[0]["command"], "Squadron")
+        self.assertEqual((acts_cor[1]["x"], acts_cor[1]["y"]), (925, 250))
+
+    def test_compute_naval_move_reactors(self):
+        from his_cli.domain import compute_naval_move_reactors, load_map_json
+
+        map_json = load_map_json()
+
+        def _sp(pid: str, loc: str, basic: str, ship_type: str) -> dict:
+            if loc in map_json["spaces"]:
+                c = map_json["spaces"][loc]
+            else:
+                c = map_json["seaZones"][loc]
+            return {"id": pid, "basicName": basic, "name": basic, "location": loc, "zone": "", "x": c["x"], "y": c["y"], "properties": {"ShipType": ship_type}}
+
+        # England at war with Hapsburgs ONLY (NOT France).
+        # Hapsburg sqdn in Antwerp port (bordering North Sea); French sqdn in Rouen (bordering English Channel).
+        live_map = {
+            "pieces": [
+                {"id": "w_eh", "basicName": "At War", "name": "At War", "location": "England and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 10, "y": 10, "properties": {}},
+                _sp("hap_ant", "Antwerp", "Hapsburg squadron", "Hapsburg squadron"),
+                _sp("fr_rou", "Rouen", "French squadron", "French squadron"),
+            ]
+        }
+        # 1. England sailing London -> North Sea: at-war Hapsburg sqdn in Antwerp is legal naval interceptor
+        res1 = compute_naval_move_reactors(live_map, map_json, "England", "North Sea", origin="London")
+        self.assertEqual(res1["allTargetPowers"], ["Hapsburgs"])
+        self.assertEqual(len(res1["interceptors"]), 1)
+        self.assertEqual(res1["interceptors"][0]["fromLocation"], "Antwerp")
+
+        # 2. England sailing Portsmouth -> English Channel: neutral France is NOT a target
+        res2 = compute_naval_move_reactors(live_map, map_json, "England", "English Channel", origin="Portsmouth")
+        self.assertEqual(res2["allTargetPowers"], [])
+
+        # 3. Rule 16.1 Step 2/4: if England already has a squadron in North Sea, arriving ships orient horizontally -> NO interceptors!
+        live_map_friendly = {
+            "pieces": live_map["pieces"]
+            + [_sp("eng_ns", "North Sea", "English squadron", "English squadron")]
+        }
+        res3 = compute_naval_move_reactors(live_map_friendly, map_json, "England", "North Sea", origin="London")
+        self.assertTrue(res3["friendlyPresent"])
+        self.assertEqual(res3["interceptors"], [])
+        self.assertEqual(res3["allTargetPowers"], [])
+
+        # 4. Enemy-occupied port entry (North Sea -> Antwerp): detects Hapsburgs defender, no adjacent interceptors
+        res4 = compute_naval_move_reactors(live_map, map_json, "England", "Antwerp", origin="North Sea")
+        self.assertTrue(res4["isPort"])
+        self.assertEqual([d["power"] for d in res4["defenders"]], ["Hapsburgs"])
+        self.assertEqual(res4["interceptors"], [])
+
+        # 5. Rule 16.1 Atlantic ban: Genoese squadron allied to Hapsburgs in Corunna cannot intercept into Atlantic Ocean
+        live_map_atl = {
+            "pieces": [
+                {"id": "w_eh", "basicName": "At War", "name": "At War", "location": "England and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 10, "y": 10, "properties": {}},
+                {"id": "al_hg", "basicName": "Allied", "name": "Allied", "location": "Hapsburgs and Genoa", "zone": "MinorPowerDiplomacy", "x": 10, "y": 10, "properties": {}},
+                _sp("gen_sq", "Corunna", "Genoese squadron", "Genoese squadron"),
+            ]
+        }
+        res5 = compute_naval_move_reactors(live_map_atl, map_json, "England", "Atlantic Ocean", origin="English Channel")
+        self.assertEqual(res5["interceptors"], [])
+
+    def test_consolidation_drift_and_contract_regressions(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from his_cli.commands import gm as gm_mod
+
+        # 1. Henry II battle rating = 0 in tables.json & LEADER_RATINGS (matches .vmod SVG)
+        henry_tbl = next(l for l in self.tables_json["powers"]["France"]["rulers"] if l["name"] == "Henry II")
+        self.assertEqual(henry_tbl["battle"], 0)
+        self.assertEqual(domain.LEADER_RATINGS["Henry II"]["battle"], 0)
+        self.assertEqual(domain.get_leader_rating("Henry II")["battle"], 0)
+
+        # 2. Andrea Doria owned by Genoa (not hardcoded Hapsburgs) and listed under Genoa's active major ally
+        self.assertEqual(domain.LEADER_OWNERS["Andrea Doria"], "Genoa")
+        self.assertEqual(domain.LEADER_OWNERS["Doria"], "Genoa")
+        self.assertEqual(domain.LEADER_RATINGS["Andrea Doria"]["owner"], "Genoa")
+        genoa_c = self.map_json["spaces"]["Genoa"]
+        live_doria = {
+            "pieces": [
+                {"id": "al_fg", "basicName": "Allied", "name": "Allied", "location": "France and Genoa", "zone": "Diplomatic Status", "x": 10, "y": 10, "properties": {}},
+                _piece("doria_1", name="Andrea Doria", basic="Andrea Doria", loc="Genoa", x=genoa_c["x"], y=genoa_c["y"]),
+                _piece("gen_sq", name="Genoese squadron", basic="Genoese squadron", loc="Genoa", x=genoa_c["x"], y=genoa_c["y"], props={"ShipType": "Genoese squadron"}),
+            ]
+        }
+        dec_d, seas_d = decode_spaces(live_doria, self.map_json)
+        diplo_d = DiplomacyState.from_map(live_doria)
+        fr_forces = compute_power_forces(dec_d, seas_d, "France", diplo_d)
+        hap_forces = compute_power_forces(dec_d, seas_d, "Hapsburgs", diplo_d)
+        self.assertTrue(any("Andrea Doria" in a["leaders"] for a in fr_forces["armies"]))
+        self.assertFalse(any("Andrea Doria" in a["leaders"] for a in hap_forces["armies"]))
+
+        # 3. plan_transport enforces allied-to-enemy-controlled minor/major port check (shared _check_land_space_entry)
+        # England at war with France (NOT explicitly Genoa), Genoa allied to France:
+        # Naval transport Palma -> Genoa across Gulf of Lyon must NOT trigger "not at war with Genoa".
+        palma_c = self.map_json["spaces"]["Palma"]
+        gen_c = self.map_json["spaces"]["Genoa"]
+        live_tr = {
+            "pieces": [
+                {"id": "w_ef", "basicName": "At War", "name": "At War", "location": "England and France", "zone": "MajorPowerDiplomacy", "x": 10, "y": 10, "properties": {}},
+                {"id": "al_fg", "basicName": "Allied", "name": "Allied", "location": "France and Genoa", "zone": "Diplomatic Status", "x": 10, "y": 10, "properties": {}},
+                _piece("eng_2r", name="2 English regulars", basic="England 2", loc="Palma", x=palma_c["x"], y=palma_c["y"]),
+                _piece("eng_sq1", name="English squadron", basic="English squadron", loc="Gulf of Lyon", x=2550, y=2120, props={"ShipType": "English squadron"}),
+                _piece("gen_hex", name="Genoa", basic="", loc="Genoa", x=gen_c["x"], y=gen_c["y"], props={"Control_Level": 0, "Status": "9"}),
+            ]
+        }
+        tr_plan = plan_transport(
+            live_tr,
+            [],
+            self.map_json,
+            "England",
+            "Palma",
+            "Genoa",
+            unit_spec="2reg",
+        )
+        # Genoa is allied to at-war France, so England CAN legally enter Genoa (no "not at war with Genoa" blocker!)
+        self.assertFalse(any("not at war with Genoa" in b for b in tr_plan["blockers"]), tr_plan["blockers"])
+
+        # 4. compute_field_battle excludes pre-Schmalkaldic Electorate from legal retreats (shared legal_land_retreats)
+        witt_c = self.map_json["spaces"]["Wittenberg"]
+        magd_c = self.map_json["spaces"]["Magdeburg"]
+        live_fb = {
+            "pieces": [
+                {"id": "w_fh", "basicName": "At War", "name": "At War", "location": "France and Hapsburgs", "zone": "MajorPowerDiplomacy", "x": 10, "y": 10, "properties": {}},
+                _piece("fr_2r", name="2 French regulars", basic="France 2", loc="Magdeburg", x=magd_c["x"], y=magd_c["y"]),
+                _piece("hap_2r", name="2 Hapsburg regulars", basic="Hapsburg 2", loc="Magdeburg", x=magd_c["x"], y=magd_c["y"]),
+                _piece("witt_hex", name="Wittenberg", basic="", loc="Wittenberg", x=witt_c["x"], y=witt_c["y"], props={"Control_Level": 0, "Status": "3"}),
+            ]
+        }
+        fb = compute_field_battle(live_fb, self.map_json, "Magdeburg", "France")
+        self.assertNotIn("Wittenberg", fb["defRetreats"])
+
+        # 5. Python <-> Java contracts: cmd_turn set sends "state", cmd_undo reads "undoneCount", cmd_deck send reads "targetDeck"
+        ctx = SimpleNamespace(base_url="http://127.0.0.1:18421", viewer="gm", as_json=False, session={}, session_path=None, caller_role="GM", actor="GM")
+        with mock.patch.object(gm_mod, "http_post_json", return_value={"ok": True, "turn": {"turn": "3"}, "logSeq": 9}) as m_post:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = gm_mod.cmd_turn(SimpleNamespace(turn_action="set", value="3", no_checkpoint=True, actor="GM"), ctx)
+            self.assertEqual(rc, 0)
+            self.assertEqual(m_post.call_args[0][2].get("state"), "3")
+            self.assertNotIn("value", m_post.call_args[0][2])
+
+        with mock.patch.object(gm_mod, "http_post_json", return_value={"ok": True, "undoneCount": 2, "logSeq": 10}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = gm_mod.cmd_undo(SimpleNamespace(count=5), ctx)
+            self.assertEqual(rc, 0)
+            self.assertIn("Undid 2 VASSAL command(s)", buf.getvalue())
+
+        with mock.patch.object(gm_mod, "http_post_json", return_value={"ok": True, "targetDeck": "Cards", "movedCount": 8}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = gm_mod.cmd_deck(SimpleNamespace(deck_action="send", name="Turn 2", to=None, force=False, actor="GM"), ctx)
+            self.assertEqual(rc, 0)
+            self.assertIn("-> 'Cards' (moved=8)", buf.getvalue())
+
+        # 6. Shared plan_baton_handoff helper
+        rt = {"phase": "action", "activePower": "Ottoman", "consecutivePasses": 0, "batonHistory": [], "impulse": {"power": "Ottoman"}}
+        panes = {p: f"%p{i}" for i, p in enumerate(infra.MAJOR_POWERS)}
+        handoff = infra.plan_baton_handoff(
+            rt,
+            from_power="Ottoman",
+            phase="action",
+            passed=False,
+            human_power="Hapsburgs",
+            panes=panes,
+            hand_counts={p: 5 for p in infra.MAJOR_POWERS},
+            summary="Played card",
+        )
+        self.assertEqual(handoff["baton"]["nextPower"], "Hapsburgs")
+        self.assertEqual(handoff["parallelCheckPowers"], [])
 
 
 if __name__ == "__main__":

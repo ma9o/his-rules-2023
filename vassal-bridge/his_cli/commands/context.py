@@ -13,11 +13,13 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from his_cli.domain import (
     MINOR_POWERS,
     card_meta_index,
+    format_leader_badge,
     format_validation_lines,
     get_space_lookup,
     load_map_json,
     load_tables_json,
     plan_electorate_deploy,
+    resolve_card_meta,
     resolve_space_name,
     sea_zone_move_payload,
 )
@@ -42,6 +44,7 @@ from his_cli.infra import (
     normalize_power,
     normalize_role,
     post_act_silent,
+    record_impulse_cp,
     record_override_audit,
     repo_root,
     resolve_session_path,
@@ -320,15 +323,10 @@ def format_runtime_status_lines(
 def extract_hand_card_info(piece: dict, by_num: Dict[int, dict], by_title: Dict[str, dict]) -> dict:
     """Enrich a VASSAL PlayerHand card piece with card #, CP, category, commands, and verbatim text."""
     props = piece.get("properties") or {}
-    img = str(piece.get("image") or "")
-    m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
-    num = int(m.group(1)) if m else None
     raw_name = str(piece.get("name") or piece.get("basicName") or "(unnamed)").strip()
-    meta = (by_num.get(num) if num is not None else None) or by_title.get(norm_key(raw_name)) or {}
+    num, meta = resolve_card_meta(piece, by_num, by_title)
 
     title = meta.get("title") or raw_name
-    if num is None and isinstance(meta.get("number"), int):
-        num = meta["number"]
     cp = props.get("CP")
     if cp is None or cp == "":
         cp = meta.get("cp")
@@ -603,6 +601,188 @@ def format_cp_summary(imp: dict) -> str:
     return f" | Impulse CP: {imp['cpSpent']}/{imp['cpBudget']} ({imp['cpBudget'] - imp['cpSpent']} left)"
 
 
+def debit_impulse_cp(
+    ctx: CliContext,
+    power: str,
+    cp_cost: int,
+    *,
+    clear_naval_move: bool = True,
+    siege_dest: Optional[str] = None,
+) -> Tuple[Optional[dict], Optional[str], str]:
+    """Debit `cp_cost` in `power`'s active impulse ledger, optionally recording a newly started siege."""
+    if cp_cost <= 0 and not siege_dest:
+        return None, None, ""
+
+    def _upd(rt: dict) -> Tuple[dict, Optional[str]]:
+        imp, warn = record_impulse_cp(rt, power, cp_cost, clear_naval_move=clear_naval_move)
+        if siege_dest:
+            slist = imp.setdefault("siegesStarted", [])
+            if siege_dest not in slist:
+                slist.append(siege_dest)
+        return imp, warn
+
+    upd = update_impulse_runtime(ctx.session_path, ctx.session, _upd)
+    if not upd:
+        return None, None, ""
+    imp, cp_warn = upd
+    return imp, cp_warn, format_cp_summary(imp)
+
+
+def has_map_marker(live_map: Optional[dict], *keywords: str) -> bool:
+    """Return True if any non-deck piece on `live_map` contains any of `keywords` in its name/basicName."""
+    lows = tuple(k.lower() for k in keywords if k)
+    for pc in (live_map or {}).get("pieces") or []:
+        if pc.get("deck"):
+            continue
+        nm = f"{pc.get('name') or ''} {pc.get('basicName') or ''}".lower()
+        if any(k in nm for k in lows):
+            return True
+    return False
+
+
+def find_unrest_command(ctx: CliContext, piece_id: str) -> str:
+    """Inspect a map space marker piece and return its live Unrest toggle command name (default `'Unrest'`)."""
+    try:
+        pinfo = http_get_json(ctx.base_url, "/api/piece", {"id": piece_id, "viewer": ctx.viewer})
+        for c in ((pinfo.get("piece") or pinfo).get("commands") or []):
+            cname = str(c.get("name") or "")
+            if "unrest" in cname.lower():
+                return cname
+    except Exception:
+        pass
+    return "Unrest"
+
+
+def format_foreign_war_line(fw: dict, *, compact: bool = False) -> str:
+    """Format a 1-line summary of an active Foreign War card (full or compact sitrep/forces style)."""
+    req = int(fw["requiredFriendly"])
+    ft = int(fw["friendlyTotal"])
+    et = int(fw["enemyTotal"])
+    ldrs = ", ".join(format_leader_badge(l["name"]) for l in (fw.get("leaders") or []))
+    ldr_s = f" + {ldrs}" if ldrs else ""
+    reb_s = (
+        f" [MANDATORY REBUILD: -{fw['deficit']}]"
+        if fw.get("mandatoryRebuild")
+        else ""
+    )
+    if compact:
+        return (
+            f"{fw['title']} ({fw['targetPower']}): "
+            f"{ft}/{req}u{ldr_s} ({fw['friendlyDice']}d6) vs {et} {fw['enemyLabel']} ({fw['enemyDice']}d6){reb_s}"
+        )
+    f_bits = ", ".join(f"{v} {k}" for k, v in sorted((fw.get("friendlyCounts") or {}).items())) or "0 units"
+    loc_s = f"{fw['map']}@{tuple(fw['coords'])}" if fw.get("map") == "Map" else f"{fw.get('map')}/{fw.get('zone') or '?'}"
+    return (
+        f"{fw['title']} [{fw['targetPower']} @ {loc_s}]: "
+        f"{ft}/{req} ({f_bits}{ldr_s}; {fw['friendlyDice']}d6) vs "
+        f"{et} {fw['enemyLabel']} ({fw['enemyDice']}d6){reb_s}"
+    )
+
+
+def add_override_flags(
+    p: argparse.ArgumentParser,
+    *,
+    with_actor: bool = True,
+    with_free: bool = False,
+    with_force: bool = True,
+    with_dry_run: bool = False,
+    actor_help: str = "Actor attribution / override.",
+    free_help: str = "Do not debit impulse CP ledger (e.g. event-granted action).",
+    force_help: str = "Override CDG rule guardrails.",
+    dry_run_help: str = "Preview without mutating VASSAL.",
+) -> None:
+    """Attach standard `--actor`, `--free`, `--force`, `--override`, and `--dry-run` flags."""
+    if with_actor:
+        p.add_argument("--actor", default=None, help=actor_help)
+    if with_free:
+        p.add_argument("--free", action="store_true", help=free_help)
+    if with_force:
+        p.add_argument("--force", action="store_true", help=force_help)
+    p.add_argument(
+        "--override",
+        default=None,
+        help="Audited CDG rule override reason (implies --force; add --free if 0 CP, e.g. --override 'Roxelana: immediate assault').",
+    )
+    if with_dry_run:
+        p.add_argument("--dry-run", action="store_true", help=dry_run_help)
+
+
+def add_react_flags(
+    p: argparse.ArgumentParser,
+    *,
+    react_help: str = "Run zero-leak reaction gate BEFORE mutating VASSAL (holds cleanly if any response is needed).",
+    announce_help: str = "Custom silent [ACT] narration for --react (auto-generated if omitted).",
+) -> None:
+    """Attach shared inline `--react` gating flags to a board-action subparser."""
+    p.add_argument("--react", action="store_true", help=react_help)
+    p.add_argument("--wait", action="store_true", help="With --react, block synchronously until reactions complete and auto-execute if all pass.")
+    p.add_argument("--no-wait", action="store_true", help="With --react, return immediately even when session syncReact is enabled.")
+    p.add_argument("--wait-timeout", type=float, default=90.0, help="Max seconds for --wait before async fallback (default: 90).")
+    p.add_argument("--announce", default="", help=announce_help)
+    p.add_argument("--to", action="append", default=[], help="Extra explicit target power(s) for --react.")
+    p.add_argument("--label", default="", help="Custom barrier label for --react.")
+    p.add_argument("--include-halleys", action="store_true", help="Also gate Halley's Comet during --react.")
+
+
+def resolve_wait_arg(args: argparse.Namespace) -> Tuple[Optional[bool], float]:
+    """Resolve explicit `--wait` / `--no-wait` override and `--wait-timeout` seconds."""
+    wait_arg: Optional[bool] = None
+    if getattr(args, "wait", False):
+        wait_arg = True
+    elif getattr(args, "no_wait", False):
+        wait_arg = False
+    return wait_arg, float(getattr(args, "wait_timeout", 90.0) or 90.0)
+
+
+def run_inline_react_gate(
+    ctx: CliContext,
+    args: argparse.Namespace,
+    *,
+    sender: str,
+    trigger: str,
+    action_label: str,
+    default_label: str,
+    default_announce: str = "",
+    verb_past: str = "executed",
+    hold_re_run_hint: str = "Once cleared, re-run without `--react`.",
+    **react_kwargs: Any,
+) -> Tuple[int, bool]:
+    """
+    Execute an inline `--react` gate before mutating VASSAL.
+    Returns `(exit_code, should_continue)`:
+      - `(0, True)` when all reactions cleared (caller proceeds with VASSAL mutation)
+      - `(0, False)` when held/interrupted/escalated (caller returns 0 without mutating)
+      - `(nonzero, False)` on error.
+    """
+    from .orchestration import check_reactions
+
+    wait_arg, wait_to = resolve_wait_arg(args)
+    rc_r, outcome_r = check_reactions(
+        ctx,
+        sender=sender,
+        trigger=trigger,
+        to=list(getattr(args, "to", None) or []),
+        include_halleys=bool(getattr(args, "include_halleys", False)),
+        label=getattr(args, "label", "") or default_label,
+        announce=getattr(args, "announce", "") or default_announce,
+        wait=wait_arg,
+        wait_timeout=wait_to,
+        **react_kwargs,
+    )
+    if rc_r != 0:
+        return rc_r, False
+    if outcome_r in ("waiting", "escalated", "interrupted"):
+        if outcome_r == "interrupted":
+            print(f"[INTERRUPTED] {action_label} NOT {verb_past} due to rival reaction above — pivot immediately.")
+        else:
+            print(
+                f"[HOLD] {action_label} NOT yet {verb_past} while reaction check resolves. "
+                f"{hold_re_run_hint}"
+            )
+        return 0, False
+    return 0, True
+
+
 def print_validation_lines(val: dict) -> None:
     """Print formatted post-hoc validation lines for a command."""
     for ln in format_validation_lines(val):
@@ -741,11 +921,6 @@ def emit_override_audit(
     )
 
 
-def require_gm_flag(ctx: CliContext, flag_name: str, is_set: bool, *, hint: str = "") -> None:
-    """Deprecated no-op retained for backwards compatibility (override flags are open to Player AIs)."""
-    return None
-
-
 def emit_rule_warnings(warnings: Iterable[Optional[str]]) -> None:
     """Print non-empty advisory rule warnings to stderr without blocking execution."""
     seen: set[str] = set()
@@ -803,13 +978,13 @@ def check_phase_and_turn_block(
     require_active: bool = False,
     what: str = "action",
     force: bool = False,
-) -> Optional[str]:
+) -> None:
     """
     Advisory phase/turn-order check: emits `WARN:` to stderr when a Power AI invokes `what`
     outside `allowed_phases` or out of turn, without hard-blocking CDG off-turn events.
     """
     if force or is_gm_caller(ctx) or rt is None:
-        return None
+        return
     cur_phase = str(rt.get("phase") or "action").strip().lower()
     if allowed_phases is not None:
         allowed_norm = {str(p).strip().lower() for p in allowed_phases}
@@ -817,14 +992,14 @@ def check_phase_and_turn_block(
             emit_rule_warnings([
                 f"Phase check: {what} during '{cur_phase}' phase (normally {', '.join(sorted(allowed_norm))})."
             ])
-            return None
+            return
     if require_active:
         active_powers = get_active_powers(rt, include_paused=True)
         if active_powers and ctx.caller_role not in active_powers:
             emit_rule_warnings([
                 f"Turn-order check: executing {what} as {ctx.caller_role} while active power is {' / '.join(active_powers)}."
             ])
-            return None
+            return
         if (
             isinstance(rt.get("parallel"), dict)
             and ctx.caller_role in RELIGION_PARALLEL_POWERS
@@ -834,7 +1009,6 @@ def check_phase_and_turn_block(
                 f"Parallel religious mode check: {ctx.caller_role} confirmed religious-only while Ottoman runs in parallel, "
                 f"but is executing '{what}'. If this interacts with military/Ottoman state, pause to GM."
             ])
-    return None
 
 
 def check_cp_precondition(
@@ -845,13 +1019,13 @@ def check_cp_precondition(
     *,
     free: bool = False,
     force: bool = False,
-) -> Optional[str]:
+) -> None:
     """
     Advisory Rule 11 CP budget check: emits `WARN:` to stderr on overspend or unplayed card
     without hard-blocking event-granted free actions.
     """
     if force or free or is_gm_caller(ctx) or cp_cost <= 0 or rt is None:
-        return None
+        return
     imp = get_impulse_ledger(rt, power)
     imp_power = imp.get("power")
     budget = imp.get("cpBudget")
@@ -864,19 +1038,18 @@ def check_cp_precondition(
             emit_rule_warnings([
                 f"Rule 11 CP check: {power} spending {cp_cost} CP ({spent + int(cp_cost)}/{budget} from '{imp.get('card') or 'card'}', {rem} left)."
             ])
-        return None
+        return
 
     if imp_power == power and imp.get("card") and imp.get("cardMode") == "event" and budget is None:
         emit_rule_warnings([
             f"Rule 11 CP check: {power} spending {cp_cost} CP after playing '{imp['card']}' as Event (pass --free if event-granted)."
         ])
-        return None
+        return
 
     if cur_phase == "action" and is_power_active(rt, power, include_paused=True) and not imp.get("card"):
         emit_rule_warnings([
             f"Rule 11 CP check: {power} spending {cp_cost} CP before playing a card this impulse."
         ])
-    return None
 
 
 def print_blockers_and_fail(

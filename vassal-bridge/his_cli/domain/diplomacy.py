@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
 
-from .data import MINOR_POWERS, _LEADER_OWNERS_NORM, load_tables_json
+from .data import LEADER_RATINGS, MINOR_POWERS, _LEADER_RATINGS_NORM, load_tables_json
 
 
 # VASSAL permanent invisible SendToLocation anchor pieces on MajorPowerDiplomacy
@@ -141,30 +141,6 @@ class DiplomacyState:
                 return maj
         self._controller_cache[p] = p
         return p
-
-
-LEADER_RATINGS: Dict[str, dict] = {
-    "Suleiman": {"battle": 2, "command": 12, "piracy": 0, "type": "army", "owner": "Ottoman"},
-    "Ibrahim": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Ottoman"},
-    "Barbarossa": {"battle": 2, "command": 0, "piracy": 1, "type": "naval", "owner": "Ottoman"},
-    "Dragut": {"battle": 1, "command": 0, "piracy": 2, "type": "naval", "owner": "Ottoman"},
-    "Charles V": {"battle": 2, "command": 10, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
-    "Ferdinand": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
-    "Duke of Alva": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Hapsburgs"},
-    "Andrea Doria": {"battle": 2, "command": 0, "piracy": 0, "type": "naval", "owner": "Hapsburgs"},
-    "Doria": {"battle": 2, "command": 0, "piracy": 0, "type": "naval", "owner": "Hapsburgs"},
-    "Henry VIII": {"battle": 1, "command": 8, "piracy": 0, "type": "army", "owner": "England"},
-    "Brandon": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "England"},
-    "Dudley": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "England"},
-    "Francis I": {"battle": 1, "command": 8, "piracy": 0, "type": "army", "owner": "France"},
-    "Henry II": {"battle": 0, "command": 8, "piracy": 0, "type": "army", "owner": "France"},
-    "Montmorency": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "France"},
-    "Philip of Hesse": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
-    "John Frederick": {"battle": 0, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
-    "Maurice of Saxony": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": "Protestant"},
-    "Renegade": {"battle": 1, "command": 6, "piracy": 0, "type": "army", "owner": None},
-}
-_LEADER_RATINGS_NORM: Dict[str, dict] = {norm_key(k): {"name": k, **v} for k, v in LEADER_RATINGS.items()}
 
 
 def get_leader_rating(name: str) -> dict:

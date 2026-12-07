@@ -60,7 +60,6 @@ from his_cli.infra import (
     DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
     clear_seen_card_ids,
-    clear_sitrep_snapshot,
     cursor_path_for,
     default_impulse_ledger,
     format_baton_recap,
@@ -87,16 +86,19 @@ from his_cli.infra import (
 from .context import (
     CliContext,
     SubparserAdder,
+    add_override_flags,
     check_cp_precondition,
     check_phase_and_turn_block,
     deploy_electorate_if_needed,
     emit_override_audit,
     emit_rule_warnings,
     enforce_power_ownership,
-    extract_hand_card_info,
     extract_meta_slots,
     filter_noop_free_audit,
+    find_unrest_command,
+    format_foreign_war_line,
     format_runtime_status_lines,
+    has_map_marker,
     is_gm_caller,
     load_runtime_optional,
     print_blockers_and_fail,
@@ -238,14 +240,7 @@ def _print_status_from_state(
     if captives:
         flags.append("Captives=" + ", ".join(captives))
     if foreign_wars:
-        fw_strs = []
-        for fw in foreign_wars:
-            ldrs = f"+{','.join(l['name'] for l in fw['leaders'])}" if fw.get("leaders") else ""
-            reb = " [REBUILD]" if fw.get("mandatoryRebuild") else ""
-            fw_strs.append(
-                f"{fw['title']}({fw['targetPower']} {fw['friendlyTotal']}/{fw['requiredFriendly']}{ldrs} vs {fw['enemyTotal']} {fw['enemyLabel']}){reb}"
-            )
-        flags.append("ForeignWars=" + "; ".join(fw_strs))
+        flags.append("ForeignWars=" + "; ".join(format_foreign_war_line(fw, compact=True) for fw in foreign_wars))
     if minus_cards:
         flags.append("CardMods=" + ", ".join(minus_cards))
     if jesuits:
@@ -540,18 +535,34 @@ def _print_log_audit(report: dict) -> None:
         f"\n--- VP Audit Summary (Turn {audit['turn']} | ProtSpaces={audit['protSpacesClean']} clean, "
         f"{audit['protSpacesUnrest']} unrest | Status: [{report['vpStatus']}]) ---"
     )
+    _print_vp_audit_rows(audit, detailed=False)
+
+
+def _print_vp_audit_rows(audit: dict, *, detailed: bool = False) -> None:
+    """Print ranked VP breakdown rows and drift summary for `vp-audit` and `log --audit`."""
     ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
     for p in ranked:
         row = audit["breakdown"][p]
         diff_s = f" [DRIFT {row['diff']:+d}!]" if row["diff"] != 0 else " [OK]"
         unr_s = f" ({row['keysUnrest']} key unrest!)" if row["keysUnrest"] else ""
-        print(f"  {p:<11} calc={row['computed']:>2} | VASSAL={row['vassal']:>2}{diff_s:<14} | keys={row['keysClean']}{unr_s}")
+        if detailed:
+            parts_s = ", ".join(f"{k}={v}" for k, v in row["parts"].items() if v != 0) or "none"
+            print(f"  {p:<11} calc={row['computed']:>2} | VASSAL={row['vassal']:>2}{diff_s:<14} | keys={row['keysClean']}{unr_s} | {parts_s}")
+            if row["bonusItems"]:
+                print(f"              bonus markers: {', '.join(row['bonusItems'])}")
+        else:
+            print(f"  {p:<11} calc={row['computed']:>2} | VASSAL={row['vassal']:>2}{diff_s:<14} | keys={row['keysClean']}{unr_s}")
     if audit.get("drifts"):
-        print("  [DRIFT] Drifts detected:")
-        for d in audit["drifts"]:
-            print(f"    ! {d}")
+        if detailed:
+            print("\nDrifts Detected (verify against HIS 3.5.0 VASSAL VP quirks / Unrest):")
+            for d in audit["drifts"]:
+                print(f"  ! {d}")
+        else:
+            print("  [DRIFT] Drifts detected:")
+            for d in audit["drifts"]:
+                print(f"    ! {d}")
     else:
-        print("  [OK] All VASSAL VP counters match board calculation.")
+        print("\nAll VASSAL VP counters match board calculation." if detailed else "  [OK] All VASSAL VP counters match board calculation.")
 
 
 # ==================== Subcommand Handlers ====================
@@ -723,24 +734,25 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
     win_clock = compute_win_clock_and_threats(
         state, decoded, sea_pieces, diplo, map_json, target_power=target_power
     )
-    card_intel = compute_public_card_intel(
-        state,
-        target_power=target_power,
-        own_hand_pieces=hand_pieces if hand_accessible else None,
-    )
-    curr_snap = build_sitrep_snapshot(
-        state,
-        decoded,
-        sea_pieces,
-        diplo,
-        foreign_wars,
-        latest_seq=latest_seq,
-        target_power=target_power,
-        own_hand_pieces=hand_pieces if hand_accessible else None,
+    need_snap = delta_mode or (should_advance and not compact)
+    curr_snap = (
+        build_sitrep_snapshot(
+            state,
+            decoded,
+            sea_pieces,
+            diplo,
+            foreign_wars,
+            latest_seq=latest_seq,
+            target_power=target_power,
+            own_hand_pieces=hand_pieces if hand_accessible else None,
+        )
+        if need_snap
+        else None
     )
 
     # Fast `--delta` path (typically invoked on baton arrival after `[ON-DECK]` prep)
     if delta_mode:
+        assert curr_snap is not None
         prev_snap = load_sitrep_snapshot(snap_role, ctx.session_path)
         if prev_snap is not None and prev_snap.get("turn") == curr_snap.get("turn"):
             diff = diff_sitrep_snapshots(prev_snap, curr_snap)
@@ -803,6 +815,15 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
                 pass
 
     all_forces = compute_all_forces(decoded, sea_pieces, diplo) if not compact else None
+    card_intel = (
+        compute_public_card_intel(
+            state,
+            target_power=target_power,
+            own_hand_pieces=hand_pieces if hand_accessible else None,
+        )
+        if (not compact or ctx.as_json or turn_start)
+        else None
+    )
 
     turn_start_bundle: Optional[dict] = None
     if turn_start:
@@ -818,7 +839,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             "newWorld": nw,
         }
 
-    if should_advance and not compact:
+    if should_advance and not compact and curr_snap is not None:
         save_sitrep_snapshot(snap_role, ctx.session_path, curr_snap)
 
     recent_impulses = (
@@ -929,13 +950,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
                 print("  Unrest: " + ", ".join(forces["unrestSpaces"]))
             own_fws = [fw for fw in foreign_wars if fw.get("targetPower") == target_power]
             for fw in own_fws:
-                f_bits = ", ".join(f"{v} {k}" for k, v in sorted((fw.get("friendlyCounts") or {}).items())) or "0 units"
-                ldr_s = f" + {', '.join(format_leader_badge(l['name']) for l in fw['leaders'])}" if fw.get("leaders") else ""
-                reb_s = f" [MANDATORY REBUILD -{fw['deficit']}]" if fw.get("mandatoryRebuild") else ""
-                print(
-                    f"  Foreign: {fw['title']} ({fw['friendlyTotal']}/{fw['requiredFriendly']}: {f_bits}{ldr_s}; "
-                    f"{fw['friendlyDice']}d6 vs {fw['enemyTotal']} {fw['enemyLabel']}){reb_s}"
-                )
+                print(f"  Foreign: {format_foreign_war_line(fw, compact=False)}")
             pool_s = forces.get("pool") or {}
             if pool_s:
                 denoms = ", ".join(f"{v}x{k}" for k, v in pool_s.get("landCounters", {}).items()) or "none"
@@ -949,7 +964,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             for ln in other_lines:
                 print(ln)
 
-    if not compact:
+    if not compact and card_intel is not None:
         _print_card_intel_lines(card_intel)
 
     if turn_start_bundle is not None:
@@ -1048,14 +1063,7 @@ def cmd_forces(args: argparse.Namespace, ctx: CliContext) -> int:
     if shown_fws:
         print("\n=== Active Foreign Wars ===")
         for fw in shown_fws:
-            f_bits = ", ".join(f"{v} {k}" for k, v in sorted((fw.get("friendlyCounts") or {}).items())) or "0 units"
-            ldr_s = f" + {', '.join(format_leader_badge(l['name']) for l in fw['leaders'])}" if fw.get("leaders") else ""
-            reb_s = f" [MANDATORY REBUILD -{fw['deficit']}]" if fw.get("mandatoryRebuild") else ""
-            print(
-                f"  {fw['title']} [{fw['targetPower']} @ {fw['map']}]: "
-                f"{fw['friendlyTotal']}/{fw['requiredFriendly']} ({f_bits}{ldr_s}; {fw['friendlyDice']}d6) "
-                f"vs {fw['enemyTotal']} {fw['enemyLabel']} ({fw['enemyDice']}d6){reb_s}"
-            )
+            print(f"  {format_foreign_war_line(fw, compact=False)}")
     return 0
 
 
@@ -1265,16 +1273,8 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     papal_ruler = rulers.get("Papacy", "Leo X")
     diplo = DiplomacyState.from_map(live_map)
     scot_eng_ally = diplo.scotland_allied_england
-    printing_press = any(
-        "printing press" in str(p.get("basicName") or "").lower() or "printing press" in str(p.get("name") or "").lower()
-        for p in (live_map.get("pieces") or [])
-        if not p.get("deck")
-    )
-    augsburg_confession = any(
-        "augsburg confession" in f"{p.get('basicName') or ''} {p.get('name') or ''}".lower()
-        for p in (live_map.get("pieces") or [])
-        if not p.get("deck")
-    )
+    printing_press = has_map_marker(live_map, "printing press")
+    augsburg_confession = has_map_marker(live_map, "augsburg confession")
     is_counter = bool(args.counter)
     attempt_name = "Counter Reformation (Rule 18.4)" if is_counter else "Reformation (Rule 18.3)"
 
@@ -1451,7 +1451,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             )
         def_side = "Papacy"
 
-    rt_pre = load_runtime_optional(ctx, ignore_errors=True)
     imp_pre = get_impulse_ledger(rt_pre, att_side) if rt_pre else {}
 
     def _bundle_matches_side(imp_obj: dict) -> bool:
@@ -1482,7 +1481,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         eff_tzone = decoded[sp_name].get("language") or None
 
     pre_blockers: List[str] = []
-    ph_blk = check_phase_and_turn_block(
+    check_phase_and_turn_block(
         ctx,
         rt_pre,
         allowed_phases=("action",),
@@ -1490,8 +1489,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         what=("Counter-Reformation" if is_counter else "Reformation"),
         force=force,
     )
-    if ph_blk:
-        pre_blockers.append(ph_blk)
 
     if att_side == "England" and not is_gm_caller(ctx) and not force:
         cranmer_on_map = any(
@@ -1611,9 +1608,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         eff_cp = base_action_cp
         started_bundle = True
 
-    cp_blk = check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
-    if cp_blk:
-        pre_blockers.append(cp_blk)
+    check_cp_precondition(ctx, rt_pre, att_side, eff_cp, free=is_free, force=force)
 
     if pre_blockers:
         return print_blockers_and_fail(pre_blockers)
@@ -1728,13 +1723,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
             sl_active = is_schmalkaldic_active(gp, diplo)
             deployed_elec, elec_note = deploy_electorate_if_needed(ctx.base_url, live_map, sp_obj, sl_active)
     elif (not att_wins) and carlstadt_active and do_apply and pid and not sp_obj.get("unrest") and norm_key(sp_obj.get("language") or "") == "german":
-        unrest_cmd = "Unrest"
-        try:
-            detail = http_get_json(ctx.base_url, "/api/piece", {"id": pid, "viewer": ctx.viewer})
-            cmds = [c.get("name", "") for c in ((detail.get("piece") or detail).get("commands") or [])]
-            unrest_cmd = next((c for c in cmds if "unrest" in c.lower()), "Unrest")
-        except Exception:
-            unrest_cmd = "Unrest"
+        unrest_cmd = find_unrest_command(ctx, pid)
         http_post_json(
             ctx.base_url,
             "/api/pieces/command",
@@ -2525,21 +2514,7 @@ def cmd_vp_audit(args: argparse.Namespace, ctx: CliContext) -> int:
 
     sl_s = f" | HapsElec={audit['hapsElectoratesClean']}/6 (SL)" if audit.get("sLeagueActive") else ""
     print(f"=== VP Audit (Turn {audit['turn']} | ProtSpaces={audit['protSpacesClean']} clean, {audit['protSpacesUnrest']} unrest | ProtElec={audit['protElectoratesClean']}/6{sl_s}) ===")
-    ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
-    for p in ranked:
-        row = audit["breakdown"][p]
-        parts_s = ", ".join(f"{k}={v}" for k, v in row["parts"].items() if v != 0) or "none"
-        diff_s = f" [DRIFT {row['diff']:+d}!]" if row["diff"] != 0 else " [OK]"
-        unr_s = f" ({row['keysUnrest']} key unrest!)" if row["keysUnrest"] else ""
-        print(f"  {p:<11} calc={row['computed']:>2} | VASSAL={row['vassal']:>2}{diff_s:<14} | keys={row['keysClean']}{unr_s} | {parts_s}")
-        if row["bonusItems"]:
-            print(f"              bonus markers: {', '.join(row['bonusItems'])}")
-    if audit["drifts"]:
-        print("\nDrifts Detected (verify against HIS 3.5.0 VASSAL VP quirks / Unrest):")
-        for d in audit["drifts"]:
-            print(f"  ! {d}")
-    else:
-        print("\nAll VASSAL VP counters match board calculation.")
+    _print_vp_audit_rows(audit, detailed=True)
     if audit["victoryAlerts"]:
         print("\nVICTORY ALERTS:")
         for v in audit["victoryAlerts"]:
@@ -2722,12 +2697,14 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--no-apply", action="store_true", help="Roll only without mutating religion/unrest/StPetersCP")
     p_refo.add_argument("--debater-bonus", default=None, help="Commit eligible debater for validated Rule 18.2 bonus (1 debater bonus/impulse)")
     p_refo.add_argument("--side", default=None, help="Reformation attacker side (Protestant or England; auto-detected)")
-    p_refo.add_argument("--actor", default=None, help="Actor attribution / override")
     p_refo.add_argument("--extra-dice", type=int, default=0, help="Extra attacker dice override")
     p_refo.add_argument("--cp", type=int, default=0, help="Manual CP cost override (auto-charges Publish Treatise / Burn Books bundles when omitted)")
-    p_refo.add_argument("--free", action="store_true", help="Do not charge CP to impulse ledger (2nd+ bundle attempts & event/translation bundles are already 0 CP)")
-    p_refo.add_argument("--override", default=None, help="Audited card/rule override reason (implies --force; add --free if 0 CP)")
-    p_refo.add_argument("--force", action="store_true", help="Override eligibility, ownership, or per-impulse space/debater guardrails")
+    add_override_flags(
+        p_refo,
+        with_free=True,
+        free_help="Do not charge CP to impulse ledger (2nd+ bundle attempts & event/translation bundles are already 0 CP)",
+        force_help="Override eligibility, ownership, or per-impulse space/debater guardrails",
+    )
     p_refo.set_defaults(func=cmd_refo)
 
     p_int = add_sub("interceptors", help="Compute Rule 13.2 legal interceptors, defenders, or sea-zone piracy dice.")

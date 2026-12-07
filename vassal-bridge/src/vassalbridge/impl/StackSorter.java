@@ -9,16 +9,19 @@ import VASSAL.command.NullCommand;
 import VASSAL.counters.Deck;
 import VASSAL.counters.Decorator;
 import VASSAL.counters.GamePiece;
+import VASSAL.counters.KeyCommand;
 import VASSAL.counters.Properties;
 import VASSAL.counters.Stack;
 import vassalbridge.impl.ChitConsolidator.ChitSpec;
 import vassalbridge.impl.ChitConsolidator.ConsolidationResult;
+import vassalbridge.impl.ChitConsolidator.PoolSlotInfo;
 import vassalbridge.impl.DestinationResolver.RegionInfo;
 import vassalbridge.impl.DestinationResolver.ZoneInfo;
 
 import java.awt.Point;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -183,6 +186,17 @@ public final class StackSorter {
       return buildResponse(map.getMapName(), dryRun, new SortStats());
     }
 
+    // Dedicated Force Pool stacking/normalization when targeting Land/Naval Units directly
+    if ("land/naval units".equals(PieceSerializer.normalizeKey(map.getMapName()))) {
+      SortStats poolStats = new SortStats();
+      Command poolCmd = sortForcePool(map, metrics, spaceFilter, dryRun, poolStats);
+      if (!dryRun && poolCmd != null && !poolCmd.isNull()) {
+        GameModule.getGameModule().sendAndLog(poolCmd);
+        map.repaint();
+      }
+      return buildResponse(map.getMapName(), dryRun, poolStats);
+    }
+
     Map<String, RegionInfo> landRegions = new LinkedHashMap<>();
     for (RegionInfo ri : DestinationResolver.collectRegions(map)) {
       if (isExcludedNonBoardZone(ri.zone)) continue;
@@ -231,11 +245,40 @@ public final class StackSorter {
       }
     }
 
+    boolean anyPoolTidy = false;
+    VASSAL.build.module.Map tidyPoolMap = null;
+    if ("map".equals(PieceSerializer.normalizeKey(map.getMapName()))
+        && (spaceFilter == null
+            || spaceFilter.contains("pool")
+            || spaceFilter.contains("force pool")
+            || spaceFilter.contains("land/naval units"))) {
+      tidyPoolMap = poolMap != null ? poolMap : ChitConsolidator.findPoolMap(map, true);
+      if (tidyPoolMap != null) {
+        StackMetrics poolMetrics = tidyPoolMap.getStackMetrics();
+        if (poolMetrics != null && poolMetrics.isStackingEnabled()) {
+          int movedBefore = stats.movedPieces;
+          Command poolCmd = sortForcePool(tidyPoolMap, poolMetrics, null, dryRun, stats);
+          if (stats.movedPieces > movedBefore || (poolCmd != null && !poolCmd.isNull())) {
+            anyPoolTidy = true;
+            stats.spaces.add("Land/Naval Units");
+            if (poolCmd != null && !poolCmd.isNull()) {
+              batch = batch.append(poolCmd);
+            }
+          }
+        }
+      }
+    }
+
     if (!dryRun && !batch.isNull()) {
       GameModule.getGameModule().sendAndLog(batch);
       map.repaint();
       if (poolMap != null && consolidation.anyPoolChange) {
         poolMap.repaint();
+      }
+      if (tidyPoolMap != null && anyPoolTidy && tidyPoolMap != poolMap) {
+        tidyPoolMap.repaint();
+      } else if (tidyPoolMap != null && anyPoolTidy && !consolidation.anyPoolChange) {
+        tidyPoolMap.repaint();
       }
     }
 
@@ -897,6 +940,253 @@ public final class StackSorter {
     if (normText.contains("genoa") || normText.contains("genoese")) return "Genoa";
     if (normText.contains("independent")) return "Independent";
     return null;
+  }
+
+  // ==================== Force Pool (Land/Naval Units) Tidying ====================
+
+  private static final class PoolEntry {
+    final GamePiece piece;
+    final Stack parentStack;
+    final Point position;
+    final PoolSlotInfo slot;
+    final String displayName;
+    final String pieceId;
+    final List<KeyCommand> normalizeCmds;
+
+    PoolEntry(
+        GamePiece piece, Stack parentStack, Point position, PoolSlotInfo slot,
+        String displayName, String pieceId, List<KeyCommand> normalizeCmds) {
+      this.piece = piece;
+      this.parentStack = parentStack;
+      this.position = position;
+      this.slot = slot;
+      this.displayName = displayName;
+      this.pieceId = pieceId;
+      this.normalizeCmds = normalizeCmds;
+    }
+  }
+
+  /**
+   * Restores all recognized land and naval counters on {@code Land/Naval Units} to their
+   * canonical SetupStack / {@code ForcePoolX,ForcePoolY} stacks and resets base pool faces
+   * (Regulars, Squadron, unloaned, horizontal, base minor denomination) without chat spam.
+   */
+  private static Command sortForcePool(
+      VASSAL.build.module.Map poolMap,
+      StackMetrics metrics,
+      Set<String> powerFilter,
+      boolean dryRun,
+      SortStats stats) {
+    Map<Point, List<PoolEntry>> groups = new LinkedHashMap<>();
+    Map<Point, Set<GamePiece>> allPiecesAtPoint = new HashMap<>();
+
+    forEachMapPiece(poolMap, (p, parentStack, pos) -> {
+      if (p == null || pos == null) return;
+      allPiecesAtPoint.computeIfAbsent(new Point(pos), k -> new HashSet<>()).add(p);
+
+      PoolSlotInfo slot = ChitConsolidator.resolveCanonicalPoolSlot(p);
+      if (slot == null) return;
+      if (powerFilter != null && !matchesPoolFilter(slot.power, powerFilter)) return;
+
+      String disp = PieceSerializer.safeName(p, false);
+      String pid = p.getId() != null ? p.getId() : "";
+      List<KeyCommand> normCmds = collectPoolNormalizationCommands(p, slot);
+      groups.computeIfAbsent(new Point(slot.point), k -> new ArrayList<>())
+          .add(new PoolEntry(p, parentStack, new Point(pos), slot, disp != null ? disp : "", pid, normCmds));
+    });
+
+    if (groups.isEmpty()) {
+      return null;
+    }
+
+    Command cmd = new NullCommand();
+    List<Point> orderedTargets = new ArrayList<>(groups.keySet());
+    orderedTargets.sort(Comparator.comparingInt((Point pt) -> pt.y).thenComparingInt(pt -> pt.x));
+
+    for (Point target : orderedTargets) {
+      List<PoolEntry> entries = groups.get(target);
+      if (entries == null || entries.isEmpty()) continue;
+
+      entries.sort(Comparator.comparingInt((PoolEntry e) -> normalizedPoolDenom(e.slot))
+          .thenComparing(e -> getBasicName(e.piece), String.CASE_INSENSITIVE_ORDER)
+          .thenComparing(e -> e.pieceId));
+
+      Set<GamePiece> groupPieces = new HashSet<>(entries.size() * 2);
+      boolean anyFlip = false;
+      Set<String> sourceGroups = new HashSet<>();
+      for (PoolEntry e : entries) {
+        groupPieces.add(e.piece);
+        if (!e.normalizeCmds.isEmpty()) anyFlip = true;
+        if (e.parentStack != null) {
+          sourceGroups.add("S:" + e.parentStack.getId());
+        } else {
+          sourceGroups.add("P:" + e.position.x + "," + e.position.y);
+        }
+      }
+
+      boolean alreadyClean = !anyFlip && isPoolGroupAlreadyClean(entries, groupPieces, target);
+      if (alreadyClean) {
+        continue;
+      }
+
+      // Normalize faces/states (Mercenary/Cavalry -> Regulars, Corsair -> Squadron, unloan, horizontal, base minor side)
+      for (PoolEntry e : entries) {
+        if (!e.normalizeCmds.isEmpty()) {
+          if (!dryRun) {
+            for (KeyCommand kc : e.normalizeCmds) {
+              cmd = cmd.append(ChitConsolidator.invokeKeyCommand(e.piece, kc));
+            }
+          }
+          stats.movedPieces += 1;
+        }
+      }
+
+      String label = entries.get(0).slot.power
+          + (entries.get(0).slot.naval ? " Ships" : (" " + normalizedPoolDenom(entries.get(0).slot)));
+      stats.sortedStacks += 1;
+      if (sourceGroups.size() > 1) {
+        stats.consolidatedStacks += (sourceGroups.size() - 1);
+      }
+      stats.spaces.add(label);
+
+      if (entries.size() == 1) {
+        PoolEntry only = entries.get(0);
+        boolean foreignInSameStack = only.parentStack != null && only.parentStack.getPieceCount() > 1;
+        if (!only.position.equals(target) || foreignInSameStack) {
+          stats.movedPieces += 1;
+          if (!dryRun) {
+            Set<GamePiece> atTarget = allPiecesAtPoint.get(target);
+            boolean foreignAtTarget = false;
+            if (atTarget != null) {
+              for (GamePiece other : atTarget) {
+                if (other != only.piece && !groupPieces.contains(other)) {
+                  foreignAtTarget = true;
+                  break;
+                }
+              }
+            }
+            cmd = cmd.append(foreignAtTarget
+                ? poolMap.placeAt(only.piece, target)
+                : poolMap.placeOrMerge(only.piece, target));
+          }
+        }
+        continue;
+      }
+
+      // 2+ pieces: reuse a clean anchor stack at target if present, else build a fresh stack
+      List<GamePiece> sortedPieces = new ArrayList<>(entries.size());
+      for (PoolEntry e : entries) sortedPieces.add(e.piece);
+
+      Stack anchor = findCleanPoolAnchorStack(entries, groupPieces, target);
+      if (anchor != null) {
+        cmd = cmd.append(reorderIntoAnchorStack(
+            poolMap, metrics, anchor, sortedPieces, dryRun, stats, Collections.emptySet()));
+      } else {
+        PoolEntry bottom = entries.get(0);
+        boolean bottomStandaloneAtTarget = bottom.parentStack == null && bottom.position.equals(target);
+        if (!bottomStandaloneAtTarget) {
+          if (!dryRun) {
+            cmd = cmd.append(poolMap.placeAt(bottom.piece, target));
+          }
+          stats.movedPieces += 1;
+        }
+        for (int i = 1; i < entries.size(); i++) {
+          if (!dryRun) {
+            cmd = cmd.append(metrics.merge(entries.get(i - 1).piece, entries.get(i).piece));
+          }
+          stats.movedPieces += 1;
+        }
+      }
+    }
+
+    return cmd;
+  }
+
+  private static int normalizedPoolDenom(PoolSlotInfo slot) {
+    if (slot.dualMinorHalf) return 1;
+    if (slot.dualMinorTwoFour) return 2;
+    return slot.denom;
+  }
+
+  private static boolean matchesPoolFilter(String power, Set<String> filter) {
+    if (filter == null || filter.isEmpty()) return true;
+    String np = PieceSerializer.normalizeKey(power);
+    if (filter.contains(np) || filter.contains("all") || filter.contains("pool")) return true;
+    for (String f : filter) {
+      if (np.startsWith(f) || f.startsWith(np)) return true;
+      if (np.startsWith("hapsburg") && f.startsWith("habsburg")) return true;
+    }
+    return false;
+  }
+
+  private static boolean isPoolGroupAlreadyClean(
+      List<PoolEntry> entries, Set<GamePiece> groupPieces, Point target) {
+    if (entries.size() == 1) {
+      PoolEntry only = entries.get(0);
+      if (!only.position.equals(target)) return false;
+      return only.parentStack == null || only.parentStack.getPieceCount() == 1;
+    }
+    Stack s = entries.get(0).parentStack;
+    if (s == null || !entries.get(0).position.equals(target)) return false;
+    if (s.getPieceCount() != entries.size()) return false;
+    for (int i = 0; i < entries.size(); i++) {
+      GamePiece gp = Decorator.getOutermost(s.getPieceAt(i));
+      if (gp != entries.get(i).piece || !groupPieces.contains(gp)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static Stack findCleanPoolAnchorStack(
+      List<PoolEntry> entries, Set<GamePiece> groupPieces, Point target) {
+    Stack best = null;
+    int bestCount = 0;
+    for (PoolEntry e : entries) {
+      Stack s = e.parentStack;
+      if (s == null || !e.position.equals(target)) continue;
+      int cnt = s.getPieceCount();
+      if (best != null && cnt <= bestCount) continue;
+      boolean clean = cnt > 0;
+      for (int i = 0; i < cnt; i++) {
+        if (!groupPieces.contains(Decorator.getOutermost(s.getPieceAt(i)))) {
+          clean = false;
+          break;
+        }
+      }
+      if (clean) {
+        best = s;
+        bestCount = cnt;
+      }
+    }
+    return best;
+  }
+
+  private static List<KeyCommand> collectPoolNormalizationCommands(GamePiece p, PoolSlotInfo slot) {
+    List<KeyCommand> cmds = new ArrayList<>();
+    if (slot.naval) {
+      String shipType = PieceSerializer.normalizeKey(resolveShipTypeProp(p));
+      if (shipType.contains("corsair")) {
+        KeyCommand sq = PieceSerializer.findMatchingKeyCommand(p, "Squadron", null);
+        if (sq != null) cmds.add(sq);
+      }
+      String loan = PieceSerializer.strProp(p, "Loan");
+      if (!PieceSerializer.isBlank(loan) && !"none".equalsIgnoreCase(loan.trim()) && !"0".equals(loan.trim())) {
+        KeyCommand unloan = PieceSerializer.findMatchingKeyCommand(p, "Remove Loan", "LoanNone");
+        if (unloan != null) cmds.add(unloan);
+      }
+      KeyCommand horiz = PieceSerializer.findMatchingKeyCommand(p, "Orient Horizontally", null);
+      if (horiz != null) cmds.add(horiz);
+      return cmds;
+    }
+    if (slot.landKind == ChitConsolidator.LAND_MERCENARY || slot.landKind == ChitConsolidator.LAND_CAVALRY) {
+      KeyCommand reg = ChitConsolidator.findFlipCommand(p, ChitConsolidator.LAND_REGULAR, slot.denom);
+      if (reg != null) cmds.add(reg);
+    } else if ((slot.dualMinorHalf && slot.denom == 2) || (slot.dualMinorTwoFour && slot.denom == 4)) {
+      KeyCommand flp = PieceSerializer.findMatchingKeyCommand(p, "Flip", null);
+      if (flp != null) cmds.add(flp);
+    }
+    return cmds;
   }
 
   // ==================== Colonies Box Tidying ====================

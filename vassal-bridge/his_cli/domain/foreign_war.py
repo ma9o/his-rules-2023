@@ -37,6 +37,7 @@ from .units import (
     _pool_power_land_counters,
     _solve_exact_subset,
     build_pool_return_actions,
+    plan_multi_unit_adjustment,
     plan_unit_adjustment,
 )
 from .validation import UNIT_BUILD_COSTS, make_validation
@@ -604,32 +605,28 @@ def plan_foreign_war_divert(
 
     if from_pool_spec:
         parsed_p = parse_unit_spec(from_pool_spec)
-        used_map_ids: Set[str] = set()
-        for kind, cnt in parsed_p.items():
+        for kind in parsed_p:
             if kind not in LAND_UNIT_KINDS:
                 raise ValueError(f"Rule 21.7: Only land units may be placed on a Foreign War (got '{kind}').")
-            dummy_sp = {
-                "name": fw["title"],
-                "vassalRegion": fw["title"],
-                "landUnits": list(fw["friendlyUnits"]),
-                "navalUnits": [],
-            }
-            p_adj = plan_unit_adjustment(
-                dummy_sp,
-                None,
-                rem_pool,
-                target_p,
-                kind,
-                cnt,
-                dest_payload=dest_payload,
-                actor=eff_actor,
-                decoded_map=decoded,
-                excluded_map_ids=used_map_ids,
-            )
-            used_p = {a["pieceId"] for a in p_adj["actions"] if a.get("op") == "move" and a.get("map") == fw["map"]}
-            used_map_ids.update(p_adj.get("touchedMapIds") or ())
-            rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_p]
-            actions.extend(p_adj["actions"])
+        dummy_sp = {
+            "name": fw["title"],
+            "vassalRegion": fw["title"],
+            "landUnits": list(fw["friendlyUnits"]),
+            "navalUnits": [],
+        }
+        multi = plan_multi_unit_adjustment(
+            dummy_sp,
+            None,
+            rem_pool,
+            target_p,
+            parsed_p,
+            dest_payload=dest_payload,
+            actor=eff_actor,
+            decoded_map=decoded,
+        )
+        rem_pool = multi["remainingPool"]
+        actions.extend(multi["actions"])
+        for kind, cnt in parsed_p.items():
             notes.append(f"Placed {cnt} {target_p} {kind} from pool -> '{fw['title']}'")
             moved_counts[kind] = moved_counts.get(kind, 0) + cnt
             moved_total += cnt
@@ -725,50 +722,42 @@ def plan_foreign_war_build(
     items: List[dict] = []
     total_cp = 0
     added_total = 0
-    rem_pool = list(pool_pieces)
-    used_map_ids: Set[str] = set()
-
+    valid_spec: Dict[str, int] = {}
     for kind, cnt in spec.items():
         if kind not in LAND_UNIT_KINDS:
             violations.append(f"Rule 21.7: Only land units may be built onto a Foreign War card (got '{kind}').")
-            continue
-        if target_p == "Ottoman" and kind == "mercenary":
+        elif target_p == "Ottoman" and kind == "mercenary":
             violations.append("Rule 12: Ottoman cannot build mercenaries (use regulars or cavalry).")
-            continue
-        if target_p != "Ottoman" and kind == "cavalry":
+        elif target_p != "Ottoman" and kind == "cavalry":
             violations.append(f"Rule 12: {target_p} cannot build cavalry.")
-            continue
+        else:
+            valid_spec[kind] = cnt
 
+    if valid_spec:
         dummy_sp = {
             "name": fw["title"],
             "vassalRegion": fw["title"],
             "landUnits": list(fw["friendlyUnits"]),
             "navalUnits": [],
         }
-        p_adj = plan_unit_adjustment(
+        multi = plan_multi_unit_adjustment(
             dummy_sp,
             None,
-            rem_pool,
+            pool_pieces,
             target_p,
-            kind,
-            cnt,
+            valid_spec,
             dest_payload=dest_payload,
             actor=eff_actor,
             commands_by_id=commands_by_id,
             decoded_map=decoded,
-            excluded_map_ids=used_map_ids,
         )
-        used_p = {a["pieceId"] for a in p_adj["actions"] if a.get("op") == "move" and a.get("map") == fw["map"]}
-        used_map_ids.update(p_adj.get("touchedMapIds") or ())
-        rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_p]
-        actions.extend(p_adj["actions"])
-        cp_cost = UNIT_BUILD_COSTS.get(kind, 2) * cnt
-        total_cp += cp_cost
-        added_total += cnt
-        items.append({"kind": kind, "count": cnt, "cpCost": cp_cost, "added": p_adj["added"], "removed": p_adj["removed"]})
-        for cn in p_adj.get("changeNotes") or ():
-            if cn not in notes:
-                notes.append(cn)
+        actions.extend(multi["actions"])
+        notes.extend(multi["changeNotes"])
+        for (kind, cnt), p_adj in zip(valid_spec.items(), multi["plans"]):
+            cp_cost = UNIT_BUILD_COSTS.get(kind, 2) * cnt
+            total_cp += cp_cost
+            added_total += cnt
+            items.append({"kind": kind, "count": cnt, "cpCost": cp_cost, "added": p_adj["added"], "removed": p_adj["removed"]})
 
     new_total = fw["friendlyTotal"] + added_total
     if new_total > fw["requiredFriendly"]:
@@ -825,7 +814,6 @@ def plan_foreign_war_losses(
     actions: List[dict] = []
     notes: List[str] = []
     rem_pool = list(pool_pieces)
-    used_map_ids: Set[str] = set()
     friendly_removed = 0
     friendly_net = 0
     enemy_removed = 0
@@ -833,36 +821,32 @@ def plan_foreign_war_losses(
     if friendly_spec:
         # Accept either signed ("-1cav,-1reg") or unsigned ("1cav,1reg" -> treated as losses)
         raw_s = friendly_spec.strip()
-        if raw_s.startswith(("+", "-")):
-            deltas = parse_signed_unit_spec(raw_s)
-        else:
-            deltas = {k: -abs(v) for k, v in parse_unit_spec(raw_s).items()}
-        for kind, dv in deltas.items():
+        deltas = parse_signed_unit_spec(raw_s) if raw_s.startswith(("+", "-")) else {
+            k: -abs(v) for k, v in parse_unit_spec(raw_s).items()
+        }
+        for kind in deltas:
             if kind not in LAND_UNIT_KINDS:
                 raise ValueError(f"Foreign War losses only apply to land units (got '{kind}').")
-            dummy_sp = {
-                "name": fw["title"],
-                "vassalRegion": fw["title"],
-                "landUnits": list(fw["friendlyUnits"]),
-                "navalUnits": [],
-            }
-            p_adj = plan_unit_adjustment(
-                dummy_sp,
-                None,
-                rem_pool,
-                target_p,
-                kind,
-                dv,
-                dest_payload=f_dest,
-                actor=eff_actor,
-                commands_by_id=cmds_map,
-                decoded_map=decoded,
-                excluded_map_ids=used_map_ids,
-            )
-            used_p = {a["pieceId"] for a in p_adj["actions"] if a.get("op") == "move" and a.get("map") == fw["map"]}
-            used_map_ids.update(p_adj.get("touchedMapIds") or ())
-            rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_p]
-            actions.extend(p_adj["actions"])
+        dummy_sp = {
+            "name": fw["title"],
+            "vassalRegion": fw["title"],
+            "landUnits": list(fw["friendlyUnits"]),
+            "navalUnits": [],
+        }
+        multi = plan_multi_unit_adjustment(
+            dummy_sp,
+            None,
+            rem_pool,
+            target_p,
+            deltas,
+            dest_payload=f_dest,
+            actor=eff_actor,
+            commands_by_id=cmds_map,
+            decoded_map=decoded,
+        )
+        rem_pool = multi["remainingPool"]
+        actions.extend(multi["actions"])
+        for kind, dv in deltas.items():
             friendly_net += dv
             if dv < 0:
                 friendly_removed += abs(dv)
@@ -888,7 +872,13 @@ def plan_foreign_war_losses(
             for u in fw["enemyUnits"]:
                 actions.extend(
                     build_pool_return_actions(
-                        u["id"], u["count"], u["kind"], eff_actor, available_cmds=cmds_map.get(u["id"]), snap=False
+                        u["id"],
+                        u["count"],
+                        u["kind"],
+                        eff_actor,
+                        power=u.get("owner") or "Independent",
+                        available_cmds=cmds_map.get(u["id"]),
+                        snap=False,
                     )
                 )
         else:
@@ -906,7 +896,13 @@ def plan_foreign_war_losses(
                 if u["id"] not in keep_ids:
                     actions.extend(
                         build_pool_return_actions(
-                            u["id"], u["count"], u["kind"], eff_actor, available_cmds=cmds_map.get(u["id"]), snap=False
+                            u["id"],
+                            u["count"],
+                            u["kind"],
+                            eff_actor,
+                            power=u.get("owner") or "Independent",
+                            available_cmds=cmds_map.get(u["id"]),
+                            snap=False,
                         )
                     )
             for x in final_en:
@@ -999,7 +995,16 @@ def plan_foreign_war_victory(
 
     # Return any remaining enemy units to pool if called directly
     for eu in fw["enemyUnits"]:
-        actions.extend(build_pool_return_actions(eu["id"], eu["count"], eu["kind"], eff_actor, snap=False))
+        actions.extend(
+            build_pool_return_actions(
+                eu["id"],
+                eu["count"],
+                eu["kind"],
+                eff_actor,
+                power=eu.get("owner") or "Independent",
+                snap=False,
+            )
+        )
 
     # 2. Award +1 War Winner VP on Power Cards Bonus VP
     if fw.get("warWinnerMarkerId"):

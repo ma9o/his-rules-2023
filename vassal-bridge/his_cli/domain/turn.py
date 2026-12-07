@@ -7,6 +7,7 @@ Rule 23 VP Audit, Phase 7 New World scanning, and Sitrep alerts.
 from __future__ import annotations
 
 from collections import Counter
+import math
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -21,15 +22,37 @@ from .data import (
     infer_piece_owner,
     is_leader_piece,
     is_schmalkaldic_active,
+    is_truthy_prop,
     load_cards_json,
     load_tables_json,
     piece_display_name,
+    resolve_card_meta,
     space_is_fortified,
 )
 from .diplomacy import DiplomacyState, extract_rulers
 from .foreign_war import extract_foreign_wars, is_foreign_war_card_title
 from .religion import extract_active_debaters
 from .validation import make_validation
+
+
+AUTO_WIN_KEY_THRESHOLDS: Dict[str, int] = {
+    "Ottoman": 11,
+    "Hapsburgs": 14,
+    "England": 9,
+    "France": 11,
+    "Papacy": 7,
+}
+
+COLONY_OWNER_MAP: Dict[str, str] = {
+    "puerto rico": "Hapsburgs",
+    "hispaniola": "Hapsburgs",
+    "cuba": "Hapsburgs",
+    "potosi": "Hapsburgs",
+    "roanoke": "England",
+    "jamestown": "England",
+    "montreal": "France",
+    "charlesbourg": "France",
+}
 
 
 def _match_ruler_entry(rulers_list: List[dict], raw_name: str) -> Optional[dict]:
@@ -191,13 +214,8 @@ def check_pass_legality(
     for p in hand_pieces:
         props = p.get("properties") or {}
         title = str(p.get("name") or p.get("basicName") or "?")
-        meta = cards_by_title.get(norm_key(title))
-        if meta is None:
-            img = str(p.get("image") or "")
-            m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
-            if m:
-                meta = cards_by_num.get(int(m.group(1)))
-        cat = str((meta or {}).get("category") or "")
+        _, meta = resolve_card_meta(p, cards_by_num, cards_by_title)
+        cat = str(meta.get("category") or "")
         if str(props.get("Home") or "") == "1" or cat == "Home":
             home_cards.append(title)
         elif cat == "Mandatory" or any("mandatory" in str(c.get("name", "")).lower() for c in (p.get("commands") or [])):
@@ -410,8 +428,8 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
                 parts["electorates"] = haps_electorates_clean
         elif power == "England":
             parts["protEng"] = prot_eng_clean // 2
-            edward_born = str(gp.get("EdwardBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
-            elizabeth_born = str(gp.get("ElizabethBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+            edward_born = is_truthy_prop(gp.get("EdwardBorn"))
+            elizabeth_born = is_truthy_prop(gp.get("ElizabethBorn"))
             if edward_born and not any("edward" in x.lower() for x in bonus_items["England"]):
                 parts["heir"] = 5
             elif elizabeth_born and not any("elizabeth" in x.lower() for x in bonus_items["England"]):
@@ -457,8 +475,7 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
         }
 
     victory_alerts: List[str] = []
-    auto_win_keys = {"Ottoman": 11, "Hapsburgs": 14, "England": 9, "France": 11, "Papacy": 7}
-    for p, thresh in auto_win_keys.items():
+    for p, thresh in AUTO_WIN_KEY_THRESHOLDS.items():
         if keys_clean[p] >= thresh:
             victory_alerts.append(f"IMMEDIATE MILITARY AUTO-WIN: {p} holds {keys_clean[p]}/{thresh} unrest-free Keys!")
     if prot_spaces_clean >= 50:
@@ -700,6 +717,87 @@ def resolve_new_world_outcome(
         "claimedProp": None,
         "vp": 0,
     }
+
+
+COLONY_BOX_COORDS: Dict[str, Tuple[Tuple[int, int], ...]] = {
+    "England": ((176, 1132), (177, 1244)),
+    "France": ((176, 1354), (178, 1467)),
+    "Hapsburgs": ((176, 1580), (176, 1691), (176, 1804)),
+}
+COLONY_SLOT_OCCUPANCY_RADIUS_PX = 50.0
+
+
+def pick_open_colony_slot(
+    live_map: Optional[dict],
+    power: str,
+    *,
+    regions: Optional[List[dict]] = None,
+    extra_occupied: Optional[List[Tuple[int, int]]] = None,
+    exclude_piece_ids: Optional[Set[str]] = None,
+) -> Optional[Tuple[int, int, int]]:
+    """
+    Pick the first open (least-occupied, top-to-bottom) colony square `(slot_index, x, y)`
+    inside `Map/Colonies` for `power` (`England`, `France`, or `Hapsburgs`).
+
+    Uses a 50px proximity radius (~half the 112px vertical box spacing) so pieces dragged
+    slightly off-center still count as occupying their square.
+    """
+    pwr = normalize_power(power) or power
+    slots: List[Tuple[int, int]] = []
+    if regions:
+        for reg in regions:
+            if norm_key(reg.get("zone")) != "colonies":
+                continue
+            if normalize_power(str(reg.get("name") or "")) != pwr:
+                continue
+            if reg.get("x") is not None and reg.get("y") is not None:
+                slots.append((int(reg["x"]), int(reg["y"])))
+        slots.sort(key=lambda pt: (pt[1], pt[0]))
+    if not slots:
+        slots = list(COLONY_BOX_COORDS.get(pwr, ()))
+    if not slots:
+        return None
+
+    counts = [0] * len(slots)
+    excl = exclude_piece_ids or set()
+
+    def _record_point(px: float, py: float) -> None:
+        best_idx = -1
+        best_dist = COLONY_SLOT_OCCUPANCY_RADIUS_PX
+        for idx, (sx, sy) in enumerate(slots):
+            d = math.hypot(px - sx, py - sy)
+            if d <= best_dist:
+                best_dist = d
+                best_idx = idx
+        if best_idx >= 0:
+            counts[best_idx] += 1
+
+    for p in (live_map or {}).get("pieces") or []:
+        if p.get("deck"):
+            continue
+        pid = str(p.get("id") or "")
+        if pid and pid in excl:
+            continue
+        if not str(p.get("name") or p.get("basicName") or "").strip():
+            continue
+        px = p.get("x")
+        py = p.get("y")
+        if px is None or py is None:
+            continue
+        try:
+            _record_point(float(px), float(py))
+        except (TypeError, ValueError):
+            continue
+
+    for ex, ey in extra_occupied or ():
+        _record_point(float(ex), float(ey))
+
+    best_idx = 0
+    for idx in range(1, len(slots)):
+        if counts[idx] < counts[best_idx]:
+            best_idx = idx
+    sx, sy = slots[best_idx]
+    return best_idx, sx, sy
 
 
 def compute_new_world_plan(
@@ -1107,11 +1205,7 @@ def compute_new_world_riches_plan(
     gp = state.get("globalProperties") or {}
     cmds_lookup = commands_by_id or {}
 
-    colony_owner_map = {
-        "puerto rico": "Hapsburgs", "hispaniola": "Hapsburgs", "cuba": "Hapsburgs", "potosi": "Hapsburgs",
-        "roanoke": "England", "jamestown": "England",
-        "montreal": "France", "charlesbourg": "France",
-    }
+    colony_owner_map = COLONY_OWNER_MAP
     conq_prop_map = {
         "inca": ("Inca", "IncaConquered"),
         "aztecs": ("Aztec", "AztecsConquered"),
@@ -1261,14 +1355,10 @@ def compute_pregnancy_plan(
                 current_wife = v
                 break
 
-    occupied: List[int] = []
-    for slot in range(1, 7):
-        val = str(gp.get(f"Pregnancy{slot}") or "").strip().lower()
-        if val not in ("", "0", "false", "no", "none"):
-            occupied.append(slot)
+    occupied: List[int] = [slot for slot in range(1, 7) if is_truthy_prop(gp.get(f"Pregnancy{slot}"))]
 
-    edward_born = str(gp.get("EdwardBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
-    elizabeth_born = str(gp.get("ElizabethBorn") or "").strip().lower() not in ("", "0", "false", "no", "none")
+    edward_born = is_truthy_prop(gp.get("EdwardBorn"))
+    elizabeth_born = is_truthy_prop(gp.get("ElizabethBorn"))
 
     wife_name = current_wife["name"] if current_wife else (status_loc or "Unknown")
     jane_bonus = 1 if "jane seymour" in norm_key(wife_name) else 0
@@ -1340,15 +1430,7 @@ def evaluate_pregnancy_roll(raw_die: int, plan: dict, *, mod: int = 0) -> dict:
 
 # ==================== Win-Clock Radar, Public Card Intel & Sitrep Delta ====================
 
-AUTO_WIN_KEY_THRESHOLDS: Dict[str, int] = {
-    "Ottoman": 11,
-    "Hapsburgs": 14,
-    "England": 9,
-    "France": 11,
-    "Papacy": 7,
-}
-
-_CARD_DECK_ENTRY_TURN_RE = re.compile(r"^turn\s+(\d+)$", re.IGNORECASE)
+_CARD_DECK_ENTRY_TURN_RE = re.compile(r"\bturn\s+(\d+)\b", re.IGNORECASE)
 _RULER_MANDATORY_RULERS: Dict[int, Tuple[str, str]] = {
     10: ("Papacy", "clement vii"),
     14: ("Papacy", "paul iii"),
@@ -1365,21 +1447,9 @@ def _card_entry_turn(card_meta: dict) -> int:
     deck = str(card_meta.get("deck") or "").strip()
     if not deck or deck.lower() in ("deck", "main deck", "cards", "turn 1"):
         return 1
-    m = _CARD_DECK_ENTRY_TURN_RE.match(deck)
+    m = _CARD_DECK_ENTRY_TURN_RE.search(deck)
     if m:
         return int(m.group(1))
-    if "turn 3" in deck.lower():
-        return 3
-    if "turn 4" in deck.lower():
-        return 4
-    if "turn 5" in deck.lower():
-        return 5
-    if "turn 6" in deck.lower():
-        return 6
-    if "turn 7" in deck.lower():
-        return 7
-    if "turn 8" in deck.lower():
-        return 8
     # Variable cards (e.g. Mary I / Elizabeth I) only enter late via Pregnancy Chart
     if "variable" in deck.lower():
         return 99
@@ -1665,13 +1735,8 @@ def compute_public_card_intel(
     by_num, by_title = card_meta_index()
 
     def _piece_card_num(pc: dict) -> Optional[int]:
-        img = str(pc.get("image") or "")
-        m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
-        if m:
-            return int(m.group(1))
-        title = str(pc.get("name") or pc.get("basicName") or "").strip()
-        meta = by_title.get(norm_key(title))
-        return int(meta["number"]) if (meta and meta.get("number") is not None) else None
+        num, _ = resolve_card_meta(pc, by_num, by_title)
+        return num
 
     draw_deck_count = 0
     discard_nums: Set[int] = set()
@@ -1870,12 +1935,7 @@ def build_sitrep_snapshot(
         if not pid:
             continue
         raw_n = str(pc.get("name") or pc.get("basicName") or "?")
-        meta = by_title.get(norm_key(raw_n)) or {}
-        if not meta:
-            m = re.search(r"HIS-(\d+)", str(pc.get("image") or ""), re.IGNORECASE)
-            if m:
-                meta = by_num.get(int(m.group(1))) or {}
-        num = meta.get("number")
+        num, meta = resolve_card_meta(pc, by_num, by_title)
         own_hand_map[pid] = f"#{num} {meta.get('title') or raw_n}" if num is not None else raw_n
 
     return {

@@ -227,7 +227,7 @@
       ],
       "rulers": [
         {"name": "Francis I", "admin": 1, "cardBonus": 1, "battle": 1, "command": 8},
-        {"name": "Henry II", "admin": 1, "cardBonus": 0, "battle": 1, "command": 8, "note": "Patron of the Arts Event unusable"}
+        {"name": "Henry II", "admin": 1, "cardBonus": 0, "battle": 0, "command": 8, "note": "Patron of the Arts Event unusable"}
       ]
     },
     "Papacy": {

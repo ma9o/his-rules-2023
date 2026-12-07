@@ -29,6 +29,7 @@ from .data import (
     normalize_unit_kind,
     parse_unit_spec,
     piece_display_name,
+    resolve_pool_return_coords,
     resolve_space_name,
     space_is_fortified,
 )
@@ -89,7 +90,7 @@ def compute_power_forces(
 
     for sp_name, sp in sorted(decoded.items()):
         own_land = [u for u in sp["landUnits"] if u["owner"] == p or diplo.major_controller(u["owner"]) == p]
-        own_ldrs = [l for l in sp["leaders"] if l.get("owner") == p]
+        own_ldrs = [l for l in sp["leaders"] if l.get("owner") == p or (l.get("owner") and diplo.major_controller(l["owner"]) == p)]
         own_nav = [u for u in sp["navalUnits"] if u["owner"] == p or diplo.major_controller(u["owner"]) == p]
         other_land, ctrl_is_hostile, _allies = _space_hostility_status(sp, p, diplo)
 
@@ -542,6 +543,7 @@ def _consolidate_map_counters_for_change(
                     u["count"],
                     uk,
                     actor,
+                    power=power,
                     available_cmds=cmds_map.get(u["id"]),
                     snap=False,
                 )
@@ -591,12 +593,16 @@ def build_pool_return_actions(
     kind: str,
     actor: str,
     *,
+    power: Optional[str] = None,
+    piece: Optional[dict] = None,
     available_cmds: Optional[List[str]] = None,
     snap: Optional[bool] = None,
 ) -> List[dict]:
     """
-    Build reset-command + move actions returning a land or naval counter back to
-    `Land/Naval Units` at `POOL_RETURN_COORDS = (200, 200)` (or VASSAL `Eliminate` when available).
+    Build reset-command + move actions returning a land or naval counter back to its
+    canonical stack on `Land/Naval Units` (or VASSAL `Eliminate` for minor 2-sided counters).
+    Falls back to `POOL_RETURN_COORDS = (200, 200)` when `power`/`piece` are omitted
+    (which the live bridge also routes to the counter's canonical Force Pool slot).
     """
     # Use VASSAL's native `Eliminate` only for 2-sided minor/independent counters that lack
     # major-power Regular/Mercenary/Cavalry/Squadron/Corsair flip commands (major counters
@@ -616,12 +622,17 @@ def build_pool_return_actions(
     elif kind == "corsair":
         sq_cmd = _flip_cmd_for_kind(1, "squadron", available_cmds) or "Squadron"
         actions.append({"op": "command", "pieceId": piece_id, "command": sq_cmd, "actor": actor})
+    px, py = (
+        resolve_pool_return_coords(power, count, kind, piece=piece)
+        if (power or piece is not None)
+        else POOL_RETURN_COORDS
+    )
     move_act: Dict[str, Any] = {
         "op": "move",
         "pieceId": piece_id,
         "map": "Land/Naval Units",
-        "x": POOL_RETURN_COORDS[0],
-        "y": POOL_RETURN_COORDS[1],
+        "x": px,
+        "y": py,
         "actor": actor,
     }
     if snap is not None:
@@ -715,7 +726,7 @@ def plan_unit_adjustment(
                     disp = piece_display_name(pc)
                     is_cors = "corsair" in disp.lower()
                     if is_cors == (k == "corsair"):
-                        present.append({"id": pc["id"], "label": disp})
+                        present.append({"id": pc["id"], "label": disp, "piece": pc})
             if len(present) < need:
                 loan_hints: List[str] = []
                 if space_decoded is not None:
@@ -742,7 +753,19 @@ def plan_unit_adjustment(
                 if eliminated_ships:
                     actions.append({"op": "command", "pieceId": item["id"], "command": "Eliminated", "actor": actor})
                 else:
-                    actions.extend(build_pool_return_actions(item["id"], 1, k, actor, available_cmds=cmds_map.get(item["id"])))
+                    lbl_toks = str(item.get("label") or "").split()
+                    native_ship_pwr = normalize_power(lbl_toks[0]) if lbl_toks else None
+                    actions.extend(
+                        build_pool_return_actions(
+                            item["id"],
+                            1,
+                            k,
+                            actor,
+                            power=native_ship_pwr or p,
+                            piece=item.get("piece"),
+                            available_cmds=cmds_map.get(item["id"]),
+                        )
+                    )
             return {
                 "power": p,
                 "kind": k,
@@ -841,6 +864,7 @@ def plan_unit_adjustment(
                 rem["count"],
                 rem["kind"],
                 actor,
+                power=p,
                 available_cmds=cmds_map.get(rem["id"]),
             )
         )
@@ -1210,6 +1234,69 @@ def plan_winter_cleanup(
     }
 
 
+def plan_multi_unit_adjustment(
+    space_decoded: Optional[dict],
+    sea_pieces: Optional[List[dict]],
+    pool_pieces: List[dict],
+    power: str,
+    deltas: Dict[str, int],
+    *,
+    dest_payload: Dict[str, Any],
+    actor: str,
+    eliminated_ships: bool = False,
+    commands_by_id: Optional[Dict[str, List[str]]] = None,
+    decoded_map: Optional[Dict[str, dict]] = None,
+    excluded_map_ids: Optional[Set[str]] = None,
+) -> dict:
+    """
+    Plan an atomic batch of unit adjustments across multiple unit kinds (`{kind: delta}`),
+    threading remaining force-pool pieces and touched map-change IDs across kinds so no
+    counter is ever double-allocated.
+    """
+    target_map = dest_payload.get("map") or "Map"
+    rem_pool = list(pool_pieces)
+    used_map_ids: Set[str] = set(excluded_map_ids or ())
+    all_actions: List[dict] = []
+    all_change_notes: List[str] = []
+    plans: List[dict] = []
+
+    for kind, dv in deltas.items():
+        plan = plan_unit_adjustment(
+            space_decoded,
+            sea_pieces,
+            rem_pool,
+            power,
+            kind,
+            dv,
+            dest_payload=dest_payload,
+            actor=actor,
+            eliminated_ships=eliminated_ships,
+            commands_by_id=commands_by_id,
+            decoded_map=decoded_map,
+            excluded_map_ids=used_map_ids,
+        )
+        used_pool_ids = {
+            a["pieceId"]
+            for a in plan["actions"]
+            if a.get("op") == "move" and a.get("map") == target_map and a.get("pieceId")
+        }
+        used_map_ids.update(plan.get("touchedMapIds") or ())
+        rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_pool_ids]
+        all_actions.extend(plan["actions"])
+        for cn in plan.get("changeNotes") or ():
+            if cn not in all_change_notes:
+                all_change_notes.append(cn)
+        plans.append(plan)
+
+    return {
+        "plans": plans,
+        "actions": all_actions,
+        "changeNotes": all_change_notes,
+        "touchedMapIds": used_map_ids,
+        "remainingPool": rem_pool,
+    }
+
+
 def plan_build(
     live_map: dict,
     pool_pieces: List[dict],
@@ -1247,16 +1334,8 @@ def plan_build(
     if not spec:
         raise ValueError("Provide --units e.g. '2reg,1merc' or '1sqdn'.")
 
-    dest_payload = {"map": "Map", "region": sp["vassalRegion"]}
-    rem_pool = list(pool_pieces)
-    used_map_ids: Set[str] = set()
-    all_actions: List[dict] = []
-    built_items: List[dict] = []
-    total_cp = 0
     all_violations: List[str] = []
     all_warnings: List[str] = []
-    all_notes: List[str] = []
-
     for kind, cnt in spec.items():
         val = validate_build_posthoc(
             sp,
@@ -1276,28 +1355,23 @@ def plan_build(
             if w not in all_warnings:
                 all_warnings.append(w)
 
-        plan = plan_unit_adjustment(
-            sp,
-            None,
-            rem_pool,
-            canon_p,
-            kind,
-            cnt,
-            dest_payload=dest_payload,
-            actor=eff_actor,
-            commands_by_id=commands_by_id,
-            decoded_map=decoded,
-            excluded_map_ids=used_map_ids,
-        )
-        used_ids = {a["pieceId"] for a in plan["actions"] if a.get("op") == "move" and a.get("map") == "Map"}
-        used_map_ids.update(plan.get("touchedMapIds") or ())
-        rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_ids]
-        for cn in plan.get("changeNotes") or ():
-            if cn not in all_notes:
-                all_notes.append(cn)
+    multi = plan_multi_unit_adjustment(
+        sp,
+        None,
+        pool_pieces,
+        canon_p,
+        spec,
+        dest_payload={"map": "Map", "region": sp["vassalRegion"]},
+        actor=eff_actor,
+        commands_by_id=commands_by_id,
+        decoded_map=decoded,
+    )
+    all_notes: List[str] = list(multi["changeNotes"])
+    built_items: List[dict] = []
+    total_cp = 0
+    for (kind, cnt), plan in zip(spec.items(), multi["plans"]):
         cp_cost = UNIT_BUILD_COSTS.get(kind, 2) * cnt
         total_cp += cp_cost
-        all_actions.extend(plan["actions"])
         built_items.append({"kind": kind, "count": cnt, "cpCost": cp_cost, "added": plan["added"], "removed": plan["removed"]})
 
     if not all_violations:
@@ -1309,5 +1383,5 @@ def plan_build(
         "items": built_items,
         "cpCost": total_cp,
         "validation": make_validation(all_violations, all_warnings, all_notes),
-        "actions": all_actions,
+        "actions": multi["actions"],
     }

@@ -16,6 +16,7 @@ from his_cli.domain import (
     check_pass_legality,
     compute_battle_react_facts,
     compute_move_reactors,
+    compute_naval_move_reactors,
     compute_piracy_info,
     decode_spaces,
     extract_rulers,
@@ -36,11 +37,9 @@ from his_cli.infra import (
     PARALLEL_CHECK_OWNER,
     RELIGION_PARALLEL_POWERS,
     SHELL_COMMANDS,
-    advance_baton,
     append_chronicle_event,
     atomic_write_json,
     auto_checkpoint_save,
-    can_open_parallel_religion_check,
     cancel_parallel_state,
     clear_barrier_sync_wait,
     clear_seen_card_ids,
@@ -57,7 +56,6 @@ from his_cli.infra import (
     format_baton_recap,
     format_duration,
     format_on_deck_message,
-    format_parallel_check_messages,
     format_parallel_ottoman_message,
     get_active_powers,
     get_impulse_ledger,
@@ -77,11 +75,11 @@ from his_cli.infra import (
     normalize_panes,
     normalize_role,
     open_barrier,
-    open_parallel_religion_check,
     parse_pane_spec,
     parse_parallel_check_reply,
     pause_active_power,
     peek_gm_queue,
+    plan_baton_handoff,
     plan_on_deck_dispatches,
     pop_sync_barrier_result,
     post_act_silent,
@@ -181,6 +179,18 @@ IMPULSE_OPT_OUT_TRIGGERS = {
     "piracy",
     "naval_move",
     "naval_transport",
+}
+
+# Move / pre-roll triggers executed optimistically (best-effort) wrt Human optional reactions
+# instead of blocking & escalating to GM (GM backtracks via undo/checkpoint if Human intervenes;
+# pass `--include-human` on standalone `./his react` to force pre-action GM escalation).
+OPTIMISTIC_HUMAN_TRIGGERS = {
+    "move",
+    "charles_transfer",
+    "naval_move",
+    "naval_transport",
+    "assault",
+    "piracy",
 }
 
 
@@ -1142,17 +1152,6 @@ def check_reactions(
         else:
             clean_label = f"{from_role} {norm_trigger} -> {dest}" if dest else f"{from_role} {norm_trigger}"
 
-    if clean_announce and not dry_run:
-        chat_msg = (
-            clean_announce
-            if clean_announce.upper().startswith(("[ACT]", "[INFO]", "[LOG]"))
-            else f"[ACT] {clean_announce}"
-        )
-        try:
-            http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_msg})
-        except Exception as e:
-            print(f"WARN: Could not post [ACT] VASSAL chat announcement: {e}", file=sys.stderr)
-
     explicit_targets: List[str] = []
     for tok in split_csv_args(to or []):
         r = normalize_role(tok)
@@ -1164,11 +1163,16 @@ def check_reactions(
 
     board_context_bits: List[str] = []
     defender_sides: List[str] = []
+    human_assumed_reasons: List[str] = []
     has_mercs: Optional[bool] = None
     has_haps_reg3: Optional[bool] = None
     live_map_checked = False
     eff_leader = bool(leader)
     high_stakes_move = False
+
+    def _add_human_reason(reason: str) -> None:
+        if reason and reason not in human_assumed_reasons:
+            human_assumed_reasons.append(reason)
 
     if (dest or route_tokens) and not no_auto_targets:
         try:
@@ -1183,8 +1187,8 @@ def check_reactions(
             if code == 200 and live_map.get("ok"):
                 live_map_checked = True
                 sp_idx, sea_idx = get_space_lookup()
-                land_triggers = ("move", "assault", "field_battle_step1", "field_battle_combat")
-                naval_triggers = ("piracy", "naval_move", "naval_combat", "naval_intercept", "naval_avoid")
+                land_triggers = ("move", "naval_transport", "assault", "field_battle_step1", "field_battle_combat")
+                naval_move_triggers = ("naval_move", "naval_combat")
 
                 # Auto-detect whether the active power's formation contains an army leader (for Gout)
                 if not eff_leader and norm_trigger in ("move", "assault"):
@@ -1208,8 +1212,9 @@ def check_reactions(
 
                 # Unify single-leg (origin, dest) as a 1-leg route with multi-leg `--route`
                 legs: List[Tuple[Optional[str], str, bool]] = []
-                sea_target: Optional[str] = None
-                if len(route_tokens) >= 2 and norm_trigger in land_triggers:
+                naval_dest: Optional[str] = None
+                piracy_sea: Optional[str] = None
+                if len(route_tokens) >= 2 and norm_trigger == "move":
                     for i in range(len(route_tokens) - 1):
                         leg_orig, _ = resolve_space_name(route_tokens[i], sp_idx, sea_idx)
                         leg_dest, _ = resolve_space_name(route_tokens[i + 1], sp_idx, sea_idx)
@@ -1219,9 +1224,13 @@ def check_reactions(
                     dest_arg = dest or (route_tokens[-1] if route_tokens else "")
                     sp_name, sea_name = resolve_space_name(dest_arg, sp_idx, sea_idx)
                     if sp_name and norm_trigger in land_triggers:
-                        legs.append((origin, sp_name, False))
-                    elif sea_name and norm_trigger in naval_triggers:
-                        sea_target = sea_name
+                        # Rule 16.3 Step 3: Naval transport lands from sea, not by land road from origin port
+                        leg_orig = None if norm_trigger == "naval_transport" else origin
+                        legs.append((leg_orig, sp_name, False))
+                    elif (sea_name or sp_name) and norm_trigger in naval_move_triggers:
+                        naval_dest = sea_name or sp_name
+                    elif sea_name and norm_trigger == "piracy":
+                        piracy_sea = sea_name
 
                 if legs:
                     mercs_any = False
@@ -1243,38 +1252,81 @@ def check_reactions(
                             )
                         ):
                             high_stakes_move = True
-                        for p in info.get("allTargetPowers") or []:
-                            if p != from_role and p not in explicit_targets:
-                                explicit_targets.append(p)
                         for d in info.get("defenders") or []:
                             if d["power"] != from_role and d["power"] not in defender_sides:
                                 defender_sides.append(d["power"])
                         if info.get("emptyEnemyFortController") and info["emptyEnemyFortController"] not in defender_sides:
                             defender_sides.append(info["emptyEnemyFortController"])
-                        if info.get("interceptors"):
-                            int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
-                            prefix = f"[{leg_dest}] Interceptors" if tag_leg else "Legal interceptors"
-                            board_context_bits.append(f"{prefix}: {int_desc}")
-                        if info.get("defenders"):
-                            def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
-                            prefix = f"[{leg_dest}] Defenders" if tag_leg else f"Defenders in {leg_dest}"
-                            board_context_bits.append(f"{prefix}: {def_desc}")
-                        elif info.get("emptyEnemyFortController"):
-                            prefix = f"[{leg_dest}] Empty enemy fort" if tag_leg else "Empty enemy fort"
-                            board_context_bits.append(f"{prefix} ({info['emptyEnemyFortController']})")
+
+                        if norm_trigger == "assault":
+                            # Rule 15.1 Assault has NO intercept/avoid/withdraw — ONLY Response/Combat cards
+                            # gated by `/api/reactions/eligible` (do not wake cardless defenders as board targets).
+                            if info.get("defenders"):
+                                def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
+                                board_context_bits.append(f"Garrison in {leg_dest}: {def_desc}")
+                            elif info.get("emptyEnemyFortController"):
+                                board_context_bits.append(f"Empty enemy fort ({info['emptyEnemyFortController']})")
+                            if human_power and human_power in defender_sides:
+                                _add_human_reason("optional Response/Combat cards")
+                        else:
+                            for p in info.get("allTargetPowers") or []:
+                                if p != from_role and p not in explicit_targets:
+                                    explicit_targets.append(p)
+                            if info.get("interceptors"):
+                                int_desc = ", ".join(f"{x['power']}@{x['fromSpace']}({x['units']})" for x in info["interceptors"])
+                                prefix = f"[{leg_dest}] Interceptors" if tag_leg else "Legal interceptors"
+                                board_context_bits.append(f"{prefix}: {int_desc}")
+                                if human_power and any(x["power"] == human_power for x in info["interceptors"]):
+                                    _add_human_reason("optional interception")
+                            if info.get("defenders"):
+                                def_desc = ", ".join(f"{x['power']}({x['units']})" for x in info["defenders"])
+                                prefix = f"[{leg_dest}] Defenders" if tag_leg else f"Defenders in {leg_dest}"
+                                board_context_bits.append(f"{prefix}: {def_desc}")
+                                if human_power and any(x["power"] == human_power for x in info["defenders"]):
+                                    _add_human_reason("optional pre-move reactions")
+                            elif info.get("emptyEnemyFortController"):
+                                prefix = f"[{leg_dest}] Empty enemy fort" if tag_leg else "Empty enemy fort"
+                                board_context_bits.append(f"{prefix} ({info['emptyEnemyFortController']})")
+                                if human_power and info["emptyEnemyFortController"] == human_power:
+                                    _add_human_reason("empty fort (optional Response)")
                         bfacts = compute_battle_react_facts(live_map, map_json, from_role, dest=leg_dest, origin=leg_orig)
                         mercs_any = mercs_any or bool(bfacts["hasMercs"])
                         haps3_any = haps3_any or bool(bfacts["hasHapsburgRegulars3"])
                     has_mercs = mercs_any
                     has_haps_reg3 = haps3_any
-                elif sea_target:
+                elif naval_dest:
+                    ninfo = compute_naval_move_reactors(live_map, map_json, from_role, naval_dest, origin=origin)
+                    if norm_trigger == "naval_combat":
+                        for d in ninfo.get("defenders") or []:
+                            p = d["power"]
+                            if p != from_role and p not in explicit_targets:
+                                explicit_targets.append(p)
+                            if p != from_role and p not in defender_sides:
+                                defender_sides.append(p)
+                    else:
+                        for p in ninfo.get("allTargetPowers") or []:
+                            if p != from_role and p not in explicit_targets:
+                                explicit_targets.append(p)
+                        for d in ninfo.get("defenders") or []:
+                            if d["power"] != from_role and d["power"] not in defender_sides:
+                                defender_sides.append(d["power"])
+                    if ninfo.get("interceptors") and norm_trigger == "naval_move":
+                        int_desc = ", ".join(f"{x['power']}@{x['fromLocation']}({x['units']})" for x in ninfo["interceptors"])
+                        board_context_bits.append(f"Legal naval interceptors: {int_desc}")
+                        if human_power and any(x["power"] == human_power for x in ninfo["interceptors"]):
+                            _add_human_reason("optional naval interception")
+                    if ninfo.get("defenders"):
+                        def_desc = ", ".join(f"{x['power']}({x['units']})" for x in ninfo["defenders"])
+                        board_context_bits.append(f"Enemy naval units in {naval_dest}: {def_desc}")
+                        if human_power and norm_trigger == "naval_move" and any(x["power"] == human_power for x in ninfo["defenders"]):
+                            _add_human_reason("pre-move reactions (Rule 16.1 Step 2 moves ships before Step 7 combat)")
+                elif piracy_sea:
+                    # Rule 16.4: Pre-roll Piracy has NO board interception/avoid — only optional Foul Weather.
                     target_arg = explicit_targets[0] if explicit_targets else None
-                    pinfo = compute_piracy_info(live_map, map_json, sea_target, target_power=target_arg)
-                    for p in pinfo.get("nearbyNavalPowers") or []:
-                        if p != from_role and p not in explicit_targets:
-                            explicit_targets.append(p)
-                    if norm_trigger == "piracy":
-                        board_context_bits.append(f"Anti-piracy={pinfo['antiPiracyDice']}d6")
+                    pinfo = compute_piracy_info(live_map, map_json, piracy_sea, target_power=target_arg)
+                    board_context_bits.append(f"Anti-piracy={pinfo['antiPiracyDice']}d6")
+                    if human_power and human_power in explicit_targets:
+                        _add_human_reason("optional Foul Weather")
         except Exception as e:
             print(f"WARN: Auto-target map check failed ({e}); continuing with explicit targets.", file=sys.stderr)
 
@@ -1286,7 +1338,9 @@ def check_reactions(
         if r and r not in eff_combat_sides:
             eff_combat_sides.append(r)
     if not eff_combat_sides and norm_trigger in ("field_battle_combat", "field_battle_post", "naval_combat", "naval_combat_post", "assault"):
-        eff_combat_sides = list(explicit_targets)
+        for s in list(explicit_targets) + list(defender_sides):
+            if s not in eff_combat_sides:
+                eff_combat_sides.append(s)
         if from_role in MAJOR_POWERS and from_role not in eff_combat_sides:
             eff_combat_sides.append(from_role)
 
@@ -1352,6 +1406,69 @@ def check_reactions(
     explicit_ai = [p for p in explicit_targets if p in panes and p != human_power]
     secret_ai = [p for p in secret_targets if p in panes and p != human_power]
 
+    should_escalate_human = bool(
+        human_power
+        and from_role != "GM"
+        and (
+            include_human
+            or (human_power in explicit_targets and norm_trigger not in OPTIMISTIC_HUMAN_TRIGGERS)
+        )
+    )
+    human_optimistic = bool(
+        human_power
+        and from_role != "GM"
+        and not should_escalate_human
+        and norm_trigger in OPTIMISTIC_HUMAN_TRIGGERS
+        and (
+            human_power in explicit_targets
+            or (norm_trigger == "assault" and human_power in defender_sides)
+            or bool(human_assumed_reasons)
+        )
+    )
+    if human_optimistic and not human_assumed_reasons:
+        if norm_trigger == "assault":
+            _add_human_reason("optional Response/Combat cards")
+        elif norm_trigger == "piracy":
+            _add_human_reason("optional Foul Weather")
+        elif norm_trigger == "charles_transfer":
+            _add_human_reason("optional Gout")
+        else:
+            _add_human_reason("optional pre-move reactions")
+
+    if clean_announce and not dry_run:
+        act_body = clean_announce
+        if human_optimistic and human_power:
+            low_ann = act_body.lower()
+            if "best-effort" not in low_ann and "/pause" not in low_ann:
+                act_body = (
+                    f"{act_body.rstrip()} [best-effort: assumed {human_power} (Human) default-passes "
+                    f"{', '.join(human_assumed_reasons)}; /pause to intervene]"
+                )
+        chat_msg = (
+            act_body
+            if act_body.upper().startswith(("[ACT]", "[INFO]", "[LOG]"))
+            else f"[ACT] {act_body}"
+        )
+        try:
+            http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_msg})
+        except Exception as e:
+            print(f"WARN: Could not post [ACT] VASSAL chat announcement: {e}", file=sys.stderr)
+
+    if human_optimistic and not dry_run:
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": "best_effort_human",
+                "actor": from_role,
+                "human": human_power,
+                "trigger": norm_trigger,
+                "label": clean_label,
+                "assumed": list(human_assumed_reasons),
+            },
+            runtime=runtime,
+        )
+
     ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
     body_desc = clean_announce or prompt_note or clean_label
     extra_q = (
@@ -1377,7 +1494,7 @@ def check_reactions(
             out.append((role, panes[role], msg_txt))
         return out
 
-    if human_power and (human_power in explicit_targets or include_human):
+    if should_escalate_human:
         # Pause active-turn watchdog while GM & Human handle the escalation (preserve impulse ledger)
         # AND run any parallel AI board/response gate owned by GM so active AI never wakes early.
         if not dry_run:
@@ -1439,7 +1556,14 @@ def check_reactions(
         return 0, ("dry_run" if dry_run else "escalated")
 
     if not all_targets:
-        print(f"[ALL CLEAR] '{clean_label}' ({norm_trigger}): 0 board targets and 0 eligible AI responses — proceed immediately!")
+        if human_optimistic and human_power:
+            print(
+                f"[ALL CLEAR (BEST-EFFORT)] '{clean_label}' ({norm_trigger}): 0 AI targets; "
+                f"assumed {human_power} (Human) default-passes {', '.join(human_assumed_reasons)} — "
+                "proceed immediately! (GM can backtrack if Human intervenes.)"
+            )
+        else:
+            print(f"[ALL CLEAR] '{clean_label}' ({norm_trigger}): 0 board targets and 0 eligible AI responses — proceed immediately!")
         return 0, ("dry_run" if dry_run else "all_clear")
 
     reply_owner = from_role if from_role in panes else "GM"
@@ -2975,107 +3099,27 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
     human_power = normalize_role(session.get("humanPower"))
     on_deck_enabled, on_deck_depth = resolve_on_deck_config(session)
 
-    parallel_check_msgs: Dict[str, str] = {}
-    parallel_check_powers: List[str] = []
-    on_deck_deliveries: List[Tuple[str, str, str]] = []
     with runtime_lock(path):
         runtime = load_runtime(path, session)
         hand_counts = fetch_hand_counts(base_url, viewer=from_role) if phase == "action" else None
-        baton = advance_baton(
+        handoff = plan_baton_handoff(
             runtime,
             from_power=from_role,
             phase=phase,
             passed=bool(args.passed),
             human_power=human_power,
+            panes=panes,
             hand_counts=hand_counts,
-            skip_empty=True,
             summary=summary or None,
+            parallel_religion_enabled=bool(session.get("parallelReligion", True)),
+            on_deck_enabled=on_deck_enabled,
+            on_deck_depth=on_deck_depth,
+            skip_empty=True,
         )
-        if (
-            not baton.get("parallelJoined")
-            and not baton.get("parallelWaiting")
-            and not baton.get("parallelLane")
-            and not baton.get("parallelAutoActivated")
-        ):
-            can_par, rel_powers = can_open_parallel_religion_check(
-                phase=phase,
-                from_power=from_role,
-                next_power=baton["nextPower"],
-                phase_ended=baton["phaseEnded"],
-                consecutive_passes=baton["consecutivePasses"],
-                human_power=human_power,
-                panes=panes,
-                hand_counts=hand_counts,
-                enabled=bool(session.get("parallelReligion", True)),
-            )
-            if can_par:
-                consec_before = (
-                    baton["consecBeforeReligion"]
-                    if baton.get("consecBeforeReligion") is not None
-                    else baton["consecutivePasses"]
-                )
-                open_parallel_religion_check(
-                    runtime,
-                    from_power=from_role,
-                    rel_powers=rel_powers,
-                    consec_before_fork=consec_before,
-                    pre_skipped=baton["skipped"],
-                    hand_counts=hand_counts,
-                )
-                runtime["onDeckPower"] = None
-                parallel_check_powers = rel_powers
-                waiting_hist = (
-                    get_recent_baton_history(runtime, for_power=rel_powers[1], limit=DEFAULT_BATON_RECAP_LIMIT)
-                    if len(rel_powers) > 1
-                    else None
-                )
-                parallel_check_msgs = format_parallel_check_messages(
-                    from_power=from_role,
-                    summary=baton["summary"],
-                    rel_powers=rel_powers,
-                    skipped=baton["skipped"],
-                    active_history=baton.get("recentHistory") or [],
-                    waiting_history=waiting_hist,
-                )
-        # Pipelined multi-slot off-turn `[ON-DECK]` pre-thinking (deduplicated per power)
-        if baton.get("nextPower"):
-            consume_on_deck_prepped(runtime, baton["nextPower"], phase=phase)
-        if baton.get("parallelAutoActivated"):
-            consume_on_deck_prepped(runtime, "Ottoman", phase="action")
-            if on_deck_enabled:
-                on_deck_deliveries = plan_on_deck_dispatches(
-                    runtime,
-                    anchor_power="Ottoman",
-                    active_label="Papacy/Protestant || Ottoman",
-                    phase="action",
-                    human_power=human_power,
-                    panes=panes,
-                    hand_counts=hand_counts,
-                    consecutive_passes=0,
-                    depth=on_deck_depth,
-                    exclude_powers=("Papacy", "Protestant", "Ottoman"),
-                )
-        elif (
-            on_deck_enabled
-            and not baton["phaseEnded"]
-            and not parallel_check_msgs
-            and not baton.get("parallelWaiting")
-            and not baton.get("parallelLane")
-            and baton.get("nextPower")
-            and baton["nextPower"] != human_power
-            and baton["nextPower"] in panes
-        ):
-            on_deck_deliveries = plan_on_deck_dispatches(
-                runtime,
-                anchor_power=baton["nextPower"],
-                active_label=baton["nextPower"],
-                phase=phase,
-                human_power=human_power,
-                panes=panes,
-                hand_counts=hand_counts,
-                consecutive_passes=baton["consecutivePasses"],
-                depth=on_deck_depth,
-            )
+        baton = handoff["baton"]
+        parallel_check_powers = handoff["parallelCheckPowers"]
+        parallel_check_msgs = handoff["parallelCheckMsgs"]
+        on_deck_deliveries = handoff["onDeckDeliveries"]
         if not args.dry_run:
             save_runtime_atomic(path, runtime)
 
@@ -3835,7 +3879,7 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_react.add_argument("--non-papal-home", action="store_true", help="Event is a non-Papal Home Card")
     p_react.add_argument("--include-attacker", action="store_true", help="Include active power in combat card gate")
     p_react.add_argument("--include-halleys", action="store_true", help="Also gate for Halley's Comet")
-    p_react.add_argument("--include-human", action="store_true", help="Force escalation to GM for Human power")
+    p_react.add_argument("--include-human", action="store_true", help="Force pre-action escalation to GM for Human power (move/naval/assault/piracy otherwise run best-effort without pausing to GM)")
     p_react.add_argument("--no-auto-targets", action="store_true", help="Skip map-based interceptor/defender detection")
     p_react.add_argument("--board-only", action="store_true", help="Skip Response/Combat card gate")
     p_react.add_argument("--label", default="", help="Short label for [REACT COMPLETE: <label>]")

@@ -583,6 +583,7 @@ def default_impulse_ledger(power: Optional[str] = None) -> dict:
         "eventReactCleared": None,
         "combatCards": [],
         "navalMovedIds": [],
+        "siegesStarted": [],
         "freeBuildKind": None,
         "freeBuildRemaining": 0,
         "freeBuildCard": None,
@@ -615,6 +616,7 @@ def _normalize_impulse_ledger(raw: Any, fallback_power: Optional[str] = None) ->
         "eventReactCleared": raw.get("eventReactCleared"),
         "combatCards": list(raw.get("combatCards") or []),
         "navalMovedIds": list(raw.get("navalMovedIds") or []),
+        "siegesStarted": list(raw.get("siegesStarted") or []),
         "freeBuildKind": raw.get("freeBuildKind"),
         "freeBuildRemaining": int(raw.get("freeBuildRemaining") or 0),
         "freeBuildCard": raw.get("freeBuildCard"),
@@ -2350,6 +2352,138 @@ def advance_baton(
         "parallelAutoActivated": parallel_auto_activated,
         "parallelCheckPending": parallel_check_pending,
         "parallelCheckCancelled": parallel_check_cancelled,
+    }
+
+
+def plan_baton_handoff(
+    runtime: dict,
+    *,
+    from_power: str,
+    phase: str,
+    passed: bool,
+    human_power: Optional[str],
+    panes: Dict[str, str],
+    hand_counts: Optional[Dict[str, int]],
+    summary: Optional[str] = None,
+    parallel_religion_enabled: bool = True,
+    on_deck_enabled: bool = True,
+    on_deck_depth: int = DEFAULT_ON_DECK_DEPTH,
+    skip_empty: bool = True,
+    now: Optional[float] = None,
+) -> dict:
+    """
+    Shared baton handoff planner used by both `./his next` and `chat_watcher.py` Human `/done`/`/pass`:
+      1. Calls `advance_baton(...)`
+      2. Opens a post-France religious-only `[PARALLEL CHECK]` if eligible
+      3. Consumes & plans `[ON-DECK]` off-turn pre-thinking dispatches.
+    Mutates `runtime` in place (caller saves under `runtime_lock`).
+    """
+    baton = advance_baton(
+        runtime,
+        from_power=from_power,
+        phase=phase,
+        passed=passed,
+        human_power=human_power,
+        hand_counts=hand_counts,
+        skip_empty=skip_empty,
+        summary=summary,
+        now=now,
+    )
+    parallel_check_msgs: Dict[str, str] = {}
+    parallel_check_powers: List[str] = []
+    if (
+        not baton.get("parallelJoined")
+        and not baton.get("parallelWaiting")
+        and not baton.get("parallelLane")
+        and not baton.get("parallelAutoActivated")
+    ):
+        can_par, rel_powers = can_open_parallel_religion_check(
+            phase=phase,
+            from_power=from_power,
+            next_power=baton["nextPower"],
+            phase_ended=baton["phaseEnded"],
+            consecutive_passes=baton["consecutivePasses"],
+            human_power=human_power,
+            panes=panes,
+            hand_counts=hand_counts,
+            enabled=parallel_religion_enabled,
+        )
+        if can_par:
+            consec_before = (
+                baton["consecBeforeReligion"]
+                if baton.get("consecBeforeReligion") is not None
+                else baton["consecutivePasses"]
+            )
+            open_parallel_religion_check(
+                runtime,
+                from_power=from_power,
+                rel_powers=rel_powers,
+                consec_before_fork=consec_before,
+                pre_skipped=baton["skipped"],
+                hand_counts=hand_counts,
+                now=now,
+            )
+            runtime["onDeckPower"] = None
+            parallel_check_powers = rel_powers
+            waiting_hist = (
+                get_recent_baton_history(runtime, for_power=rel_powers[1], limit=DEFAULT_BATON_RECAP_LIMIT)
+                if len(rel_powers) > 1
+                else None
+            )
+            parallel_check_msgs = format_parallel_check_messages(
+                from_power=from_power,
+                summary=baton["summary"],
+                rel_powers=rel_powers,
+                skipped=baton["skipped"],
+                active_history=baton.get("recentHistory") or [],
+                waiting_history=waiting_hist,
+            )
+
+    on_deck_deliveries: List[Tuple[str, str, str]] = []
+    if baton.get("nextPower"):
+        consume_on_deck_prepped(runtime, baton["nextPower"], phase=phase)
+    if baton.get("parallelAutoActivated"):
+        consume_on_deck_prepped(runtime, "Ottoman", phase="action")
+        if on_deck_enabled:
+            on_deck_deliveries = plan_on_deck_dispatches(
+                runtime,
+                anchor_power="Ottoman",
+                active_label="Papacy/Protestant || Ottoman",
+                phase="action",
+                human_power=human_power,
+                panes=panes,
+                hand_counts=hand_counts,
+                consecutive_passes=0,
+                depth=on_deck_depth,
+                exclude_powers=("Papacy", "Protestant", "Ottoman"),
+            )
+    elif (
+        on_deck_enabled
+        and not baton["phaseEnded"]
+        and not parallel_check_msgs
+        and not baton.get("parallelWaiting")
+        and not baton.get("parallelLane")
+        and baton.get("nextPower")
+        and baton["nextPower"] != human_power
+        and baton["nextPower"] in panes
+    ):
+        on_deck_deliveries = plan_on_deck_dispatches(
+            runtime,
+            anchor_power=baton["nextPower"],
+            active_label=baton["nextPower"],
+            phase=phase,
+            human_power=human_power,
+            panes=panes,
+            hand_counts=hand_counts,
+            consecutive_passes=baton["consecutivePasses"],
+            depth=on_deck_depth,
+        )
+
+    return {
+        "baton": baton,
+        "parallelCheckPowers": parallel_check_powers,
+        "parallelCheckMsgs": parallel_check_msgs,
+        "onDeckDeliveries": on_deck_deliveries,
     }
 
 

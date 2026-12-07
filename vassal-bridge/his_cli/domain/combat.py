@@ -26,7 +26,7 @@ from .data import (
     space_has_fortress,
 )
 from .diplomacy import DiplomacyState, formation_command_cap, get_leader_rating
-from .movement import _gather_naval_location, _legal_naval_retreats, trace_loc
+from .movement import _gather_naval_location, _has_med_only_naval, _legal_naval_retreats, legal_land_retreats, trace_loc
 from .validation import make_validation
 
 
@@ -104,21 +104,18 @@ def compute_field_battle(
     att_dice = max(1, att_f["total"] + att_f["bestBattle"] + int(att_mod)) if att_f["total"] > 0 else 0
     def_dice = max(1, def_f["total"] + def_f["bestBattle"] + 1 + int(def_mod)) if def_f["total"] > 0 else 0
 
-    def_retreats: List[str] = []
     primary_def = sorted(def_powers)[0] if def_powers else sp["controller"]
-    for nxt in sp["roads"] + sp["passes"]:
-        if nxt == orig_canon or nxt not in decoded:
-            continue
-        nsp = decoded[nxt]
-        if nsp["unrest"]:
-            continue
-        ctrl_ok = (nsp["controller"] in def_powers) or any(diplo.are_allied(dp, nsp["controller"]) for dp in def_powers)
-        if not ctrl_ok:
-            continue
-        has_att_units = any(u["owner"] in att_powers for u in nsp["landUnits"])
-        if has_att_units:
-            continue
-        def_retreats.append(nxt)
+    def_friendly = set(def_powers)
+    for dp in def_powers:
+        def_friendly.update(diplo.allies_of(dp))
+    def_retreats = legal_land_retreats(
+        decoded,
+        sp_canon,
+        def_friendly,
+        attacker_origin=orig_canon,
+        enemy_powers=att_powers,
+        sl_active=is_schmalkaldic_active(diplo=diplo),
+    )
 
     return {
         "space": sp_canon,
@@ -269,12 +266,8 @@ def compute_naval_battle(
     att_dice = max(1, (2 * att_f["squadrons"]) + att_f["corsairs"] + att_f["bestBattle"] + int(att_mod)) if att_f["total"] > 0 else 0
     def_dice = max(1, (2 * def_f["squadrons"]) + def_f["corsairs"] + def_f["bestBattle"] + def_port_bonus + int(def_mod)) if def_f["total"] > 0 else 0
 
-    att_med_only = any(
-        s["owner"] in ("Genoa", "Venice") for s in att_ships
-    ) or any(norm_key(l["name"]) in ("andrea doria", "doria") for l in att_ldrs)
-    def_med_only = any(
-        s["owner"] in ("Genoa", "Venice") for s in def_ships
-    ) or any(norm_key(l["name"]) in ("andrea doria", "doria") for l in def_ldrs)
+    att_med_only = _has_med_only_naval(att_ships, [l["name"] for l in att_ldrs])
+    def_med_only = _has_med_only_naval(def_ships, [l["name"] for l in def_ldrs])
 
     att_retreats = _legal_naval_retreats(decoded, sea_pieces, map_json, diplo, att_p, loc_name, is_port, has_med_only_unit=att_med_only)
     def_retreats = (
@@ -459,8 +452,12 @@ def compute_piracy_info(
     map_json: dict,
     sea_zone: str,
     target_power: Optional[str] = None,
+    *,
+    decoded: Optional[Dict[str, dict]] = None,
+    sea_pieces: Optional[Dict[str, List[dict]]] = None,
 ) -> dict:
-    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    if decoded is None or sea_pieces is None:
+        decoded, sea_pieces = decode_spaces(live_map, map_json)
     _sp_idx, sea_idx = build_space_lookup(map_json)
     _, sea_name = resolve_space_name(sea_zone, {}, sea_idx)
     if not sea_name:
@@ -557,8 +554,10 @@ def compute_piracy_combat(
     global_props: Optional[dict] = None,
 ) -> dict:
     """Compute Rule 16.4 Ottoman Piracy dice (anti-piracy vs corsair/leader dice + Piracy VP cap)."""
-    pinfo = compute_piracy_info(live_map, map_json, sea_zone, target_power=target_power)
-    _, sea_pieces = decode_spaces(live_map, map_json)
+    decoded, sea_pieces = decode_spaces(live_map, map_json)
+    pinfo = compute_piracy_info(
+        live_map, map_json, sea_zone, target_power=target_power, decoded=decoded, sea_pieces=sea_pieces
+    )
     corsairs = 0
     ott_leaders: List[dict] = []
     for p in sea_pieces.get(pinfo["seaZone"]) or []:

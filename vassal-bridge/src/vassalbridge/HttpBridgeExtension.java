@@ -190,10 +190,6 @@ public final class HttpBridgeExtension extends AbstractBuildable implements Game
     if (pool != null) pool.shutdownNow();
   }
 
-  int getBoundPort() {
-    return boundPort;
-  }
-
   Map<String, Object> reload(String pathOverride) {
     File target = null;
     if (pathOverride != null && !pathOverride.trim().isEmpty()) {

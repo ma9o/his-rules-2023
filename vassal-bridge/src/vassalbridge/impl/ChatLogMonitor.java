@@ -3,7 +3,6 @@ package vassalbridge.impl;
 import VASSAL.build.module.Chatter;
 
 import javax.swing.JTextPane;
-import javax.swing.SwingUtilities;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.text.BadLocationException;
@@ -14,7 +13,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -35,25 +33,11 @@ public final class ChatLogMonitor {
   private DocumentListener attachedListener;
   private volatile boolean closed;
 
-  public ChatLogMonitor() {
-    this(new ConcurrentHashMap<>());
-  }
-
   @SuppressWarnings("unchecked")
   public ChatLogMonitor(Map<String, Object> sharedState) {
     this.entries = (List<Object[]>) sharedState.computeIfAbsent("logEntries", k -> new ArrayList<Object[]>());
     this.nextSeq = (AtomicLong) sharedState.computeIfAbsent("logNextSeq", k -> new AtomicLong(1L));
     this.seeded = (AtomicBoolean) sharedState.computeIfAbsent("logSeeded", k -> new AtomicBoolean(false));
-  }
-
-  public void attach(Chatter chatter) {
-    if (chatter == null || closed) return;
-    Runnable r = () -> attachOnEdt(chatter);
-    if (SwingUtilities.isEventDispatchThread()) {
-      r.run();
-    } else {
-      SwingUtilities.invokeLater(r);
-    }
   }
 
   public void attachOnEdt(Chatter chatter) {
@@ -105,15 +89,6 @@ public final class ChatLogMonitor {
     closed = true;
     synchronized (entries) {
       entries.notifyAll();
-    }
-  }
-
-  public void shutdown() {
-    wakeWaiters();
-    if (SwingUtilities.isEventDispatchThread()) {
-      detachOnEdt();
-    } else {
-      SwingUtilities.invokeLater(this::detachOnEdt);
     }
   }
 

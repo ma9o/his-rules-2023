@@ -82,10 +82,6 @@ public final class BridgeService {
   private boolean impersonatingActor;
   private String realSeatedSideDuringImpersonation;
 
-  public BridgeService(ChatLogMonitor logMonitor, int port) {
-    this(logMonitor, port, new ConcurrentHashMap<>(), null);
-  }
-
   public BridgeService(
       ChatLogMonitor logMonitor,
       int port,
@@ -114,7 +110,6 @@ public final class BridgeService {
     if ("GET".equals(req.method)) {
       switch (path) {
         case "/":
-        case "/api":
         case "/api/health":
           return MiniHttpServer.Response.ok(runOnEdt(this::getHealth));
         case "/api/meta":
@@ -821,10 +816,7 @@ public final class BridgeService {
             id + " (" + PieceSerializer.safeName(piece, true) + "). Available: " + avail);
         }
 
-        KeyStroke ks = matched.getKeyStroke();
-        if (ks == null && matched.getNamedKeyStroke() != null) {
-          ks = matched.getNamedKeyStroke().getKeyStroke();
-        }
+        KeyStroke ks = PieceSerializer.resolveKeyStroke(matched);
         if (ks == null) {
           throw new HttpException(400, "Matched command '" + matched.getName() + "' has no KeyStroke");
         }
@@ -924,8 +916,9 @@ public final class BridgeService {
         }
         VASSAL.build.module.Map oldMap = p.getMap();
         KeyCommand delCmd = PieceSerializer.findMatchingKeyCommand(p, "Delete", null);
-        if (delCmd != null && delCmd.getKeyStroke() != null) {
-          Command c = p.keyEvent(delCmd.getKeyStroke());
+        KeyStroke delKs = PieceSerializer.resolveKeyStroke(delCmd);
+        if (delKs != null) {
+          Command c = p.keyEvent(delKs);
           if (c != null && !c.isNull()) gm.sendAndLog(c);
         } else {
           Command rm = new RemovePiece(p);
@@ -966,16 +959,7 @@ public final class BridgeService {
       }
 
       // Destination: supports toMap / map / toSide / region / x / y / toDeck
-      Map<String, Object> destSpec = new LinkedHashMap<>();
-      if (body.containsKey("toMap")) destSpec.put("map", body.get("toMap"));
-      else if (body.containsKey("toSide")) destSpec.put("map", DestinationResolver.resolveSideName(Json.str(body, "toSide")));
-      else if (body.containsKey("map")) destSpec.put("map", body.get("map"));
-      if (body.containsKey("toDeck")) destSpec.put("deck", body.get("toDeck"));
-      if (body.containsKey("region")) destSpec.put("region", body.get("region"));
-      if (body.containsKey("location")) destSpec.put("location", body.get("location"));
-      if (body.containsKey("zone")) destSpec.put("zone", body.get("zone"));
-      if (body.containsKey("x")) destSpec.put("x", body.get("x"));
-      if (body.containsKey("y")) destSpec.put("y", body.get("y"));
+      Map<String, Object> destSpec = parseDeckDestination(body, true);
 
       if (destSpec.isEmpty()) {
         throw new HttpException(400, "Provide destination ('toMap', 'toSide', 'toDeck', or 'map'+'region')");
@@ -1273,14 +1257,7 @@ public final class BridgeService {
       Set<VASSAL.build.module.Map> dirtyMaps = new LinkedHashSet<>();
       if (deck.getMap() != null) dirtyMaps.add(deck.getMap());
 
-      Map<String, Object> destSpec = new LinkedHashMap<>();
-      if (body.containsKey("toMap")) destSpec.put("map", body.get("toMap"));
-      else if (body.containsKey("toSide")) destSpec.put("map", DestinationResolver.resolveSideName(Json.str(body, "toSide")));
-      else if (body.containsKey("map")) destSpec.put("map", body.get("map"));
-      if (body.containsKey("toDeck")) destSpec.put("deck", body.get("toDeck"));
-      if (body.containsKey("region")) destSpec.put("region", body.get("region"));
-      if (body.containsKey("location")) destSpec.put("location", body.get("location"));
-      if (body.containsKey("zone")) destSpec.put("zone", body.get("zone"));
+      Map<String, Object> destSpec = parseDeckDestination(body, false);
 
       // Pull the card out of the face-down Deck before executing commands or moving to target.
       if (!PieceSerializer.isBlank(commandName)) {
@@ -1305,10 +1282,7 @@ public final class BridgeService {
             "Command '" + commandName + "' not found/enabled on extracted card '" + cardName
             + "' (id=" + piece.getId() + "). Available: " + postCmds);
         }
-        KeyStroke ks = matched.getKeyStroke();
-        if (ks == null && matched.getNamedKeyStroke() != null) {
-          ks = matched.getNamedKeyStroke().getKeyStroke();
-        }
+        KeyStroke ks = PieceSerializer.resolveKeyStroke(matched);
         if (ks == null) {
           throw new HttpException(400, "Matched command '" + matched.getName() + "' has no KeyStroke");
         }
@@ -1611,7 +1585,8 @@ public final class BridgeService {
   private Map<String, Object> handleTurn(Map<String, Object> body) {
     String rawAction = Json.str(body, "action");
     final String action = PieceSerializer.isBlank(rawAction) ? "next" : rawAction;
-    String state = Json.str(body, "state");
+    String rawState = Json.str(body, "state");
+    final String state = PieceSerializer.isBlank(rawState) ? Json.str(body, "value") : rawState;
     String actor = Json.str(body, "actor");
 
     return withActorSide(actor, () -> {
@@ -1626,7 +1601,7 @@ public final class BridgeService {
       } else if ("prev".equals(lower) || "previous".equals(lower)) {
         invokeProtected(tt, "prev");
       } else if ("set".equals(lower)) {
-        if (PieceSerializer.isBlank(state)) throw new HttpException(400, "Provide 'state' when action='set'");
+        if (PieceSerializer.isBlank(state)) throw new HttpException(400, "Provide 'state' (or 'value') when action='set'");
         tt.setState(state);
         Command c = tt.getRestoreCommand();
         if (c != null && !c.isNull()) GameModule.getGameModule().sendAndLog(c);
@@ -1785,13 +1760,13 @@ public final class BridgeService {
     if (roster != null && requestedSide != null) {
       try {
         String oldSide = PlayerRoster.getMySide();
-        Field pf = PlayerRoster.class.getDeclaredField("players");
-        pf.setAccessible(true);
-        List<PlayerRoster.PlayerInfo> players = (List<PlayerRoster.PlayerInfo>) pf.get(roster);
-        String uid = GameModule.getActiveUserId();
-        String uname = GlobalOptions.getInstance().getPlayerId();
-        players.removeIf(pi -> uid != null && uid.equals(pi.playerId));
-        players.add(new PlayerRoster.PlayerInfo(uid, uname, requestedSide));
+        List<PlayerRoster.PlayerInfo> players = getRosterPlayers(roster);
+        if (players != null) {
+          String uid = GameModule.getActiveUserId();
+          String uname = GlobalOptions.getInstance().getPlayerId();
+          players.removeIf(pi -> uid != null && uid.equals(pi.playerId));
+          players.add(new PlayerRoster.PlayerInfo(uid, uname, requestedSide));
+        }
         Method fire = PlayerRoster.class.getDeclaredMethod("fireSideChange", String.class, String.class);
         fire.setAccessible(true);
         fire.invoke(roster, oldSide, requestedSide);
@@ -1948,6 +1923,29 @@ public final class BridgeService {
     return m;
   }
 
+  private static Map<String, Object> parseDeckDestination(Map<String, Object> body, boolean includeCoords) {
+    Map<String, Object> destSpec = new LinkedHashMap<>();
+    if (body.containsKey("toMap")) destSpec.put("map", body.get("toMap"));
+    else if (body.containsKey("toSide")) destSpec.put("map", DestinationResolver.resolveSideName(Json.str(body, "toSide")));
+    else if (body.containsKey("map")) destSpec.put("map", body.get("map"));
+    if (body.containsKey("toDeck")) destSpec.put("deck", body.get("toDeck"));
+    if (body.containsKey("region")) destSpec.put("region", body.get("region"));
+    if (body.containsKey("location")) destSpec.put("location", body.get("location"));
+    if (body.containsKey("zone")) destSpec.put("zone", body.get("zone"));
+    if (includeCoords) {
+      if (body.containsKey("x")) destSpec.put("x", body.get("x"));
+      if (body.containsKey("y")) destSpec.put("y", body.get("y"));
+    }
+    return destSpec;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<PlayerRoster.PlayerInfo> getRosterPlayers(PlayerRoster roster) throws Exception {
+    Field f = PlayerRoster.class.getDeclaredField("players");
+    f.setAccessible(true);
+    return (List<PlayerRoster.PlayerInfo>) f.get(roster);
+  }
+
   // ==================== Actor Side Impersonation (EDT only) ====================
 
   private <T> T withActorSide(String rawActor, Callable<T> action) throws RuntimeException {
@@ -1985,9 +1983,7 @@ public final class BridgeService {
     PlayerRoster.PlayerInfo tempInfo = new PlayerRoster.PlayerInfo(activeUserId, side, side);
 
     try {
-      Field f = PlayerRoster.class.getDeclaredField("players");
-      f.setAccessible(true);
-      players = (List<PlayerRoster.PlayerInfo>) f.get(roster);
+      players = getRosterPlayers(roster);
       if (players != null) {
         for (int i = 0; i < players.size(); i++) {
           PlayerRoster.PlayerInfo pi = players.get(i);

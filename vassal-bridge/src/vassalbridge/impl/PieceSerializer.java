@@ -349,6 +349,15 @@ public final class PieceSerializer {
     return keyMatch;
   }
 
+  public static KeyStroke resolveKeyStroke(KeyCommand kc) {
+    if (kc == null) return null;
+    KeyStroke ks = kc.getKeyStroke();
+    if (ks == null && kc.getNamedKeyStroke() != null) {
+      ks = kc.getNamedKeyStroke().getKeyStroke();
+    }
+    return ks;
+  }
+
   public static List<GamePiece> collectFlatPieces(VASSAL.build.module.Map map, boolean includeDecks) {
     List<GamePiece> out = new ArrayList<>();
     // Use getAllPieces() so GUI visual layer toggles (e.g. "Hide played home cards" or
