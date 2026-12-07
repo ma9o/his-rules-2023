@@ -2,14 +2,12 @@
 
 ## Hard Rules
 - Maintain **one rolling grand strategy file** per power at `<memoryDir>/<Power>/strategy.md`.
-- **Update it carefully at the start of every turn** (after Card Draw, before Diplomacy) once you've seen your new hand, the live board, and your prior `turn-*.md` history.
-- **You may also update `strategy.md` at any moment during a turn** whenever deals lock in, betrayals happen, a major battle/debate shifts the board, or your plan pivots.
+- **Update it at the start of every turn** (after Card Draw, before Diplomacy) once you've seen your new hand, the live board, and your prior `turn-*.md` history.
+- **`strategy.md` is ONLY for continuity across turns — re-evaluate freely every single impulse!** Keep it concise (~30–50 lines), never treat it as a binding impulse script, and scrap or revise any part of it the moment the live board, deals, dice, or rival win clocks shift.
+- **Pivot immediately when the board breaks:** Before *every* impulse, check who can win *this turn* via **Military Auto-Win Keys**, **50 Protestant spaces**, **25+ VP**, or **Turn 4+ Domination**. If a rival is within 1–2 impulses of winning, **override your planned card burn** and use your stopping events, relief battles, or backstabs to halt them.
 
-## Suggested Things to Think Through (Free-Form)
-Organize and format `strategy.md` however best helps you play. Good topics to weigh when revising it:
-- **Path to victory & table race:** How you plan to win across the remaining turns, who is currently threatening to win, and what it takes to stop them.
-- **Multi-turn posture:** Which fronts/engines to invest in, where to hold cheaply, and what changed since your last revision.
-- **Diplomatic direction, betrayal & anti-timidity:** Target allies, frontrunners to contain, and concrete Rule 9.1 leverage to deploy (alliances, loaned squadrons, key/card/mercenary trades, divorce/captive deals, revealed Response/Combat cards) — informed by your `turn-*.md` trust reads (including the Human). **Betrayal is a fundamental part of *Here I Stand*:** avoid passive solo farming or honor-bound inertia, never let informal pledges become sacred shackles that hand an 18–19+ VP leader the game, plan where a timely backstab or realignment wins Keys/stops a leader, and guard against being betrayed yourself.
-- **Current turn plan:** How your current hand (Events, CPs, Responses/Combats, Mandatories) connects to Spring Deployment, priority impulses, and fallback options if Plan A breaks.
-
-Skip raw `./his sitrep` or verbatim card-text dumps — focus on judgment, priorities, and intent.
+## Suggested Things to Focus On (Free-Form)
+- **Win path & red-alert stoppers:** How you win, who is closest to winning *right now* (VP **and** Auto-Win Keys!), and which specific cards or armies in your hand are your emergency brakes (do **not** burn an anti-leader event for routine CP while that threat is still live!).
+- **Bold Diplomacy & binding deals:** Identify concrete Rule 9.1 trades worth proposing or paying for (Keys, cards, loaned fleets, mercs, captives, divorces, 1-turn alliances, coordinated DOWs) instead of settling for passive "stay-in-your-lane" informal handshakes. Treat informal promises pragmatically — never let an honor pledge hand a rival the game.
+- **Aggressive operational intent:** Where you will push for decisive swings — field battles, relief forces (`15.2`), interceptions (`13.2`), naval dominance, or committed-debater ambushes — without freezing your armies in capitals over low-probability deck ghosts.
+- **Flexible hand roles:** Which cards are key Events/Responses/Combats vs CP fuel, plus Spring Deployment & fallback pivots (keep it brief; never dump raw `./his sitrep`, verbatim card text, or exhaustive EV spreadsheets).

@@ -20,11 +20,13 @@ import VASSAL.build.widget.PieceSlot;
 import VASSAL.counters.Deck;
 import VASSAL.counters.Decorator;
 import VASSAL.counters.GamePiece;
+import VASSAL.counters.Stack;
 import vassalbridge.impl.MiniHttpServer.HttpException;
 
 import java.awt.Point;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +36,8 @@ import java.util.Map;
  * piece slots, turn trackers), deck bindings, regions/zones, and placement destinations.
  */
 public final class DestinationResolver {
+
+  private static final double DUPLICATE_SLOT_RADIUS_PX = 50.0;
 
   private DestinationResolver() {}
 
@@ -329,10 +333,15 @@ public final class DestinationResolver {
   static void collectRegionsFromGrid(MapGrid grid, String zoneName, List<RegionInfo> out) {
     if (grid instanceof RegionGrid) {
       RegionGrid rg = (RegionGrid) grid;
+      List<RegionInfo> local = new ArrayList<>();
       for (Region r : rg.getRegionList().values()) {
         Point o = r.getOrigin();
-        out.add(new RegionInfo(r.getName(), zoneName, o.x, o.y));
+        local.add(new RegionInfo(r.getName(), zoneName, o.x, o.y));
       }
+      local.sort(Comparator.comparingInt((RegionInfo r) -> r.y)
+          .thenComparingInt(r -> r.x)
+          .thenComparing(r -> r.name != null ? r.name : ""));
+      out.addAll(local);
     } else if (grid instanceof ZonedGrid) {
       ZonedGrid zg = (ZonedGrid) grid;
       for (Zone z : zg.getZonesList()) {
@@ -360,6 +369,11 @@ public final class DestinationResolver {
   }
 
   static Destination resolveDestination(Map<String, Object> spec, VASSAL.build.module.Map defaultMap) {
+    return resolveDestination(spec, defaultMap, null);
+  }
+
+  static Destination resolveDestination(
+      Map<String, Object> spec, VASSAL.build.module.Map defaultMap, GamePiece movingPiece) {
     String deckName = Json.str(spec, "deck");
     if (!PieceSerializer.isBlank(deckName)) {
       DrawPile dp = findDrawPileRequired(deckName);
@@ -376,6 +390,13 @@ public final class DestinationResolver {
       targetMap = findMapRequired("Map");
     }
 
+    // Explicit (x, y) coordinates always take precedence when provided (even alongside zone/region labels).
+    if (spec.get("x") != null && spec.get("y") != null) {
+      int x = Json.integer(spec, "x", 0);
+      int y = Json.integer(spec, "y", 0);
+      return new Destination(targetMap, new Point(x, y), false, false);
+    }
+
     String zoneName = Json.str(spec, "zone");
     String regionName = Json.str(spec, "region");
     if (PieceSerializer.isBlank(regionName)) regionName = Json.str(spec, "location");
@@ -383,24 +404,48 @@ public final class DestinationResolver {
       String normRegion = PieceSerializer.normalizeKey(regionName);
       List<RegionInfo> regions = null;
       // When both zone and region/location are provided, filter by normalized zone first
-      // so identically named regions in different zones (e.g. Power Cards tracks) disambiguate.
+      // so identically named regions in different zones (e.g. Power Cards tracks, Colonies) disambiguate.
       if (!PieceSerializer.isBlank(zoneName)) {
         String normZone = PieceSerializer.normalizeKey(zoneName);
         regions = collectRegions(targetMap);
-        RegionInfo normZoneMatch = null;
+        List<RegionInfo> exactZoneMatches = new ArrayList<>();
+        List<RegionInfo> normZoneMatches = new ArrayList<>();
         for (RegionInfo ri : regions) {
           if (ri.zone != null && PieceSerializer.normalizeKey(ri.zone).equals(normZone)) {
             if (regionName.equals(ri.name)) {
-              return new Destination(targetMap, new Point(ri.x, ri.y), false, false);
-            }
-            if (normZoneMatch == null && PieceSerializer.normalizeKey(ri.name).equals(normRegion)) {
-              normZoneMatch = ri;
+              exactZoneMatches.add(ri);
+            } else if (PieceSerializer.normalizeKey(ri.name).equals(normRegion)) {
+              normZoneMatches.add(ri);
             }
           }
         }
-        if (normZoneMatch != null) {
-          return new Destination(targetMap, new Point(normZoneMatch.x, normZoneMatch.y), false, false);
+        List<RegionInfo> zoneCandidates = !exactZoneMatches.isEmpty() ? exactZoneMatches : normZoneMatches;
+        if (!zoneCandidates.isEmpty()) {
+          RegionInfo chosen = pickOpenRegionSlot(targetMap, zoneCandidates, movingPiece);
+          return new Destination(targetMap, new Point(chosen.x, chosen.y), false, false);
         }
+      }
+      // Collect all matching regions across targetMap so multi-box slots inside a single zone
+      // (e.g. Map/Colonies England/France) pick the first open square top-to-bottom.
+      if (regions == null) {
+        regions = collectRegions(targetMap);
+      }
+      List<RegionInfo> exactMatches = new ArrayList<>();
+      List<RegionInfo> normMatches = new ArrayList<>();
+      for (RegionInfo ri : regions) {
+        if (regionName.equals(ri.name)) {
+          exactMatches.add(ri);
+        } else if (PieceSerializer.normalizeKey(ri.name).equals(normRegion)) {
+          normMatches.add(ri);
+        }
+      }
+      if (exactMatches.size() > 1 && sameNonBlankZone(exactMatches)) {
+        RegionInfo chosen = pickOpenRegionSlot(targetMap, exactMatches, movingPiece);
+        return new Destination(targetMap, new Point(chosen.x, chosen.y), false, false);
+      }
+      if (exactMatches.size() == 1) {
+        RegionInfo chosen = exactMatches.get(0);
+        return new Destination(targetMap, new Point(chosen.x, chosen.y), false, false);
       }
       // Exact VASSAL Region lookup
       Region exact = targetMap.findRegion(regionName);
@@ -408,13 +453,13 @@ public final class DestinationResolver {
         return new Destination(targetMap, new Point(exact.getOrigin()), false, false);
       }
       // Normalized (case + diacritic insensitive) lookup
-      if (regions == null) {
-        regions = collectRegions(targetMap);
+      if (normMatches.size() > 1 && sameNonBlankZone(normMatches)) {
+        RegionInfo chosen = pickOpenRegionSlot(targetMap, normMatches, movingPiece);
+        return new Destination(targetMap, new Point(chosen.x, chosen.y), false, false);
       }
-      for (RegionInfo ri : regions) {
-        if (PieceSerializer.normalizeKey(ri.name).equals(normRegion)) {
-          return new Destination(targetMap, new Point(ri.x, ri.y), false, false);
-        }
+      if (!normMatches.isEmpty()) {
+        RegionInfo chosen = normMatches.get(0);
+        return new Destination(targetMap, new Point(chosen.x, chosen.y), false, false);
       }
       // Fall back to Zone match on the same map (e.g., sea zones — do NOT snap to land!)
       for (ZoneInfo zi : collectZones(targetMap)) {
@@ -436,12 +481,6 @@ public final class DestinationResolver {
       throw new HttpException(404, "No zone matching '" + zoneName + "' on map '" + targetMap.getMapName() + "'");
     }
 
-    if (spec.containsKey("x") && spec.containsKey("y")) {
-      int x = Json.integer(spec, "x", 0);
-      int y = Json.integer(spec, "y", 0);
-      return new Destination(targetMap, new Point(x, y), false, false);
-    }
-
     if (targetMap instanceof PlayerHand) {
       // PlayerHand spreads pieces horizontally automatically
       return new Destination(targetMap, new Point(200, 300), false, true);
@@ -449,5 +488,87 @@ public final class DestinationResolver {
 
     throw new HttpException(400,
         "Destination must specify 'region'/'location', 'zone', 'deck', 'x'+'y', or a PlayerHand 'map'");
+  }
+
+  private static boolean sameNonBlankZone(List<RegionInfo> matches) {
+    if (matches.isEmpty()) return false;
+    String first = matches.get(0).zone;
+    if (PieceSerializer.isBlank(first)) return false;
+    String normFirst = PieceSerializer.normalizeKey(first);
+    for (int i = 1; i < matches.size(); i++) {
+      String z = matches.get(i).zone;
+      if (PieceSerializer.isBlank(z) || !PieceSerializer.normalizeKey(z).equals(normFirst)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * When multiple regions in the same zone share a name (e.g. Map/Colonies boxes for
+   * England/France/Hapsburg), pick the least-occupied box in deterministic top-to-bottom
+   * (y, x) order, ignoring {@code movingPiece} itself.
+   */
+  private static RegionInfo pickOpenRegionSlot(
+      VASSAL.build.module.Map targetMap,
+      List<RegionInfo> candidates,
+      GamePiece movingPiece) {
+    if (candidates.size() == 1) {
+      return candidates.get(0);
+    }
+    List<RegionInfo> sorted = new ArrayList<>(candidates);
+    sorted.sort(Comparator.comparingInt((RegionInfo r) -> r.y).thenComparingInt(r -> r.x));
+
+    GamePiece movingOut = movingPiece != null ? Decorator.getOutermost(movingPiece) : null;
+    String movingId = movingOut != null ? movingOut.getId() : null;
+    int[] counts = new int[sorted.size()];
+
+    for (GamePiece top : targetMap.getAllPieces()) {
+      if (top instanceof Deck) continue;
+      if (top instanceof Stack) {
+        Stack s = (Stack) top;
+        Point pos = s.getPosition();
+        for (int i = 0; i < s.getPieceCount(); i++) {
+          recordSlotOccupancy(Decorator.getOutermost(s.getPieceAt(i)), pos, movingOut, movingId, sorted, counts);
+        }
+      } else {
+        GamePiece out = Decorator.getOutermost(top);
+        recordSlotOccupancy(out, out.getPosition(), movingOut, movingId, sorted, counts);
+      }
+    }
+
+    int bestIdx = 0;
+    for (int i = 1; i < sorted.size(); i++) {
+      if (counts[i] < counts[bestIdx]) {
+        bestIdx = i;
+      }
+    }
+    return sorted.get(bestIdx);
+  }
+
+  private static void recordSlotOccupancy(
+      GamePiece piece,
+      Point pos,
+      GamePiece movingOut,
+      String movingId,
+      List<RegionInfo> slots,
+      int[] counts) {
+    if (piece == null || pos == null) return;
+    if (piece == movingOut || (movingId != null && movingId.equals(piece.getId()))) return;
+    if (PieceSerializer.isBlank(PieceSerializer.safeName(piece, false))) return;
+
+    int bestIdx = -1;
+    double bestDist = DUPLICATE_SLOT_RADIUS_PX;
+    for (int i = 0; i < slots.size(); i++) {
+      RegionInfo ri = slots.get(i);
+      double d = Math.hypot(pos.x - ri.x, pos.y - ri.y);
+      if (d <= bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      counts[bestIdx] += 1;
+    }
   }
 }

@@ -75,7 +75,6 @@ BUSY_PANE_MARKERS: Tuple[str, ...] = (
     "thinking...",
     "running…",
     "running...",
-    "thought for ",
 )
 BRAILLE_SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]")
 

@@ -17,6 +17,7 @@ from his_cli.domain import (
     POWERS,
     DiplomacyState,
     analyze_refo_space,
+    build_sitrep_snapshot,
     card_meta_index,
     check_winter_violations,
     compute_all_forces,
@@ -24,11 +25,14 @@ from his_cli.domain import (
     compute_new_world_plan,
     compute_piracy_info,
     compute_power_forces,
+    compute_public_card_intel,
     compute_reach,
     compute_sitrep_alerts,
     compute_spring_targets,
     compute_vp_audit,
+    compute_win_clock_and_threats,
     decode_spaces,
+    diff_sitrep_snapshots,
     evaluate_refo_debater_bonus,
     exact_refo_win_prob,
     extract_active_debaters,
@@ -56,6 +60,7 @@ from his_cli.infra import (
     DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
     clear_seen_card_ids,
+    clear_sitrep_snapshot,
     cursor_path_for,
     default_impulse_ledger,
     format_baton_recap,
@@ -65,6 +70,7 @@ from his_cli.infra import (
     http_post_json,
     load_runtime,
     load_seen_card_ids,
+    load_sitrep_snapshot,
     norm_key,
     normalize_power,
     normalize_role,
@@ -73,6 +79,7 @@ from his_cli.infra import (
     roll_vassal_dice,
     save_impulse_ledger,
     save_seen_card_ids,
+    save_sitrep_snapshot,
     split_csv_args,
     update_impulse_runtime,
 )
@@ -605,20 +612,62 @@ def cmd_hand(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
+def _print_win_clock_lines(win_clock: dict) -> None:
+    clocks = win_clock.get("clocks") or []
+    threats = win_clock.get("keyThreats") or []
+    targets = win_clock.get("targetsInReach") or []
+    if clocks:
+        print("Win-Clock: " + " | ".join(clocks))
+    if threats:
+        print("Threats:   " + " | ".join(t["text"] for t in threats))
+    if targets:
+        print("In Reach:  " + " | ".join(t["text"] for t in targets))
+
+
+def _print_card_intel_lines(intel: dict) -> None:
+    print(
+        f"\n=== Card & Deck Intel (Turn {intel['turn']} — Rule 6.2: ALL non-removed discards reshuffle each turn) ==="
+    )
+    print(
+        f"  Live Pool:  {intel['drawDeckCount']} in Cards deck | {intel['rivalMainCards']} main-deck card(s) in rivals' hands "
+        f"| P(unseen live card held by rival) ≈ {intel['probRivalHeldPct']}%"
+    )
+    spent = intel.get("spentNotable") or []
+    if spent:
+        print(f"  Spent T{intel['turn']} (Discard={intel['discardCount']}): {', '.join(spent)}")
+    else:
+        print(f"  Discard:    {intel['discardCount']} card(s) | Removed forever: {intel['removedCount']} card(s)")
+    if spent and intel.get("removedCount"):
+        print(f"  Removed:    {intel['removedCount']} card(s) permanently out of play")
+    unseen_r = intel.get("unseenResponses") or []
+    unseen_c = intel.get("unseenCombats") or []
+    unseen_m = intel.get("unseenMandatories") or []
+    if unseen_r:
+        print(f"  Unseen Responses ({len(unseen_r)}): {', '.join(unseen_r)}")
+    if unseen_c:
+        print(f"  Unseen Combats ({len(unseen_c)}):   {', '.join(unseen_c)}")
+    if unseen_m:
+        print(f"  Unseen Mandatories ({len(unseen_m)}): {', '.join(unseen_m)}")
+
+
 def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
     """
     One-call impulse startup digest:
       1. Compact status (VP, hands, keys, rulers, tracks, flags, decks, wars/allies, session)
-      2. Actionable Alerts (pass legality, Mandatory/Home cards, sieges, unrest, uncommitted debaters, CP)
+      2. Actionable Alerts + Live Win-Clock & Tactical Strike Radar
       3. Recent VASSAL log delta since this viewer's last check (advances per-viewer cursor)
-      4. Own private hand (if viewer is a Major Power)
-      5. Own on-map armies, leaders, fleets, sieges, unrest, and force-pool summary (omitted in `--compact`)
+      4. Own private hand + Fog-of-war-safe Public Card & Deck Probability Intel
+      5. Own & rival forces + per-power board screenshot (`saves/board-<power>.png`)
+      - `--delta`: fast baton-arrival diff against the last saved sitrep snapshot (no full dump/PNG)
     """
     compact = bool(getattr(args, "compact", False))
+    delta_mode = bool(getattr(args, "delta", False))
+    no_screenshot = bool(getattr(args, "no_screenshot", False))
     turn_start = bool(getattr(args, "turn_start", False))
     target_power = normalize_role(args.power) if args.power else (ctx.viewer if ctx.viewer in MAJOR_POWERS else None)
+    snap_role = target_power or ctx.viewer or "gm"
     need_rel = (target_power in ("Papacy", "Protestant")) or turn_start
-    maps_arg = "Map,Power Cards" + (",Religion" if need_rel else "") + ("" if compact else ",Land/Naval Units")
+    maps_arg = "Map,Power Cards" + (",Religion" if need_rel else "") + ("" if (compact or delta_mode) else ",Land/Naval Units")
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": maps_arg})
 
     eff_log_limit = min(args.log_limit, 12) if compact else args.log_limit
@@ -645,7 +694,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
         except Exception:
             rt = None
 
-    # Compute map decode, diplomacy, forces, and alerts ONCE before branching on ctx.as_json
+    # Compute map decode, diplomacy, forces, alerts, win-clock, and card intel ONCE before branching
     map_json = load_map_json()
     maps = state.get("maps") or {}
     live_map = maps.get("Map") or {}
@@ -657,7 +706,6 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
     diplo = DiplomacyState.from_map(live_map)
     rulers = extract_rulers(pc_map)
     foreign_wars = extract_foreign_wars(live_map, pc_map)
-    all_forces = compute_all_forces(decoded, sea_pieces, diplo) if not compact else None
 
     forces: Optional[dict] = None
     alerts: List[str] = []
@@ -672,30 +720,106 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map, foreign_wars=foreign_wars
         )
 
+    win_clock = compute_win_clock_and_threats(
+        state, decoded, sea_pieces, diplo, map_json, target_power=target_power
+    )
+    card_intel = compute_public_card_intel(
+        state,
+        target_power=target_power,
+        own_hand_pieces=hand_pieces if hand_accessible else None,
+    )
+    curr_snap = build_sitrep_snapshot(
+        state,
+        decoded,
+        sea_pieces,
+        diplo,
+        foreign_wars,
+        latest_seq=latest_seq,
+        target_power=target_power,
+        own_hand_pieces=hand_pieces if hand_accessible else None,
+    )
+
+    # Fast `--delta` path (typically invoked on baton arrival after `[ON-DECK]` prep)
+    if delta_mode:
+        prev_snap = load_sitrep_snapshot(snap_role, ctx.session_path)
+        if prev_snap is not None and prev_snap.get("turn") == curr_snap.get("turn"):
+            diff = diff_sitrep_snapshots(prev_snap, curr_snap)
+            if should_advance:
+                save_sitrep_snapshot(snap_role, ctx.session_path, curr_snap)
+            if ctx.as_json:
+                print(json.dumps({
+                    "delta": diff,
+                    "winClock": win_clock,
+                    "alerts": alerts,
+                    "logSince": since,
+                    "latestSeq": latest_seq,
+                    "logEntries": shown_entries,
+                }, indent=2))
+                return 0
+            print(
+                f"=== HIS Delta Sitrep (Turn {curr_snap['turn']} | "
+                f"#{diff.get('fromSeq', '?')} -> #{latest_seq} | {target_power or ctx.viewer}) ==="
+            )
+            if alerts:
+                print("Alerts:    " + " | ".join(alerts))
+            _print_win_clock_lines(win_clock)
+            print("\n=== Changes Since Your Last Sitrep ===")
+            if not diff["hasChanges"]:
+                print("  (no board changes since your last sitrep — prepared plan still valid!)")
+            else:
+                if diff["vpChanges"]:
+                    print("  VPs:       " + " | ".join(diff["vpChanges"]))
+                if diff["keyChanges"]:
+                    print("  Keys:      " + " | ".join(diff["keyChanges"]))
+                if diff["protSpacesDelta"]:
+                    print(f"  Religion:  ProtSpaces {diff['protSpacesNow']} ({diff['protSpacesDelta']:+d})")
+                if diff["handChanges"]:
+                    print("  Hands:     " + " | ".join(diff["handChanges"]))
+                if diff["diploChanges"]:
+                    print("  Diplomacy: " + ", ".join(diff["diploChanges"]))
+                if diff["foreignWarChanges"]:
+                    print("  ForeignW:  " + " | ".join(diff["foreignWarChanges"]))
+                if diff["ownHandAdded"] or diff["ownHandRemoved"]:
+                    h_bits = [f"+{x}" for x in diff["ownHandAdded"]] + [f"-{x}" for x in diff["ownHandRemoved"]]
+                    print("  Own Hand:  " + ", ".join(h_bits))
+                for ln in diff["changedSpaces"]:
+                    print(f"  Map:       {ln}")
+                for ln in diff["changedSeas"]:
+                    print(f"  Sea:       {ln}")
+            print(f"\n=== Recent Log (#{since + 1}..#{latest_seq}, {len(shown_entries)} line(s)) ===")
+            if not shown_entries:
+                print("  (no new entries since last check)")
+            else:
+                for e in shown_entries:
+                    print(f"  #{e.get('seq')}: {e.get('text', '')}")
+            return 0
+        # No matching prior snapshot -> fall back cleanly to full sitrep (fetch pool if needed)
+        if not pool_map:
+            try:
+                pool_map = http_get_json(ctx.base_url, "/api/map", {"name": "Land/Naval Units", "viewer": ctx.viewer})
+                if target_power and target_power in MAJOR_POWERS:
+                    forces = compute_power_forces(decoded, sea_pieces, target_power, diplo, pool_map.get("pieces") or [])
+            except Exception:
+                pass
+
+    all_forces = compute_all_forces(decoded, sea_pieces, diplo) if not compact else None
+
     turn_start_bundle: Optional[dict] = None
     if turn_start:
         audit = compute_vp_audit(state, map_json)
         active_debaters = extract_active_debaters(maps, include_offboard=False, include_excomm_luther=True)
-        by_num, by_title = card_meta_index()
-        disc_names: List[str] = []
-        rem_names: List[str] = []
-        for deck_n, out_l in (("Discard Pile", disc_names), ("Removed From Game", rem_names)):
-            try:
-                dk = http_get_json(ctx.base_url, "/api/map", {"name": "Map", "viewer": ctx.viewer, "deck": deck_n})
-                for pc in dk.get("pieces") or []:
-                    ci = extract_hand_card_info(pc, by_num, by_title)
-                    out_l.append(f"#{ci['number'] or '?'} {ci['title']}")
-            except Exception:
-                pass
         nw = compute_new_world_plan(state)
         turn_start_bundle = {
             "turn": audit["turn"],
             "vpAudit": audit,
             "debaters": active_debaters,
-            "discards": disc_names,
-            "removed": rem_names,
+            "discards": card_intel["discardTitles"],
+            "removed": card_intel["removedTitles"],
             "newWorld": nw,
         }
+
+    if should_advance and not compact:
+        save_sitrep_snapshot(snap_role, ctx.session_path, curr_snap)
 
     recent_impulses = (
         get_recent_baton_history(rt, for_power=target_power, limit=DEFAULT_BATON_RECAP_LIMIT)
@@ -713,6 +837,8 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             "logEntries": shown_entries,
             "recentImpulses": recent_impulses,
             "foreignWars": foreign_wars,
+            "winClock": win_clock,
+            "cardIntel": card_intel,
         }
         if all_forces is not None:
             out["allForces"] = all_forces
@@ -737,6 +863,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if alerts:
         print("Alerts:    " + " | ".join(alerts))
+    _print_win_clock_lines(win_clock)
 
     if not compact and recent_impulses:
         cur_phase = rt.get("phase") if isinstance(rt, dict) else None
@@ -822,6 +949,9 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             for ln in other_lines:
                 print(ln)
 
+    if not compact:
+        _print_card_intel_lines(card_intel)
+
     if turn_start_bundle is not None:
         audit = turn_start_bundle["vpAudit"]
         ranked = sorted(MAJOR_POWERS, key=lambda p: (-audit["breakdown"][p]["computed"], p))
@@ -848,6 +978,25 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
         clm_d = ", ".join(f"{k}={v}" for k, v in nw["claimedDiscoveries"].items()) or "none"
         clm_c = ", ".join(f"{k}={v}" for k, v in nw["claimedConquests"].items()) or "none"
         print(f"  New World:   underway exp=[{exp_s}] conq=[{conq_s}] | claimed disc=[{clm_d}] conq=[{clm_c}]")
+
+    if not compact and not no_screenshot:
+        try:
+            saves_dir = os.path.join(repo_root(), "saves")
+            os.makedirs(saves_dir, exist_ok=True)
+            shot_name = f"board-{target_power.lower()}.png" if (target_power and target_power in MAJOR_POWERS) else "board-latest.png"
+            shot_path = os.path.join(saves_dir, shot_name)
+            shot = http_get_json(
+                ctx.base_url,
+                "/api/screenshot",
+                {"map": "Map", "viewer": ctx.viewer, "maxSize": 1600, "saveTo": shot_path},
+            )
+            if shot.get("path"):
+                print(
+                    f"\n=== Board Screenshot (MANDATORY — inspect this image before choosing actions!) ===\n"
+                    f"  {shot.get('path')} ({shot.get('width')}x{shot.get('height')})"
+                )
+        except Exception:
+            pass
 
     return 0
 
@@ -2512,6 +2661,8 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_sit.add_argument("--full-hand", action="store_true", help="Expand verbatim card text even for previously seen cards")
     p_sit.add_argument("--ids", action="store_true", help="Include internal VASSAL piece IDs & right-click command menus in hand output")
     p_sit.add_argument("--compact", action="store_true", help="Compact mode for fast reaction wakeups (brief hand, <=12 log lines without advancing cursor, omits forces)")
+    p_sit.add_argument("--delta", action="store_true", help="Fast baton-arrival diff against your last saved sitrep snapshot (skips unchanged forces and map PNG)")
+    p_sit.add_argument("--no-screenshot", action="store_true", help="Skip saving a fresh board PNG screenshot")
     p_sit.add_argument("--turn-start", action="store_true", help="Also append VP audit, active debaters, discards/removed cards, and New World summary in 1 call")
     p_sit.add_argument("--no-advance", action="store_true", help="Do not advance per-viewer log cursor")
     p_sit.set_defaults(func=cmd_sitrep)

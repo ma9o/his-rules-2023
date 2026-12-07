@@ -31,7 +31,7 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 
 | Command | Purpose & Flags |
 | :--- | :--- |
-| `./his sitrep` | **1-call impulse startup:** status + Alerts (incl. `Watch tip:` for *Foul Weather*/*Gout*) + log delta + own hand + own/rival forces & pool.<br>`[--power P] [--log-limit 200] [--brief-hand] [--full-hand] [--ids] [--compact] [--turn-start] [--no-advance]`<br>For Power AIs, omits piece IDs/command menus and deduplicates previously seen card texts across impulses (`--full-hand` / `--ids` expand; `--turn-start` & `reset` clear cache).<br>`--compact`: reaction-wakeup mode (brief hand, `<=12` log lines, no cursor advance, omits forces).<br>`--turn-start`: appends `vp-audit`, debaters, discards/removed cards, and New World summary. |
+| `./his sitrep` | **1-call impulse startup:** status + Alerts + **Win-Clock & Strike Radar** + log delta + own hand + **Card & Deck Intel** (Rule 6.2 reshuffle + live rival-held probability) + own/rival forces & per-power screenshot (`saves/board-<power>.png`).<br>`[--power P] [--log-limit 200] [--brief-hand] [--full-hand] [--ids] [--delta] [--no-screenshot] [--compact] [--turn-start] [--no-advance]`<br>`--delta`: fast baton-arrival diff against your last saved sitrep snapshot (prints only changed VPs/Keys/Hands/Map spaces/Seas + log delta, skips redundant forces & PNG — ideal after `[ON-DECK]` pre-thinking!).<br>`--compact`: reaction-wakeup mode (brief hand, `<=12` log lines, no cursor advance, omits forces & PNG).<br>`--turn-start`: appends `vp-audit`, debaters, discards/removed cards, and New World summary. |
 | `./his forces` | Compact map overview of all armies, leaders (`[B/C]`), sieges, and port/sea fleets.<br>`[--power\|--side P \| --all]` |
 | `./his hand` | Formatted private hand (card `#`, CP, category, verbatim text; piece IDs & commands hidden by default for Power AIs unless `--ids`).<br>`[--side P] [--brief] [--ids]` |
 | `./his status` | Turn, VPs, hand counts, Keys, Rulers, Tracks, Flags, Decks, Wars/Allies, Session state. |
@@ -192,7 +192,8 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 - **The New World (Rule 20):**
   ```bash
   ./his new-world [--launch explore|colonize|conquer] [--power P] [--cabot] [--smallpox] [--mercator] [--charted] [--uncharted] [--free] [--override "<reason>"] [--force] [--dry-run]
-  ./his new-world [--draw] [--roll] [--riches --apply] [--circumnavigate Power=Name] [--explorer P=Name] [--conquistador P=Name] [--mercator] [--mod N]
+  ./his new-world [--marker galleons|plantations|potosi|governor|uprising|raider] [--power P] [--remove] [--dry-run]
+  ./his new-world [--settle] [--draw] [--roll] [--riches --apply] [--circumnavigate Power=Name] [--explorer P=Name] [--conquistador P=Name] [--mercator] [--mod N] [--dry-run]
   ```
 
 ### Political Control, Leaders, Diplomacy & Tracks
@@ -243,9 +244,10 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 ### Peer-to-Peer Reaction Gates (`./his react`)
 
 ```bash
-./his react --trigger <trigger> [--origin S] [--dest S] [--route S1,S2,...] [--to P] [--combat-sides P] [--leader] [--mandatory] [--non-papal-home] [--include-attacker] [--include-halleys] [--include-human] [--no-auto-targets] [--board-only] [--label "..."] [--announce "..."] [--interrupt-on-action] [--timeout 600] [--enter-delay S] [--dry-run] [note | status | cancel | flush]
+./his react --trigger <trigger> [--origin S] [--dest S] [--route S1,S2,...] [--to P] [--combat-sides P] [--leader] [--mandatory] [--non-papal-home] [--include-attacker] [--include-halleys] [--include-human] [--no-auto-targets] [--board-only] [--label "..."] [--announce "..."] [--interrupt-on-action] [--wait | --no-wait] [--wait-timeout 90] [--timeout 600] [--enter-delay S] [--dry-run] [note | status | cancel | flush]
 ```
 - **Triggers:** `move`, `charles_transfer`, `piracy`, `naval_move`, `naval_transport`, `naval_intercept`, `naval_avoid`, `naval_combat`, `naval_combat_post`, `assault`, `assault_post`, `field_battle_step1`, `field_battle_combat`, `field_battle_post`, `event`, `papal_bull_cranmer`, `debate_german`, `halleys_comet`.
+- **Synchronous blocking mode (`--wait`):** Blocks in-turn until rivals respond via `./his respond` (also available on inline `--react` verbs `march`/`transport`/`sail`/`assault`/`piracy`/`play`, or enabled session-wide via `./his on-deck sync-react on`). Auto-executes inline verbs on `[ALL CLEAR]`, returns `[INTERRUPTED]` in the same chain of thought on rival action, and falls back cleanly to async tmux wakeup after `--wait-timeout` (default `90s`) or on Human escalation.
 - **Auto-leader detection:** On `move` and `assault`, automatically sets `hasLeader=true` for *Gout* if the moving/assaulting power has an army leader in the origin/assault space.
 - **Impulse opt-out:** For routine non-combat triggers (`move`, `charles_transfer`, `piracy`, `naval_move`, `naval_transport`), an AI passing for the rest of the active power's impulse may reply `./his send --to <ActivePower> "[PASS IMPULSE]"`.
 - **`--announce "..."`:** Posts silent `[ACT]` narration to VASSAL chat for the Human without waking idle AIs.
@@ -274,13 +276,17 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 ./his watch --clear [--card "Foul Weather"]
 ```
 
-### Baton Passing, Direct Messaging & Diplomacy Done
+### Baton Passing, Off-Turn Prep, Verified Card Reveals & Direct Messaging
 
 ```bash
 ./his next [--phase action|spring|dow] [--passed] [--override "<reason>"] [--force] [--enter-delay S] [--dry-run] "<1-line summary>"
+./his reveal "<card>" --to <Power[,Power]> [optional private note]
 ./his send --to <Role[,Role]|all> [--stdin] [--enter-delay S] [--dry-run] "<message>"
 ./his diplomacy done
 ```
+- **`./his reveal`:** Rule 9.1 bridge-verified private card reveal — confirms you hold `<card>` in VASSAL and sends `[VERIFIED CARD REVEAL]` to `--to <Power>` (also auto-reopens recipient's `diplomacyDone` during Diplomacy, just like incoming `[SECRET DIPLO]` counter-offers).
+- **Pipelined off-turn `[ON-DECK]` reasoning (default ON, `depth=2`):** `./his next`, GM phase cues, Human `/done`, and parallel-religion launches wake the next 1–2 upcoming AI powers read-only (`onDeckPrepped` prevents duplicate pings!) so they run `./his sitrep`, inspect `saves/board-<power>.png`, and prepare Plan A + Contingency B while waiting. When their baton arrives, they run `./his sitrep --delta` and commit immediately.
+- **Persistent Chronicle (`<memoryDir>/chronicle.jsonl`):** Automatically logs secret diplomacy, card reveals, baton handoffs, on-deck dispatches, reaction outcomes, and `--override` audits for GM/Observer analysis (strictly off-limits to Power AIs).
 - `./his next` defaults `--phase` to the active runtime phase, enforces Rule 11 illegal-pass & card-play rules (`--override` / `--force`), clears the impulse ledger and `[PASS IMPULSE]` opt-outs, auto-skips 0-card AI powers, detects 6 consecutive passes, updates `activePower`, and passes `@<NextPower>` (and sends a read-only `[ON-DECK]` prep ping to the following AI if session `--on-deck` is enabled).
 - **Post-France parallel religious track (`Papacy` → `Protestant` || `Ottoman`):** Enabled by default (`--no-parallel-religion` on `init`/`bootstrap` opts out). In Action Phase, once France finishes (and `Ottoman` has cards with `consecutivePasses <= 3`, with AI Papacy/Protestant), `./his next` (and Human-France `/done`) simultaneously cues Papacy (`[PARALLEL CHECK + YOUR IMPULSE]`, executing right away) and pings Protestant (`[PARALLEL CHECK]`). Once active religious power(s) confirm `./his respond religious` (strictly religious actions or Pass, no military/naval moves or events affecting Ottoman), **Ottoman** wakes immediately via `[PARALLEL IMPULSE]` with its own isolated impulse ledger, `impulsePassers`, and watchdog lane. Whichever lane finishes first waits cleanly at the join barrier until both complete, then `batonHistory` and `consecutivePasses` reconcile in exact canonical Impulse Order (`Papacy` → `Protestant` → `Ottoman`) before advancing to the next power. If either replies `./his respond sequential` (or Papacy finishes without confirming), the check fails closed to normal sequential play.
 - **Rolling 5-impulse baton recap:** Every `./his next`, Human `/done` / `/pass` (auto-summarizing VASSAL log lines when bare `/done` is used), and GM turn-cue handoff appends to `runtime["batonHistory"]` (kept across `dow` → `spring` → `action` within a turn, cleared at turn boundaries / Diplomacy / Winter / checkpoint `load`). Each waking power automatically receives the chronological summary of up to the **5 preceding impulses** since its last awake turn (delivered cleanly via `chat_watcher.py`, GM handoffs, and `./his sitrep` / `./his session`, without duplicating summaries in VASSAL Chatter).
@@ -291,8 +297,9 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 
 | Command | Usage & Behavior |
 | :--- | :--- |
-| `./his bootstrap` | `./his bootstrap --window <win> --harness <claude\|codex\|agy\|Power=harness,...> [--gm-pane P] [--human P] [--human-name N] [--saves-dir saves] [--memory-dir .his-memories] [--agy-cmd ...] [--codex-cmd ...] [--claude-cmd ...] [--boot-wait 25] [--on-deck] [--no-parallel-religion] [--with-strategy] [--poll-ready] [--no-brief] [--note "..."] [--enter-delay S] [--dry-run]` |
-| `./his init` | `./his init --pane ROLE=TARGET ... [--human P] [--human-name N] [--saves-dir saves] [--memory-dir ...] [--on-deck] [--no-parallel-religion] [--no-verify] [--no-tag]` |
+| `./his bootstrap` | `./his bootstrap --window <win> --harness <claude\|codex\|agy\|Power=harness,...> [--gm-pane P] [--human P] [--human-name N] [--saves-dir saves] [--memory-dir .his-memories] [--agy-cmd ...] [--codex-cmd ...] [--claude-cmd ...] [--boot-wait 25] [--no-on-deck] [--on-deck-depth 2] [--sync-react] [--no-parallel-religion] [--with-strategy] [--poll-ready] [--no-brief] [--note "..."] [--enter-delay S] [--dry-run]` |
+| `./his init` | `./his init --pane ROLE=TARGET ... [--human P] [--human-name N] [--saves-dir saves] [--memory-dir ...] [--no-on-deck] [--on-deck-depth 2] [--sync-react] [--no-parallel-religion] [--no-verify] [--no-tag]` |
+| `./his on-deck` | `./his on-deck [status\|on\|off\|depth <1..3>\|sync-react on\|off\|clear]` *(live session toggle for pipelined off-turn pre-thinking & sync reactions)* |
 | `./his tag` | Re-apply color-coded tmux pane badges and refresh `paneIds`/harnesses. |
 | `./his diplomacy` | `./his diplomacy open [--minutes 10 \| --seconds N]` / `./his diplomacy close [--no-checkpoint]` |
 | `./his poll` | `./his poll --to <Powers\|all> [--label "..."] [--interrupt-on-action] [--timeout 600] [--stdin] [--enter-delay S] [--dry-run] ("..." \| status \| cancel \| flush)` |

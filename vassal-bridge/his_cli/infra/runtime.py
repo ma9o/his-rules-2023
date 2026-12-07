@@ -44,7 +44,11 @@ GM_ONLY_COMMANDS: Set[str] = {
     "save",
     "load",
     "parallel",
+    "on-deck",
 }
+
+DEFAULT_ON_DECK_DEPTH = 2
+MAX_ON_DECK_DEPTH = 3
 
 PARALLEL_CHECK_OWNER = "__parallel__"
 RELIGION_PARALLEL_POWERS: Tuple[str, ...] = ("Papacy", "Protestant")
@@ -446,6 +450,80 @@ def clear_seen_card_ids(role: str, session_path: Optional[str]) -> None:
         pass
 
 
+def sitrep_snapshot_path_for(role: str, session_path: Optional[str]) -> str:
+    """Return per-viewer sitrep board snapshot file under `<base>/.his-cursors/<role>.snapshot.json`."""
+    base_dir = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (role or "gm").strip().lower())
+    return os.path.join(base_dir, DEFAULT_CURSORS_DIR, f"{safe}.snapshot.json")
+
+
+def load_sitrep_snapshot(role: str, session_path: Optional[str]) -> Optional[dict]:
+    """Load the last saved sitrep board snapshot for `role`, or None if absent."""
+    path = sitrep_snapshot_path_for(role, session_path)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_sitrep_snapshot(role: str, session_path: Optional[str], snapshot: dict) -> None:
+    """Persist a compact sitrep board snapshot for fast `--delta` diffs on baton arrival."""
+    path = sitrep_snapshot_path_for(role, session_path)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_write_json(path, snapshot, prefix=".his-snap.")
+    except Exception:
+        pass
+
+
+def clear_sitrep_snapshot(role: str, session_path: Optional[str]) -> None:
+    """Clear `role`'s saved sitrep snapshot (e.g. on turn reset or checkpoint load)."""
+    path = sitrep_snapshot_path_for(role, session_path)
+    try:
+        if os.path.isfile(path):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def chronicle_path_for(session_path: Optional[str], session: Optional[dict] = None, runtime: Optional[dict] = None) -> str:
+    """Return the append-only Observer/GM game chronicle JSONL path under `<memoryDir>/chronicle.jsonl`."""
+    base_dir = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
+    mem_dir = effective_memory_dir(session or {}, runtime or {})
+    abs_mem = mem_dir if os.path.isabs(mem_dir) else os.path.join(base_dir, mem_dir)
+    return os.path.join(abs_mem, "chronicle.jsonl")
+
+
+def append_chronicle_event(
+    session_path: Optional[str],
+    session: Optional[dict],
+    event: Dict[str, Any],
+    *,
+    runtime: Optional[dict] = None,
+) -> Optional[str]:
+    """
+    Append one structured JSON event to `<memoryDir>/chronicle.jsonl` under a file lock.
+    Best-effort: never raises or blocks gameplay if disk I/O fails.
+    """
+    if not session_path or not isinstance(event, dict):
+        return None
+    try:
+        cpath = chronicle_path_for(session_path, session, runtime)
+        os.makedirs(os.path.dirname(cpath), exist_ok=True)
+        record = {"ts": time.time(), **event}
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with file_lock(f"{cpath}.lock"):
+            with open(cpath, "a", encoding="utf-8") as f:
+                f.write(line)
+        return cpath
+    except Exception:
+        return None
+
+
 # ==================== Shared Runtime, Diplomacy, Baton & Barrier Helpers ====================
 
 def is_pass_reply(text: str) -> bool:
@@ -641,6 +719,20 @@ def load_runtime(session_path: str, session: dict) -> dict:
     rt.setdefault("activePower", None)
     rt.setdefault("activeSince", None)
     rt.setdefault("onDeckPower", None)
+    raw_od_prepped = rt.get("onDeckPrepped")
+    clean_od_prepped: Dict[str, dict] = {}
+    if isinstance(raw_od_prepped, dict):
+        for k, v in raw_od_prepped.items():
+            p_norm = normalize_role(str(k))
+            if p_norm and p_norm in MAJOR_POWERS and isinstance(v, dict):
+                clean_od_prepped[p_norm] = {
+                    "sentAt": float(v.get("sentAt") or 0.0),
+                    "phase": str(v.get("phase") or "action").strip().lower(),
+                    "from": normalize_role(str(v.get("from") or "")) or str(v.get("from") or ""),
+                }
+    rt["onDeckPrepped"] = clean_od_prepped
+    raw_sync_res = rt.get("syncBarrierResults")
+    rt["syncBarrierResults"] = dict(raw_sync_res) if isinstance(raw_sync_res, dict) else {}
     raw_nw_draw = rt.get("pendingNewWorldDraw")
     rt["pendingNewWorldDraw"] = dict(raw_nw_draw) if isinstance(raw_nw_draw, dict) else None
     raw_hist = rt.get("batonHistory")
@@ -885,6 +977,8 @@ def transition_runtime_phase(
     if clear_active:
         set_active_power(runtime, None)
         runtime["parallel"] = None
+        runtime["onDeckPrepped"] = {}
+        runtime["syncBarrierResults"] = {}
         if isinstance(runtime.get("barriers"), dict):
             runtime["barriers"].pop(PARALLEL_CHECK_OWNER, None)
     if clear_impulse:
@@ -1211,6 +1305,86 @@ def format_baton_recap(
     return "\n".join(f"  {p}" for p in parts)
 
 
+def compute_on_deck_powers(
+    *,
+    active_power: Optional[str],
+    phase: str,
+    human_power: Optional[str],
+    hand_counts: Optional[Dict[str, int]] = None,
+    skip_empty: bool = True,
+    consecutive_passes: int = 0,
+    depth: int = DEFAULT_ON_DECK_DEPTH,
+    exclude_powers: Optional[Iterable[str]] = None,
+    stop_at_human: bool = True,
+) -> List[str]:
+    """
+    Determine up to `depth` upcoming AI powers in Impulse Order after `active_power` so they
+    can start read-only off-turn reasoning ahead of their baton.
+
+    - In `spring` / `dow`, clamps depth to 1 (short sequential phases).
+    - In `action`, returns up to `depth` (clamped 1..MAX_ON_DECK_DEPTH) eligible AI powers,
+      skipping 0-card AIs, stopping before `human_power` when `stop_at_human=True` (so AIs
+      after the Human don't prep before seeing Human's moves, unless overridden), and returning
+      empty if `consecutive_passes >= 5` (phase about to snap-end).
+    """
+    norm_phase = (phase or "action").strip().lower()
+    if norm_phase not in ("action", "spring", "dow"):
+        return []
+    active_canon = normalize_role(active_power) if active_power else None
+    if not active_canon or active_canon not in MAJOR_POWERS:
+        return []
+    human_canon = normalize_role(human_power) if human_power else None
+    excl: Set[str] = {normalize_role(str(p)) or str(p) for p in (exclude_powers or ())}
+    excl.add(active_canon)
+
+    eff_depth = max(1, min(int(depth or 1), MAX_ON_DECK_DEPTH))
+    if norm_phase in ("spring", "dow"):
+        eff_depth = 1
+        order = [p for p in MAJOR_POWERS if not (norm_phase == "spring" and p == "Protestant")]
+        if active_canon not in order:
+            return []
+        idx = order.index(active_canon)
+        out: List[str] = []
+        for cand in order[idx + 1 :]:
+            if cand == human_canon:
+                if stop_at_human:
+                    break
+                continue
+            if cand in excl:
+                continue
+            out.append(cand)
+            if len(out) >= eff_depth:
+                break
+        return out
+
+    if int(consecutive_passes or 0) >= 5:
+        return []
+    counts = hand_counts or {}
+    start_idx = MAJOR_POWERS.index(active_canon)
+    out = []
+    # Don't wake past the 6-pass snap-end boundary
+    remaining_slots_before_end = max(0, 6 - int(consecutive_passes or 0) - 1)
+    max_take = min(eff_depth, remaining_slots_before_end) if remaining_slots_before_end > 0 else 0
+    if max_take <= 0:
+        return []
+    for offset in range(1, 6):
+        cand = MAJOR_POWERS[(start_idx + offset) % 6]
+        if cand == active_canon:
+            break
+        if cand == human_canon:
+            if stop_at_human:
+                break
+            continue
+        if skip_empty and (counts.get(cand, 1) == 0):
+            continue
+        if cand in excl:
+            continue
+        out.append(cand)
+        if len(out) >= max_take:
+            break
+    return out
+
+
 def compute_on_deck_power(
     *,
     active_power: Optional[str],
@@ -1220,50 +1394,132 @@ def compute_on_deck_power(
     skip_empty: bool = True,
     consecutive_passes: int = 0,
 ) -> Optional[str]:
-    """
-    Determine the next AI power immediately following `active_power` in Impulse Order so it
-    can start read-only preparation one impulse ahead.
+    """Backwards-compatible single-slot wrapper returning the immediate next on-deck AI power."""
+    powers = compute_on_deck_powers(
+        active_power=active_power,
+        phase=phase,
+        human_power=human_power,
+        hand_counts=hand_counts,
+        skip_empty=skip_empty,
+        consecutive_passes=consecutive_passes,
+        depth=1,
+    )
+    return powers[0] if powers else None
 
-    Returns None if:
-    - `active_power` is missing or not a major power,
-    - `phase` is `spring` or `dow` and the round ends after `active_power`,
-    - `phase` is `action` and `consecutive_passes >= 5` (phase is likely about to end),
-    - the immediate next non-0-card power is the Human (Human prepares in VASSAL GUI,
-      and the AI after Human gets `[ON-DECK]` once Human's impulse begins), or
-    - no other eligible AI power remains.
+
+def resolve_on_deck_config(session: Optional[dict]) -> Tuple[bool, int]:
+    """Return `(enabled, depth)` for speculative off-turn `[ON-DECK]` pre-thinking."""
+    if not isinstance(session, dict):
+        return False, 1
+    enabled = bool(session.get("onDeck", False))
+    raw_depth = session.get("onDeckDepth")
+    if raw_depth is None:
+        depth = DEFAULT_ON_DECK_DEPTH if enabled else 1
+    else:
+        try:
+            depth = max(1, min(int(raw_depth), MAX_ON_DECK_DEPTH))
+        except (TypeError, ValueError):
+            depth = DEFAULT_ON_DECK_DEPTH
+    return enabled, depth
+
+
+def consume_on_deck_prepped(runtime: dict, power: Optional[str], *, phase: Optional[str] = None) -> bool:
+    """
+    Mark `power` as no longer waiting on-deck (their baton has arrived).
+    Returns True if `power` had an active on-deck prep ping for `phase` (and records
+    `runtime['lastPreppedBaton'] = power` so `chat_watcher` can attach the `--delta` hint).
+    """
+    canon = normalize_role(power) if power else None
+    runtime["lastPreppedBaton"] = None
+    if not canon or canon not in MAJOR_POWERS:
+        return False
+    prepped = runtime.setdefault("onDeckPrepped", {})
+    if not isinstance(prepped, dict):
+        runtime["onDeckPrepped"] = {}
+        return False
+    entry = prepped.pop(canon, None)
+    if not isinstance(entry, dict):
+        return False
+    if phase:
+        norm_p = str(phase).strip().lower()
+        if entry.get("phase") and entry.get("phase") != norm_p:
+            return False
+    runtime["lastPreppedBaton"] = canon
+    return True
+
+
+def plan_on_deck_dispatches(
+    runtime: dict,
+    *,
+    anchor_power: Optional[str],
+    active_label: str,
+    phase: str,
+    human_power: Optional[str],
+    panes: Dict[str, str],
+    hand_counts: Optional[Dict[str, int]] = None,
+    skip_empty: bool = True,
+    consecutive_passes: int = 0,
+    depth: int = DEFAULT_ON_DECK_DEPTH,
+    exclude_powers: Optional[Iterable[str]] = None,
+    now: Optional[float] = None,
+) -> List[Tuple[str, str, str]]:
+    """
+    Compute deduplicated `[ON-DECK]` `(role, pane_target, message)` deliveries starting after
+    `anchor_power`, skipping powers already prepped in `runtime['onDeckPrepped']` for `phase`
+    or currently active. Records newly dispatched powers in `runtime['onDeckPrepped']`.
     """
     norm_phase = (phase or "action").strip().lower()
-    if norm_phase not in ("action", "spring", "dow"):
-        return None
-    active_canon = normalize_role(active_power) if active_power else None
-    if not active_canon or active_canon not in MAJOR_POWERS:
-        return None
-    human_canon = normalize_role(human_power) if human_power else None
+    cur_now = time.time() if now is None else float(now)
+    excl = set(get_active_powers(runtime, include_paused=True))
+    if exclude_powers:
+        for p in exclude_powers:
+            cp = normalize_role(str(p)) or str(p)
+            excl.add(cp)
 
-    if norm_phase in ("spring", "dow"):
-        order = [p for p in MAJOR_POWERS if not (norm_phase == "spring" and p == "Protestant")]
-        if active_canon not in order:
-            return None
-        idx = order.index(active_canon)
-        if idx + 1 >= len(order):
-            return None
-        cand = order[idx + 1]
-        return None if cand == human_canon else cand
+    candidates = compute_on_deck_powers(
+        active_power=anchor_power,
+        phase=norm_phase,
+        human_power=human_power,
+        hand_counts=hand_counts,
+        skip_empty=skip_empty,
+        consecutive_passes=consecutive_passes,
+        depth=depth,
+        exclude_powers=excl,
+    )
+    if not candidates:
+        return []
 
-    if int(consecutive_passes or 0) >= 5:
-        return None
-    counts = hand_counts or {}
-    start_idx = MAJOR_POWERS.index(active_canon)
-    for offset in range(1, 6):
-        cand = MAJOR_POWERS[(start_idx + offset) % 6]
-        if cand == active_canon:
-            return None
-        if cand == human_canon:
-            return None
-        if skip_empty and (counts.get(cand, 1) == 0):
+    prepped = runtime.setdefault("onDeckPrepped", {})
+    if not isinstance(prepped, dict):
+        prepped = {}
+        runtime["onDeckPrepped"] = prepped
+
+    # Prune stale entries from a prior phase
+    for k in list(prepped.keys()):
+        if not isinstance(prepped.get(k), dict) or prepped[k].get("phase") != norm_phase:
+            prepped.pop(k, None)
+
+    deliveries: List[Tuple[str, str, str]] = []
+    for idx, cand in enumerate(candidates, start=1):
+        if cand not in panes:
             continue
-        return cand
-    return None
+        if cand in prepped:
+            continue
+        hist = get_recent_baton_history(runtime, for_power=cand, limit=DEFAULT_BATON_RECAP_LIMIT)
+        msg = format_on_deck_message(
+            active_power=active_label,
+            on_deck_power=cand,
+            phase=norm_phase,
+            recent_history=hist,
+            slots_away=idx,
+        )
+        deliveries.append((cand, panes[cand], msg))
+        prepped[cand] = {
+            "sentAt": cur_now,
+            "phase": norm_phase,
+            "from": anchor_power or active_label,
+        }
+    return deliveries
 
 
 def format_on_deck_message(
@@ -1272,26 +1528,29 @@ def format_on_deck_message(
     on_deck_power: str,
     phase: str,
     recent_history: Optional[List[dict]] = None,
+    slots_away: int = 1,
 ) -> str:
-    """Format the off-board `[ON-DECK]` read-only prep ping for the next AI power."""
+    """Format the off-board `[ON-DECK]` read-only prep ping for an upcoming AI power."""
     norm_phase = (phase or "action").strip().lower()
+    away_clause = "you are next" if slots_away <= 1 else f"you are {slots_away} impulses away"
     if norm_phase == "spring":
         body = (
-            f"{active_power} is doing Spring Deployment now; you are next. "
-            f"Start read-only prep now (`./his sitrep`, `./his spring-targets`, `./his forces`) "
-            f"so you can deploy immediately when `@{on_deck_power} ... Your Spring Deployment!` arrives."
+            f"{active_power} is doing Spring Deployment now ({away_clause}). "
+            f"Reason off-turn now (`./his sitrep`, `./his spring-targets`, `./his forces`, inspect your map image) "
+            f"and lock your deployment + fallback so when `@{on_deck_power} ... Your Spring Deployment!` arrives you can verify `./his sitrep --delta` and deploy immediately."
         )
     elif norm_phase == "dow":
         body = (
-            f"{active_power} is doing Declarations of War now; you are next. "
-            f"Start read-only prep now (`./his sitrep`, `./his status`) "
-            f"so you can act immediately when `@{on_deck_power} ... Your Declarations of War!` arrives."
+            f"{active_power} is doing Declarations of War now ({away_clause}). "
+            f"Reason off-turn now (`./his sitrep`, `./his status`) and decide your DOWs "
+            f"so when `@{on_deck_power} ... Your Declarations of War!` arrives you can verify `./his sitrep --delta` and act immediately."
         )
     else:
         body = (
-            f"{active_power} is taking their impulse now; you are next. "
-            f"Start read-only impulse prep now (`./his sitrep`, hand/forces/reach/rules) and plan your card + contingencies "
-            f"so you can execute immediately when `@{on_deck_power} ... Your impulse!` arrives."
+            f"{active_power} is taking their impulse now ({away_clause}). "
+            f"Reason off-turn now: run `./his sitrep`, inspect your map image, check ranges/odds (`reach`/`path`/`refo`/`space`), "
+            f"and prepare Plan A (exact card + CP commands) plus Contingency B if an intervening move disrupts it. "
+            f"When `@{on_deck_power} ... Your impulse!` arrives, run `./his sitrep --delta` (fast diff, no full re-read) and execute immediately!"
         )
     guard = (
         "READ-ONLY ONLY — do NOT mutate board state, post VASSAL chat, or call `./his next` "
@@ -2225,6 +2484,7 @@ def open_barrier(
     secret_targets: Optional[List[str]] = None,
     mask_secret_passes: bool = False,
     interrupt_on_action: bool = False,
+    sync_wait: bool = False,
     meta: Optional[dict] = None,
     now: Optional[float] = None,
 ) -> Tuple[dict, Optional[dict]]:
@@ -2246,13 +2506,39 @@ def open_barrier(
         "replies": {},
         "interruptOnAction": bool(interrupt_on_action),
         "interrupted": False,
+        "syncWait": bool(sync_wait),
         "createdAt": cur,
         "expiresAt": cur + timeout_sec,
     }
     if meta is not None:
         barrier["meta"] = dict(meta)
     barriers[owner] = barrier
+    if sync_wait:
+        sync_res = runtime.setdefault("syncBarrierResults", {})
+        if isinstance(sync_res, dict):
+            sync_res.pop(owner, None)
     return barrier, replaced
+
+
+def pop_sync_barrier_result(runtime: dict, owner: str) -> Optional[dict]:
+    """Pop and return a completed synchronous barrier result for `owner`, if ready."""
+    sync_res = runtime.get("syncBarrierResults")
+    if not isinstance(sync_res, dict) or owner not in sync_res:
+        return None
+    val = sync_res.pop(owner, None)
+    return val if isinstance(val, dict) else None
+
+
+def clear_barrier_sync_wait(runtime: dict, owner: str) -> bool:
+    """Disable `syncWait` on a still-live barrier (falling back cleanly to async tmux delivery)."""
+    barriers = runtime.get("barriers")
+    if not isinstance(barriers, dict):
+        return False
+    b = barriers.get(owner)
+    if isinstance(b, dict) and b.get("syncWait"):
+        b["syncWait"] = False
+        return True
+    return False
 
 
 def format_barrier_summary(barrier: dict, prefix: Optional[str] = None) -> str:
@@ -2378,6 +2664,18 @@ def record_barrier_reply(
             return True, None, status_msg, True
         complete_prefix = "REACT COMPLETE" if kind == "react" else "POLL COMPLETE"
         summary = format_barrier_summary(raw_barrier, prefix=complete_prefix)
+        all_passed = all(is_pass_reply(txt) for txt in replies.values())
+        if raw_barrier.get("syncWait"):
+            runtime.setdefault("syncBarrierResults", {})[owner] = {
+                "kind": kind,
+                "label": label,
+                "status": "all_clear" if all_passed else "interrupted",
+                "summary": summary,
+                "allPassed": all_passed,
+                "ts": cur,
+            }
+            status_msg = f"Recorded final reply for '{label}' — returned to waiting {owner}."
+            return True, None, status_msg, True
         status_msg = f"Recorded final reply for '{label}' — summary delivered to {owner}."
         return True, (owner, summary), status_msg, True
 
@@ -2387,6 +2685,18 @@ def record_barrier_reply(
         _refresh_owner_since()
         interrupt_prefix = "REACT INTERRUPT" if kind == "react" else "POLL INTERRUPT"
         summary = format_barrier_summary(raw_barrier, prefix=interrupt_prefix)
+        if raw_barrier.get("syncWait"):
+            raw_barrier["syncWait"] = False
+            runtime.setdefault("syncBarrierResults", {})[owner] = {
+                "kind": kind,
+                "label": label,
+                "status": "interrupted",
+                "summary": summary,
+                "allPassed": False,
+                "ts": cur,
+            }
+            status_msg = f"Recorded reply for '{label}' — interrupt returned to waiting {owner}."
+            return True, None, status_msg, True
         status_msg = f"Recorded reply for '{label}' — interrupt delivered to {owner}."
         return True, (owner, summary), status_msg, True
 

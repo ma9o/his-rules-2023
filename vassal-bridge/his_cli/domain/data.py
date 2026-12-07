@@ -799,6 +799,7 @@ EVENT_CARD_SPECS: Dict[str, dict] = {
     "six wives": {
         "cpOnDow": 5,
         "dowTargets": ("France", "Hapsburgs", "Scotland"),
+        "advanceMaritalStatus": True,
     },
     "machiavelli": {
         "cp": 2,

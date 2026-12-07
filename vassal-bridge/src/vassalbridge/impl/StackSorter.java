@@ -223,6 +223,14 @@ public final class StackSorter {
       }
     }
 
+    if ("map".equals(PieceSerializer.normalizeKey(map.getMapName()))
+        && (spaceFilter == null || spaceFilter.contains("colonies"))) {
+      Command colonyCmd = sortColonyBoxes(map, dryRun, stats);
+      if (colonyCmd != null && !colonyCmd.isNull()) {
+        batch = batch.append(colonyCmd);
+      }
+    }
+
     if (!dryRun && !batch.isNull()) {
       GameModule.getGameModule().sendAndLog(batch);
       map.repaint();
@@ -888,6 +896,159 @@ public final class StackSorter {
     if (normText.contains("venice") || normText.contains("venetian")) return "Venice";
     if (normText.contains("genoa") || normText.contains("genoese")) return "Genoa";
     if (normText.contains("independent")) return "Independent";
+    return null;
+  }
+
+  // ==================== Colonies Box Tidying ====================
+
+  private static final class ColonyEntry {
+    final GamePiece piece;
+    final Point position;
+    final int stackIndex;
+    final String displayName;
+    final String pieceId;
+
+    ColonyEntry(GamePiece piece, Point position, int stackIndex, String displayName, String pieceId) {
+      this.piece = piece;
+      this.position = position;
+      this.stackIndex = stackIndex;
+      this.displayName = displayName;
+      this.pieceId = pieceId;
+    }
+  }
+
+  /**
+   * Unstacks and places active colonies (and Potosi) in Map/Colonies into each power's
+   * distinct colored boxes top-to-bottom (England x2, France x2, Hapsburg x3) without
+   * firing movement reports.
+   */
+  private static Command sortColonyBoxes(
+      VASSAL.build.module.Map map, boolean dryRun, SortStats stats) {
+    Map<String, List<RegionInfo>> slotsByPower = new LinkedHashMap<>();
+    for (RegionInfo ri : DestinationResolver.collectRegions(map)) {
+      if (ri.zone != null && "colonies".equals(PieceSerializer.normalizeKey(ri.zone))) {
+        String key = PieceSerializer.normalizeKey(ri.name);
+        slotsByPower.computeIfAbsent(key, k -> new ArrayList<>()).add(ri);
+      }
+    }
+    if (slotsByPower.isEmpty()) {
+      return null;
+    }
+    for (List<RegionInfo> slots : slotsByPower.values()) {
+      slots.sort(Comparator.comparingInt((RegionInfo r) -> r.y).thenComparingInt(r -> r.x));
+    }
+
+    Map<String, List<ColonyEntry>> entriesByPower = new LinkedHashMap<>();
+    forEachMapPiece(map, (p, parentStack, pos) -> {
+      if (p == null) return;
+      String zone = PieceSerializer.strProp(p, "CurrentZone");
+      if (!"colonies".equals(PieceSerializer.normalizeKey(zone))) return;
+      String basicName = getBasicName(p);
+      String loc = PieceSerializer.strProp(p, "LocationName");
+      String powerKey = resolveColonyPowerKey(p, basicName, loc, pos, slotsByPower);
+      if (powerKey == null || !slotsByPower.containsKey(powerKey)) return;
+      int stackIdx = parentStack != null ? parentStack.indexOf(p) : 0;
+      String disp = PieceSerializer.safeName(p, false);
+      String pid = p.getId() != null ? p.getId() : "";
+      entriesByPower.computeIfAbsent(powerKey, k -> new ArrayList<>())
+          .add(new ColonyEntry(p, pos, stackIdx, disp != null ? disp : basicName, pid));
+    });
+
+    Command cmd = new NullCommand();
+    for (Map.Entry<String, List<ColonyEntry>> bucket : entriesByPower.entrySet()) {
+      List<RegionInfo> slots = slotsByPower.get(bucket.getKey());
+      List<ColonyEntry> entries = bucket.getValue();
+      if (slots == null || slots.isEmpty() || entries.isEmpty()) continue;
+
+      entries.sort(Comparator.comparingInt((ColonyEntry e) -> e.position.y)
+          .thenComparingInt(e -> e.stackIndex)
+          .thenComparing(e -> e.displayName, String.CASE_INSENSITIVE_ORDER)
+          .thenComparing(e -> e.pieceId));
+
+      List<Point> targets = new ArrayList<>(entries.size());
+      for (int i = 0; i < entries.size(); i++) {
+        RegionInfo slot = slots.get(Math.min(i, slots.size() - 1));
+        targets.add(new Point(slot.x, slot.y));
+      }
+
+      boolean anyMoved = false;
+      // Move downward targets in descending index order first, then upward/lateral targets ascending,
+      // so moving pieces never collide with pieces about to vacate an adjacent box.
+      for (int i = entries.size() - 1; i >= 0; i--) {
+        ColonyEntry e = entries.get(i);
+        Point target = targets.get(i);
+        if (target.y > e.position.y) {
+          anyMoved = true;
+          stats.movedPieces += 1;
+          if (!dryRun) {
+            cmd = cmd.append(map.placeOrMerge(e.piece, target));
+          }
+        }
+      }
+      for (int i = 0; i < entries.size(); i++) {
+        ColonyEntry e = entries.get(i);
+        Point target = targets.get(i);
+        if (target.y <= e.position.y && !e.position.equals(target)) {
+          anyMoved = true;
+          stats.movedPieces += 1;
+          if (!dryRun) {
+            cmd = cmd.append(map.placeOrMerge(e.piece, target));
+          }
+        }
+      }
+      if (anyMoved) {
+        stats.sortedStacks += 1;
+        stats.spaces.add("Colonies");
+      }
+    }
+    return cmd;
+  }
+
+  private static String resolveColonyPowerKey(
+      GamePiece p,
+      String basicName,
+      String loc,
+      Point pos,
+      Map<String, List<RegionInfo>> slotsByPower) {
+    String normBasic = PieceSerializer.normalizeKey(basicName);
+    String normName = PieceSerializer.normalizeKey(PieceSerializer.safeName(p, false));
+    if (normBasic.contains("galleon") || normBasic.contains("plantation")
+        || normBasic.contains("governor") || normBasic.contains("uprising")
+        || normBasic.contains("raider")
+        || normName.contains("galleon") || normName.contains("plantation")
+        || normName.contains("governor") || normName.contains("uprising")
+        || normName.contains("raider")) {
+      return null;
+    }
+    String owner = PieceSerializer.normalizeKey(PieceSerializer.strProp(p, "Owner"));
+    if (owner.startsWith("eng")) return "england";
+    if (owner.startsWith("fr")) return "france";
+    if (owner.startsWith("hap") || owner.startsWith("hab")) return "hapsburg";
+
+    if ("roanoke".equals(normBasic) || "jamestown".equals(normBasic)) return "england";
+    if ("montreal".equals(normBasic) || "charlesbourg".equals(normBasic)) return "france";
+    if ("puerto rico".equals(normBasic) || "hispaniola".equals(normBasic) || "cuba".equals(normBasic)) {
+      return "hapsburg";
+    }
+
+    if ("potosi".equals(normBasic) || normName.contains("potosi")) {
+      String normLoc = PieceSerializer.normalizeKey(loc);
+      if (normLoc.startsWith("eng")) return "england";
+      if (normLoc.startsWith("fr")) return "france";
+      if (normLoc.startsWith("hap") || normLoc.startsWith("hab")) return "hapsburg";
+      String bestPower = null;
+      double bestDist = Double.MAX_VALUE;
+      for (Map.Entry<String, List<RegionInfo>> ent : slotsByPower.entrySet()) {
+        for (RegionInfo ri : ent.getValue()) {
+          double d = Math.hypot(pos.x - ri.x, pos.y - ri.y);
+          if (d < bestDist) {
+            bestDist = d;
+            bestPower = ent.getKey();
+          }
+        }
+      }
+      return bestPower;
+    }
     return null;
   }
 

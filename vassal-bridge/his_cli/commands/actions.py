@@ -116,6 +116,68 @@ TRACK_SPECS: Dict[str, dict] = {
 
 # ==================== Card Play & Hand Actions ====================
 
+MARITAL_STATUS_TRACK: Tuple[str, ...] = (
+    "married to Catherine of Aragon",
+    "asks for a divorce",
+    "marries Anne Boleyn",
+    "marries Jane Seymour",
+    "marries Anne of Cleves",
+    "marries Kathryn Howard",
+    "marries Katherine Parr",
+)
+
+
+def _advance_marital_status_marker(ctx: CliContext, *, actor: str = "England") -> Tuple[Optional[str], Optional[str]]:
+    """Advance England's `Henry's Marital Status` marker one space right on Power Cards (Rule 21.3).
+
+    Returns `(next_region, summary_note)` or `(None, warning_note)` if not found / already at end.
+    """
+    try:
+        st = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Power Cards"})
+    except Exception as exc:
+        return None, f"Could not inspect Power Cards to advance Henry's Marital Status ({exc})."
+    pc_map = (st.get("maps") or {}).get("Power Cards") or {}
+    ms_piece: Optional[dict] = None
+    for pc in pc_map.get("pieces") or []:
+        if str(pc.get("zone") or "") != "Henry's Marital Status":
+            continue
+        bn = str(pc.get("basicName") or pc.get("name") or "")
+        if "marital status" in bn.lower():
+            ms_piece = pc
+            break
+    if not ms_piece:
+        return None, "Could not find 'Henry's Marital Status' piece on Power Cards."
+    cur_loc = str(ms_piece.get("location") or "").strip()
+    cur_nk = norm_key(cur_loc)
+    idx = next((i for i, r in enumerate(MARITAL_STATUS_TRACK) if norm_key(r) == cur_nk), None)
+    if idx is None:
+        idx = next((i for i, r in enumerate(MARITAL_STATUS_TRACK) if cur_nk and cur_nk in norm_key(r)), None)
+    if idx is None:
+        return None, f"Unrecognized Henry's Marital Status location '{cur_loc}'."
+    if idx + 1 >= len(MARITAL_STATUS_TRACK):
+        return None, f"Henry's Marital Status is already at the final space ('{cur_loc}')."
+    next_loc = MARITAL_STATUS_TRACK[idx + 1]
+    http_post_json(
+        ctx.base_url,
+        "/api/pieces/move",
+        {"pieceId": ms_piece["id"], "map": "Power Cards", "region": next_loc, "actor": actor, "viewer": ctx.viewer},
+    )
+    if next_loc == "asks for a divorce":
+        note = (
+            "Advanced Henry's Marital Status: 'married to Catherine of Aragon' -> 'asks for a divorce' "
+            "(no Pregnancy Chart roll at this step; eligible for Papal Divorce in Diplomacy or Anne Boleyn on next Six Wives)."
+        )
+    elif next_loc == "marries Anne Boleyn":
+        note = (
+            "Advanced Henry's Marital Status -> 'marries Anne Boleyn'! "
+            "Run `./his pregnancy --roll` for Pregnancy Chart (Rule 21.3); Hapsburgs receives the Catherine of Aragon (-2 CP DOW) marker; "
+            "Cranmer/Coverdale/Latimer + 3 Variable English cards enter next turn."
+        )
+    else:
+        note = f"Advanced Henry's Marital Status: '{cur_loc}' -> '{next_loc}'! Run `./his pregnancy --roll` for Pregnancy Chart (Rule 21.3)."
+    return next_loc, note
+
+
 def _auto_commit_luther_for_wartburg(ctx: CliContext) -> Optional[str]:
     """If Luther is active & uncommitted on Religion, commit him for `#37 The Wartburg`."""
     try:
@@ -176,6 +238,8 @@ def execute_play_card(
     to: Optional[List[str]] = None,
     label: str = "",
     include_halleys: bool = False,
+    wait: Optional[bool] = None,
+    wait_timeout: float = 90.0,
     explicit_actor: Optional[str] = None,
     override: Optional[str] = None,
     force: bool = False,
@@ -420,6 +484,8 @@ def execute_play_card(
             no_auto_targets=True,
             label=react_label,
             announce=announce_txt,
+            wait=wait,
+            wait_timeout=wait_timeout,
             dry_run=bool(dry_run),
             event_card=info["title"],
         )
@@ -431,11 +497,17 @@ def execute_play_card(
                 f"would execute '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, id={pc['id']})"
             )
             return 0, {"side": side, "mode": eff_mode, "info": info, "piece": pc, "dryRun": True}
-        if outcome in ("waiting", "escalated"):
-            print(
-                f"[HOLD] #{info['number']} '{info['title']}' NOT yet executed in VASSAL while reaction check resolves. "
-                f"Once cleared, run: `./his play \"{info['title']}\" --as {eff_mode}` (or `--as discard` if canceled by The Wartburg)."
-            )
+        if outcome in ("waiting", "escalated", "interrupted"):
+            if outcome == "interrupted":
+                print(
+                    f"[INTERRUPTED] #{info['number']} '{info['title']}' NOT executed as {eff_mode} due to rival reaction above "
+                    "(if canceled by The Wartburg, run `--as discard`)."
+                )
+            else:
+                print(
+                    f"[HOLD] #{info['number']} '{info['title']}' NOT yet executed in VASSAL while reaction check resolves. "
+                    f"Once cleared, run: `./his play \"{info['title']}\" --as {eff_mode}` (or `--as discard` if canceled by The Wartburg)."
+                )
             return 0, {"side": side, "mode": eff_mode, "info": info, "piece": pc, "held": True, "outcome": outcome}
     elif announce and not dry_run:
         ann = str(announce).strip()
@@ -459,6 +531,7 @@ def execute_play_card(
     free_debate_unlocked = False
     dow_region: Optional[str] = None
     luther_note: Optional[str] = None
+    marital_note: Optional[str] = None
     foreign_war_staged: Optional[dict] = None
     foreign_war_warn: Optional[str] = None
 
@@ -469,6 +542,8 @@ def execute_play_card(
             if ev_spec.get("cpOnDow") is not None:
                 event_seeded_cp = int(ev_spec["cpOnDow"])
             dow_region = _place_dow_war_marker(ctx, side, dow_target, actor=side)
+        elif not dow_target and ev_spec.get("advanceMaritalStatus") and side == "England":
+            _next_ms, marital_note = _advance_marital_status_marker(ctx, actor=side)
         fb_spec = ev_spec.get("freeBuild")
         if isinstance(fb_spec, dict):
             req_side = fb_spec.get("side")
@@ -546,12 +621,13 @@ def execute_play_card(
         "dowTarget": dow_target,
         "dowRegion": dow_region,
         "lutherNote": luther_note,
+        "maritalNote": marital_note,
         "foreignWarStaged": foreign_war_staged,
         "validation": val,
     }
 
     if ctx.as_json:
-        print(json.dumps({**resp, "seededCp": event_seeded_cp, "dowTarget": dow_target, "lutherNote": luther_note, "foreignWarStaged": foreign_war_staged, "validation": val}, indent=2))
+        print(json.dumps({**resp, "seededCp": event_seeded_cp, "dowTarget": dow_target, "lutherNote": luther_note, "maritalNote": marital_note, "foreignWarStaged": foreign_war_staged, "validation": val}, indent=2))
         return 0, res_obj
     print(f"{side} executed '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, logSeq=#{resp.get('logSeq', '?')})")
     if eff_mode in ("cp", "mandatory") and info["cp"] is not None:
@@ -566,6 +642,8 @@ def execute_play_card(
             print(f"  Impulse CP budget initialized: {event_seeded_cp} CP")
     if luther_note:
         print(f"  {luther_note}")
+    if marital_note:
+        print(f"  {marital_note}")
     if ev_spec.get("eventHint") and eff_mode == "event":
         print(f"  Event tip: {ev_spec['eventHint']}")
     elif free_build_kind == "regular" and free_build_remaining > 0:
@@ -618,6 +696,8 @@ def cmd_play(args: argparse.Namespace, ctx: CliContext) -> int:
         to=list(getattr(args, "to", None) or []),
         label=str(getattr(args, "label", "") or ""),
         include_halleys=bool(getattr(args, "include_halleys", False)),
+        wait=(True if getattr(args, "wait", False) else (False if getattr(args, "no_wait", False) else None)),
+        wait_timeout=float(getattr(args, "wait_timeout", 90.0) or 90.0),
         explicit_actor=getattr(args, "actor", None),
         override=getattr(args, "override", None),
         force=bool(getattr(args, "force", False)),
@@ -903,7 +983,8 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    raw_unrest_cp = 2 if (want_unrest_val is False and sp["unrest"]) else 0
+    # Rule 12.4: Removing unrest uses the Control Unfortified Space action and costs 1 CP.
+    raw_unrest_cp = 1 if (want_unrest_val is False and sp["unrest"]) else 0
     raw_ctrl_cp = 0
     if want_ctrl_val is not None and sp["controller"] != want_ctrl_val and not is_key_ctrl_transfer:
         allies_pre = diplo.allies_of(want_ctrl_val)
@@ -939,9 +1020,9 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
 
         if want_unrest_val is False and sp["unrest"]:
             check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="clear unrest", force=force)
-            un_pre = validate_unrest_posthoc(decoded, sp_name, actor, clear=True, cp_cost=(0 if is_free else 2), runtime=rt_pre)
+            un_pre = validate_unrest_posthoc(decoded, sp_name, actor, clear=True, cp_cost=(0 if is_free else 1), runtime=rt_pre)
             advisories.extend(un_pre.get("violations") or [])
-            check_cp_precondition(ctx, rt_pre, actor, 2, free=is_free, force=force)
+            check_cp_precondition(ctx, rt_pre, actor, 1, free=is_free, force=force)
 
         if want_ctrl_val is not None and sp["controller"] != want_ctrl_val:
             if is_key_ctrl_transfer:
@@ -1008,9 +1089,9 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             rel_or_unrest_mutated = True
             actions_done.append(f"unrest -> {'ON' if want_unrest_val else 'OFF'} via '{cmd_name}'")
             if not want_unrest_val:
-                unrest_cp = 0 if is_free else 2
+                unrest_cp = 0 if is_free else 1
                 if not is_free:
-                    upd_res = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, actor, 2))
+                    upd_res = update_impulse_runtime(ctx.session_path, ctx.session, lambda rt: record_impulse_cp(rt, actor, 1))
                     if upd_res:
                         imp, _ = upd_res
                         cp_summary = format_cp_summary(imp)
@@ -2975,6 +3056,12 @@ def cmd_pregnancy(args: argparse.Namespace, ctx: CliContext) -> int:
         force=force, explicit_actor=getattr(args, "actor", None),
     )
 
+    want_advance = bool(getattr(args, "advance", False))
+    advance_note: Optional[str] = None
+    if want_advance:
+        _next_ms, advance_note = _advance_marital_status_marker(ctx, actor="England")
+        emit_override_audit(ctx, "pregnancy --advance", override_reason, power="England")
+
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Power Cards"})
     cmds_by_id = fetch_commands_by_id(ctx.base_url, "Power Cards", ctx.viewer)
 
@@ -3005,10 +3092,12 @@ def cmd_pregnancy(args: argparse.Namespace, ctx: CliContext) -> int:
         roll_res = {**ev, "applied": applied}
 
     if ctx.as_json:
-        print(json.dumps({**plan, "chart": None, "roll": roll_res}, indent=2))
+        print(json.dumps({**plan, "chart": None, "advanceNote": advance_note, "roll": roll_res}, indent=2))
         return 0
 
     print("=== Henry's Wives Pregnancy Chart (Rule 21.3) ===")
+    if advance_note:
+        print(f"  Advance:  {advance_note}")
     print(f"  Status:   {plan['maritalStatus'] or '?'} | Wife: {plan['wifeName']} | Jane Seymour bonus: {plan['janeBonus']:+d}")
     print(f"  Occupied: {plan['occupiedSlots'] or '(none)'} | EdwardBorn={plan['edwardBorn']} | ElizabethBorn={plan['elizabethBorn']}")
     if roll_res:
@@ -3031,6 +3120,9 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_play.add_argument("--give", default=None, help="Give card to another major power (e.g. --give France)")
     p_play.add_argument("--dow", default=None, help="DOW target power for `#3 Six Wives` (5 CP) or `#40 Machiavelli: The Prince` (2 CP) with `--as event`")
     p_play.add_argument("--react", action="store_true", help="Run zero-leak event reaction check (auto-setting mandatory/non-papal-home) BEFORE executing Play as Event")
+    p_play.add_argument("--wait", action="store_true", help="With --react/auto-Wartburg gate, block synchronously until reactions complete")
+    p_play.add_argument("--no-wait", action="store_true", help="Return immediately on reaction barriers even when session syncReact is enabled")
+    p_play.add_argument("--wait-timeout", type=float, default=90.0, help="Max seconds for --wait before async fallback (default: 90)")
     p_play.add_argument("--announce", default="", help="Silent [ACT] narration posted to VASSAL chat (forwarded to --react if set)")
     p_play.add_argument("--to", action="append", default=[], help="Explicit board/intervention target power(s) for --react (e.g. --to France)")
     p_play.add_argument("--label", default="", help="Custom label for --react barrier")
@@ -3250,7 +3342,8 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_ch.add_argument("--force", action="store_true", help="Override phase / played-card guardrails.")
     p_ch.set_defaults(func=cmd_chateau)
 
-    p_pr = add_sub("pregnancy", help="England's Henry's Wives Pregnancy Chart (`--roll` auto-bumps and applies the Wife marker).")
+    p_pr = add_sub("pregnancy", help="England's Henry's Wives Pregnancy Chart (`--advance` moves Marital Status right; `--roll` auto-bumps and applies the Wife marker).")
+    p_pr.add_argument("--advance", action="store_true", help="Advance Henry's Marital Status marker 1 space right on Power Cards (Rule 21.3 / 9.1 Divorce).")
     p_pr.add_argument("--roll", action="store_true", help="Roll native VASSAL 1d6, auto-bump past occupied lines, and apply marker.")
     p_pr.add_argument("--apply", action="store_true", help="(Default on --roll; retained for compatibility)")
     p_pr.add_argument("--no-apply", action="store_true", help="Roll only without mutating the Wife marker.")

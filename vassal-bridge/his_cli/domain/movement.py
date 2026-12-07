@@ -734,6 +734,8 @@ def _select_counters_or_split(
     *,
     decoded_map: Optional[Dict[str, dict]] = None,
     origin_space: Optional[str] = None,
+    exclude_spaces: Optional[Set[str]] = None,
+    excluded_ids: Optional[Set[str]] = None,
 ) -> Tuple[List[str], List[dict], List[str]]:
     """
     Pick existing counters of `(power, kind)` in `origin` summing to `want_count`.
@@ -780,7 +782,9 @@ def _select_counters_or_split(
             pool_counters,
             power,
             exclude_space=origin_space or origin_region,
+            exclude_spaces=exclude_spaces,
             exclude_kind=kind,
+            excluded_ids=excluded_ids,
             actor=actor,
             try_solve=_try_split_with_pool,
         )

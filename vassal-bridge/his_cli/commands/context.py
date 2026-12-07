@@ -25,6 +25,7 @@ from his_cli.infra import (
     DEFAULT_BATON_RECAP_LIMIT,
     MAJOR_POWERS,
     RELIGION_PARALLEL_POWERS,
+    append_chronicle_event,
     diplomacy_remaining_seconds,
     find_live_barrier_by_kind,
     format_baton_recap,
@@ -732,6 +733,11 @@ def emit_override_audit(
         ctx.session_path,
         ctx.session,
         lambda rt: record_override_audit(rt, p, command, clean_r),
+    )
+    append_chronicle_event(
+        ctx.session_path,
+        ctx.session,
+        {"kind": "override", "power": p, "command": command, "reason": clean_r},
     )
 
 

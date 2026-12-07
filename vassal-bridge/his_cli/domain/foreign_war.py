@@ -547,10 +547,16 @@ def plan_foreign_war_divert(
     moved_counts: Dict[str, int] = {}
     moved_total = 0
 
+    resolved_sources: List[Tuple[str, str]] = []
     for raw_sp, raw_units in sources:
         sp_name, _ = resolve_space_name(raw_sp, sp_idx)
         if not sp_name:
             raise ValueError(f"Unknown origin space '{raw_sp}'.")
+        resolved_sources.append((sp_name, raw_units))
+    all_source_spaces: Set[str] = {sp_name for sp_name, _ in resolved_sources}
+    touched_ids: Set[str] = set()
+
+    for sp_name, raw_units in resolved_sources:
         sp = decoded[sp_name]
         # Rule 21.7: Land units cannot be diverted from a space under siege
         enemy_land = [u for u in sp["landUnits"] if u["owner"] not in allies]
@@ -563,7 +569,7 @@ def plan_foreign_war_divert(
         for kind, cnt in parsed.items():
             if kind not in LAND_UNIT_KINDS:
                 raise ValueError(f"Rule 21.7: Only land units may be diverted to a Foreign War (got '{kind}').")
-            own_units = [u for u in sp["landUnits"] if u["owner"] == target_p]
+            own_units = [u for u in sp["landUnits"] if u["owner"] == target_p and u["id"] not in touched_ids]
             move_ids, pre_acts, snotes = _select_counters_or_split(
                 own_units,
                 rem_pool,
@@ -574,10 +580,21 @@ def plan_foreign_war_divert(
                 eff_actor,
                 decoded_map=decoded,
                 origin_space=sp_name,
+                exclude_spaces=all_source_spaces,
+                excluded_ids=touched_ids,
             )
             actions.extend(pre_acts)
             for pid in move_ids:
                 actions.append({"op": "move", "pieceId": pid, "actor": eff_actor, **dest_payload})
+            pre_touched = {a["pieceId"] for a in pre_acts if a.get("pieceId")}
+            touched_ids.update(move_ids)
+            touched_ids.update(pre_touched)
+            # Keep in-memory decoded spaces & remaining pool consistent across multi-space diverts
+            removed_from_sp = set(move_ids) | {
+                a["pieceId"] for a in pre_acts if a.get("op") == "move" and a.get("map") == "Land/Naval Units"
+            }
+            if removed_from_sp:
+                sp["landUnits"] = [u for u in sp["landUnits"] if u["id"] not in removed_from_sp]
             used_pool_ids = {a["pieceId"] for a in pre_acts if a.get("op") == "move" and a.get("map") == "Map"}
             rem_pool = [pc for pc in rem_pool if pc.get("id") not in used_pool_ids]
             notes.extend(snotes)

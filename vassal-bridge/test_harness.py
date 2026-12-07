@@ -327,6 +327,8 @@ class MockBridgeServer:
                     })
                 elif parsed.path == "/api/dialogs":
                     self._send(200, {"ok": True, "count": len(parent.dialogs), "dialogs": parent.dialogs})
+                elif parsed.path == "/api/screenshot":
+                    self._send(200, {"ok": True, "path": qs.get("saveTo", ""), "width": 1600, "height": 1000})
                 elif parsed.path == "/api/meta":
                     if parent.meta_palettes is not None:
                         self._send(200, {"ok": True, "maps": [{"name": "Map"}], "buttons": ["End Turn"], "palettes": parent.meta_palettes})
@@ -3166,7 +3168,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertEqual(rc_ck, 0, err_ck)
         self.assertIn("validation", json.loads(out_ck))
 
-        # 8. cmd_flip --unrest clear: charges 2 CP unless --free and runs Rule 12.4 validation
+        # 8. cmd_flip --unrest clear: charges 1 CP (Rule 12.4) unless --free and runs Rule 12.4 validation
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "France", "Test Card", 3)
         )
@@ -3177,7 +3179,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertEqual(rc_fl, 0, err_fl)
         fl = json.loads(out_fl)
         self.assertTrue(fl["validation"]["ok"])
-        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 2)
+        self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 1)
 
     def test_log_audit_grouping_and_vp_summary(self):
         self.bridge.log_entries = [
@@ -6530,6 +6532,409 @@ class TestParallelReligiousTrack(unittest.TestCase):
         self.assertEqual([r for r, _, _ in delivered_fr], ["Papacy", "Protestant"])
         self.assertIn("[PARALLEL CHECK + YOUR IMPULSE]", delivered_fr[0][2])
         self.assertIn("[PARALLEL CHECK]", delivered_fr[1][2])
+
+
+class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
+    """Tests for pipelined multi-slot [ON-DECK], sitrep --delta, Win-Clock/Card Intel, sync --wait react, reveal & chronicle."""
+
+    def setUp(self):
+        self.bridge = MockBridgeServer()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, ".his-session.json")
+        self.mem_dir = os.path.join(self.tmpdir.name, "memories")
+        self.session = {
+            "url": self.bridge.url,
+            "humanPower": "Observer",
+            "memoryDir": self.mem_dir,
+            "onDeck": True,
+            "onDeckDepth": 2,
+            "panes": {
+                "GM": "test:1.1",
+                "Ottoman": "test:2.1",
+                "Hapsburgs": "test:2.2",
+                "England": "test:2.3",
+                "France": "test:2.4",
+                "Papacy": "test:2.5",
+                "Protestant": "test:2.6",
+            },
+        }
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        self.bridge.hand_counts = {p: 4 for p in bridge_common.MAJOR_POWERS}
+        bridge_common.save_runtime_atomic(
+            self.cfg_path,
+            {
+                "diplomacyOpen": False,
+                "diplomacyDone": [],
+                "diplomacyWarned60": False,
+                "consecutivePasses": 0,
+                "phase": "action",
+                "activePower": "Ottoman",
+                "activeSince": time.time(),
+                "impulsePassers": [],
+                "batonHistory": [],
+                "watchRules": {},
+                "barriers": {},
+                "parallel": None,
+                "impulse": bridge_common.default_impulse_ledger("Ottoman"),
+            },
+        )
+
+    def tearDown(self):
+        self.bridge.close()
+        self.tmpdir.cleanup()
+
+    def test_pipelined_multi_slot_on_deck_dedup_parallel_and_watcher_recovery(self):
+        # 1. `init` defaults onDeck=True, onDeckDepth=2; `--no-on-deck` opts out; `on-deck` live toggle works
+        init_cfg = os.path.join(self.tmpdir.name, ".his-init-default.json")
+        rc_i, _out_i, err_i = _run_his(
+            ["--config", init_cfg, "init", "--pane", "GM=test:1.1", "--pane", "France=test:2.4", "--no-verify", "--no-tag"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_i, 0, err_i)
+        sess_def = bridge_common.load_session(init_cfg)
+        self.assertTrue(sess_def["onDeck"])
+        self.assertEqual(sess_def["onDeckDepth"], 2)
+
+        rc_od, out_od, err_od = _run_his(["--config", self.cfg_path, "on-deck", "depth", "2"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_od, 0, err_od)
+        self.assertIn("onDeck=True, onDeckDepth=2", out_od)
+
+        # 2. GM cue to Ottoman wakes Hapsburgs (1 away) & England (2 away) in one pipelined batch!
+        delivered = []
+
+        def fake_deliver(items, **kwargs):
+            delivered.extend(items)
+            return []
+
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=fake_deliver):
+            rc_gm, _out_gm, err_gm = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "Ottoman", "Action Phase Impulse 1 — your impulse!"],
+                {"HIS_ROLE": "GM"},
+            )
+            self.assertEqual(rc_gm, 0, err_gm)
+            self.assertEqual([r for r, _, _ in delivered], ["Ottoman", "Hapsburgs", "England"])
+            self.assertIn("[ON-DECK]", delivered[1][2])
+            self.assertIn("you are next", delivered[1][2])
+            self.assertIn("./his sitrep --delta", delivered[1][2])
+            self.assertIn("2 impulses away", delivered[2][2])
+
+            # 3. Ottoman -> Hapsburgs consumes Hapsburgs (sets lastPreppedBaton), does NOT re-ping England, wakes France!
+            delivered.clear()
+            bridge_common.update_impulse_runtime(
+                self.cfg_path, self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "Ottoman", "Janissaries", 5, card_mode="cp"),
+            )
+            rc_nx, out_nx, err_nx = _run_his(
+                ["--config", self.cfg_path, "next", "Suleiman marched to Belgrade"],
+                {"HIS_ROLE": "Ottoman"},
+            )
+            self.assertEqual(rc_nx, 0, err_nx)
+            self.assertIn("Baton passed -> @Hapsburgs", out_nx)
+            self.assertEqual([r for r, _, _ in delivered], ["France"])
+            rt_mid = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertEqual(rt_mid.get("lastPreppedBaton"), "Hapsburgs")
+            self.assertIn("England", rt_mid.get("onDeckPrepped") or {})
+            self.assertIn("France", rt_mid.get("onDeckPrepped") or {})
+            self.assertNotIn("Hapsburgs", rt_mid.get("onDeckPrepped") or {})
+
+            # chat_watcher baton enrichment attaches `--delta` fast-path hint for prepped Hapsburgs!
+            wcfg = chat_watcher.WatcherConfig(url=self.bridge.url, panes=dict(self.session["panes"]), human_power="Observer")
+            _tgts, enriched = chat_watcher.route_chat(
+                901, "Ottoman", "@Hapsburgs Suleiman marched to Belgrade. Your impulse!", wcfg, config_path=self.cfg_path
+            )
+            self.assertIn("Prepped on-deck: run `./his sitrep --delta`", enriched)
+
+            # 4. Parallel religion activation (Papacy & Protestant confirm religious) wakes Ottoman + pre-warms Hapsburgs & England!
+            bridge_common.save_runtime_atomic(
+                self.cfg_path,
+                {
+                    "diplomacyOpen": False,
+                    "diplomacyDone": [],
+                    "diplomacyWarned60": False,
+                    "consecutivePasses": 0,
+                    "phase": "action",
+                    "activePower": "France",
+                    "activeSince": time.time(),
+                    "impulsePassers": [],
+                    "batonHistory": [],
+                    "watchRules": {},
+                    "barriers": {},
+                    "parallel": None,
+                    "onDeckPrepped": {},
+                    "impulse": bridge_common.default_impulse_ledger("France"),
+                },
+            )
+            bridge_common.update_impulse_runtime(
+                self.cfg_path, self.session,
+                lambda rt: bridge_common.record_impulse_card(rt, "France", "Patron", 5, card_mode="cp"),
+            )
+            delivered.clear()
+            _run_his(["--config", self.cfg_path, "next", "France marched to Milan"], {"HIS_ROLE": "France"})
+            self.assertEqual([r for r, _, _ in delivered], ["Papacy", "Protestant"])
+            delivered.clear()
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Papacy"})
+            _run_his(["--config", self.cfg_path, "respond", "religious"], {"HIS_ROLE": "Protestant"})
+            # Ottoman launched in parallel AND Hapsburgs + England pre-warmed on-deck!
+            self.assertEqual([r for r, _, _ in delivered], ["Ottoman", "Hapsburgs", "England"])
+            self.assertIn("[PARALLEL IMPULSE]", delivered[0][2])
+            self.assertIn("[ON-DECK]", delivered[1][2])
+            self.assertIn("Papacy/Protestant || Ottoman", delivered[1][2])
+
+        # 5. Watchdog recovers dropped Enter on [ON-DECK] panes without escalating, and `is_pane_idle` ignores "Thought for 4s"
+        rt_od = bridge_common.load_runtime(self.cfg_path, self.session)
+        rt_od["onDeckPrepped"]["Hapsburgs"]["sentAt"] = time.time() - 12.0
+        bridge_common.save_runtime_atomic(self.cfg_path, rt_od)
+        sup = chat_watcher.SessionSupervisor(wcfg, self.cfg_path, lambda t, m: None)
+        with mock.patch("chat_watcher.extract_pane_prompt_draft", side_effect=lambda tgt: "[ON-DECK] test" if tgt == "test:2.2" else None), \
+             mock.patch("chat_watcher.run_tmux") as mock_tm:
+            sup.check_on_deck_enter_recovery()
+            mock_tm.assert_called_once_with("send-keys", "-t", "test:2.2", "Enter")
+
+        # `is_pane_idle` treats completed "Thought for 4s" above idle `❯` prompt as IDLE
+        fake_capture = mock.Mock(returncode=0, stdout="Thought for 4s\nDone!\n❯ \n")
+        with mock.patch("his_cli.infra.tmux.run_tmux", return_value=fake_capture):
+            self.assertTrue(bridge_common.is_pane_idle("test:2.2"))
+
+    def test_sitrep_win_clock_card_intel_per_power_screenshot_and_delta_mode(self):
+        # Set up a crisp Win-Clock (Hapsburgs 20 VP), Discard Pile (Foul Weather), Removed (95 Theses), and France-Hapsburgs war
+        self.bridge.global_props["HapsburgVP"] = 20
+        self.bridge.global_props["OttomanVP"] = 19
+        self.bridge.discard_pieces = [
+            {"id": "disc_fw", "name": "Foul Weather", "basicName": "Foul Weather", "image": "HIS-031.svg", "properties": {"CP": "2"}},
+        ]
+        self.bridge.removed_pieces = [
+            {"id": "rem_95t", "name": "Luther's 95 Theses", "basicName": "Luther's 95 Theses", "image": "HIS-008.svg", "properties": {"CP": "0"}},
+        ]
+
+        # 1. Full sitrep emits Win-Clock, Card & Deck Intel (Rule 6.2), and per-power board-france.png
+        rc1, out1, err1 = _run_his(["--config", self.cfg_path, "sitrep"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn("Win-Clock:", out1)
+        self.assertIn("Hapsburgs 20/25 VP", out1)
+        self.assertIn("Card & Deck Intel", out1)
+        self.assertIn("Rule 6.2", out1)
+        self.assertIn("#31 Foul Weather", out1)
+        self.assertIn("Unseen Responses", out1)
+        self.assertNotIn("Foul Weather,", out1.split("Unseen Responses")[1].splitlines()[0])
+        self.assertIn("board-france.png", out1)
+
+        # 2. Immediate `--delta` shows no changes AND does NOT call `/api/screenshot`
+        self.bridge.requests.clear()
+        rc2, out2, err2 = _run_his(["--config", self.cfg_path, "sitrep", "--delta"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("HIS Delta Sitrep", out2)
+        self.assertIn("no board changes since your last sitrep", out2)
+        self.assertFalse(any(p == "/api/screenshot" for _, p, _ in self.bridge.requests))
+
+        # 3. Mutate board (Hapsburgs VP 20->22, Milan gains Hapsburg 2r) -> `--delta` reports exact semantic diff!
+        self.bridge.global_props["HapsburgVP"] = 22
+        self.bridge.hand_counts["Hapsburgs"] = 3
+        self.bridge.map_pieces.append({
+            "id": "hap_2r_milan",
+            "basicName": "Hapsburg 2",
+            "name": "2 Hapsburg regulars",
+            "location": "Milan",
+            "zone": "",
+            "x": 2868,
+            "y": 1499,
+            "properties": {"Type": "2 Hapsburg regulars"},
+        })
+        self.bridge.log_entries.append({"seq": 40, "text": "* Hapsburgs marches 2 regulars into Milan"})
+        rc3, out3, err3 = _run_his(["--config", self.cfg_path, "sitrep", "--delta"], {"HIS_ROLE": "France"})
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("Hapsburgs 20->22 (+2)", out3)
+        self.assertIn("Hapsburgs 4->3", out3)
+        self.assertIn("Milan:", out3)
+        self.assertIn("Hapsburgs 0->2u", out3)
+        self.assertNotIn("=== Other Forces on Map ===", out3)
+
+    def test_sync_wait_react_all_clear_interrupted_and_timeout_fallback(self):
+        # Add eligible rival reaction (England holds Foul Weather)
+        self.bridge.eligible_sides = ["England"]
+        self.bridge.extra_hands = {
+            "England": [
+                {
+                    "id": "card_fw_eng",
+                    "name": "Foul Weather",
+                    "basicName": "Foul Weather",
+                    "image": "HIS-031.svg",
+                    "properties": {"CP": "2", "Home": "0", "Card": "1"},
+                    "cardText": "Play at start of an impulse.",
+                    "commands": [{"name": "Play as Response", "enabled": True}],
+                }
+            ]
+        }
+        bridge_common.update_impulse_runtime(
+            self.cfg_path, self.session,
+            lambda rt: (
+                bridge_common.reset_impulse_ledger(rt, active_power="France"),
+                bridge_common.record_impulse_card(rt, "France", "Patron", 5, card_mode="cp"),
+            ),
+        )
+
+        # Case A: Rival replies `pass` while France blocks on `--wait` -> executes march in same call, NO duplicate tmux wakeup!
+        def _bg_pass():
+            time.sleep(0.35)
+            _run_his(["--config", self.cfg_path, "respond", "pass"], {"HIS_ROLE": "England"})
+
+        delivered = []
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            t = threading.Thread(target=_bg_pass)
+            t.start()
+            rc_a, out_a, err_a = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--origin", "Milan", "--dest", "Pavia", "--wait", "--wait-timeout", "5"],
+                {"HIS_ROLE": "France"},
+            )
+            t.join(timeout=5.0)
+        self.assertEqual(rc_a, 0, err_a)
+        self.assertIn("[REACT COMPLETE:", out_a)
+        self.assertIn("Responses: all passed", out_a)
+        # Only initial delivery to England; NO redundant tmux wakeup back to France!
+        self.assertEqual([r for r, _, _ in delivered], ["England"])
+
+        # Case B: Rival plays Foul Weather during `--wait` -> returns [INTERRUPTED] cleanly in-turn!
+        def _bg_play():
+            time.sleep(0.35)
+            _run_his(["--config", self.cfg_path, "respond", "--card", "Foul Weather"], {"HIS_ROLE": "England"})
+
+        delivered.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            t2 = threading.Thread(target=_bg_play)
+            t2.start()
+            rc_b, out_b, err_b = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--origin", "Milan", "--dest", "Pavia", "--wait", "--wait-timeout", "5"],
+                {"HIS_ROLE": "France"},
+            )
+            t2.join(timeout=5.0)
+        self.assertEqual(rc_b, 0, err_b)
+        self.assertIn("Foul Weather", out_b)
+        self.assertEqual([r for r, _, _ in delivered], ["England"])
+
+        # Case C: Timeout fallback clears syncWait so later reply delivers asynchronously via tmux!
+        delivered.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_c, out_c, err_c = _run_his(
+                ["--config", self.cfg_path, "react", "--trigger", "move", "--origin", "Milan", "--dest", "Pavia", "--wait", "--wait-timeout", "1"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_c, 0, err_c)
+            self.assertIn("[WAITING]", out_c)
+            self.assertIn("will wake via tmux", out_c)
+            rt_to = bridge_common.load_runtime(self.cfg_path, self.session)
+            self.assertFalse(rt_to["barriers"]["France"]["syncWait"])
+            rc_late, _, err_late = _run_his(["--config", self.cfg_path, "respond", "pass"], {"HIS_ROLE": "England"})
+            self.assertEqual(rc_late, 0, err_late)
+            self.assertEqual([r for r, _, _ in delivered], ["England", "France"])
+
+    def test_verifiable_reveal_diplomacy_auto_reopen_and_chronicle(self):
+        # Open Diplomacy and mark England done
+        rc_op, _, err_op = _run_his(["--config", self.cfg_path, "diplomacy", "open"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_op, 0, err_op)
+        rc_dn, _, err_dn = _run_his(["--config", self.cfg_path, "diplomacy", "done"], {"HIS_ROLE": "England"})
+        self.assertEqual(rc_dn, 0, err_dn)
+        self.assertIn("England", bridge_common.load_runtime(self.cfg_path, self.session)["diplomacyDone"])
+
+        # France sends verified card reveal to England -> delivers verified text, reopens England's diplomacyDone, logs chronicle!
+        delivered = []
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_rv, out_rv, err_rv = _run_his(
+                ["--config", self.cfg_path, "reveal", "Patron of the Arts", "--to", "England", "Proof of 5 CP"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_rv, 0, err_rv)
+            self.assertIn("Verified reveal sent (France -> England)", out_rv)
+            self.assertEqual(len(delivered), 1)
+            self.assertIn("[VERIFIED CARD REVEAL: France -> England]", delivered[0][2])
+            self.assertIn("Patron of the Arts", delivered[0][2])
+            self.assertIn("Proof of 5 CP", delivered[0][2])
+            self.assertNotIn("England", bridge_common.load_runtime(self.cfg_path, self.session)["diplomacyDone"])
+
+            # Mark England done again, then send [SECRET DIPLO] -> auto-reopens England's diplomacyDone too!
+            _run_his(["--config", self.cfg_path, "diplomacy", "done"], {"HIS_ROLE": "England"})
+            self.assertIn("England", bridge_common.load_runtime(self.cfg_path, self.session)["diplomacyDone"])
+            rc_sd, _, err_sd = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "England", "Counter-offer: loan Rouen 1s for peace."],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_sd, 0, err_sd)
+            self.assertNotIn("England", bridge_common.load_runtime(self.cfg_path, self.session)["diplomacyDone"])
+
+        # Chronicle JSONL recorded both events under `<memoryDir>/chronicle.jsonl`!
+        cpath = os.path.join(self.mem_dir, "chronicle.jsonl")
+        self.assertTrue(os.path.isfile(cpath))
+        with open(cpath, "r", encoding="utf-8") as f:
+            events = [json.loads(ln) for ln in f if ln.strip()]
+        kinds = [e["kind"] for e in events]
+        self.assertIn("card_reveal", kinds)
+        self.assertIn("secret_diplo", kinds)
+
+    def test_secret_diplo_closed_blocks_power_to_power_send_and_reveal(self):
+        # 1. With diplomacyOpen=False, Power-to-Power `./his send` is BLOCKED (must use public `./his chat`)
+        delivered = []
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_blk, _, err_blk = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "France", "Wait to attack Milan."],
+                {"HIS_ROLE": "England"},
+            )
+        self.assertEqual(rc_blk, 3)
+        self.assertIn("BLOCKED: Secret tmux diplomacy is CLOSED", err_blk)
+        self.assertIn("./his chat", err_blk)
+        self.assertEqual(delivered, [])
+        self.assertEqual([b for _, p, b in self.bridge.requests if p == "/api/chat"], [])
+
+        # 2. Private `./his reveal` is also BLOCKED outside Diplomacy unless `--override` is passed
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_rv_blk, _, err_rv_blk = _run_his(
+                ["--config", self.cfg_path, "reveal", "Patron of the Arts", "--to", "England"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_rv_blk, 3)
+            self.assertIn("BLOCKED", err_rv_blk)
+            self.assertEqual(delivered, [])
+
+            rc_rv_ov, _, err_rv_ov = _run_his(
+                ["--config", self.cfg_path, "reveal", "Patron of the Arts", "--to", "England", "--override", "Event reveal"],
+                {"HIS_ROLE": "France"},
+            )
+            self.assertEqual(rc_rv_ov, 0, err_rv_ov)
+            self.assertEqual(len(delivered), 1)
+
+        # 3. Power -> GM and GM -> Power still succeed when diplomacyOpen=False
+        delivered.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_gm1, _, err_gm1 = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "GM", "Rules question about Milan."],
+                {"HIS_ROLE": "England"},
+            )
+            rc_gm2, _, err_gm2 = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "England", "Go ahead."],
+                {"HIS_ROLE": "GM"},
+            )
+        self.assertEqual(rc_gm1, 0, err_gm1)
+        self.assertEqual(rc_gm2, 0, err_gm2)
+        self.assertEqual([r for r, _, _ in delivered], ["GM", "England"])
+
+        # 4. Opening Diplomacy permits Power-to-Power `[SECRET DIPLO]` cleanly with no /api/chat noise
+        _run_his(["--config", self.cfg_path, "diplomacy", "open"], {"HIS_ROLE": "GM"})
+        delivered.clear()
+        self.bridge.requests.clear()
+        with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
+            rc_sd, _, err_sd = _run_his(
+                ["--config", self.cfg_path, "send", "--to", "France", "Secret Phase 3 deal: peace in Italy."],
+                {"HIS_ROLE": "England"},
+            )
+        self.assertEqual(rc_sd, 0, err_sd)
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("[SECRET DIPLO", delivered[0][2])
+        self.assertEqual([b for _, p, b in self.bridge.requests if p == "/api/chat"], [])
+
+        cpath = os.path.join(self.mem_dir, "chronicle.jsonl")
+        with open(cpath, "r", encoding="utf-8") as f:
+            events = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual([e for e in events if e.get("kind") == "whisper"], [])
+        self.assertEqual(len([e for e in events if e.get("kind") == "secret_diplo"]), 1)
 
 
 if __name__ == "__main__":

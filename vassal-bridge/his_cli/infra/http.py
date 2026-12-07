@@ -70,8 +70,11 @@ def http_request_status(
             raw = resp.read().decode("utf-8")
             return resp.status, _parse_json_body(raw)
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        return e.code, _parse_json_body(raw)
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+            return e.code, _parse_json_body(raw)
+        finally:
+            e.close()
     except urllib.error.URLError as e:
         raise BridgeConnectionError(f"Cannot reach VASSAL bridge at {base_url}: {e.reason}") from None
 

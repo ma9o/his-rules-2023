@@ -132,10 +132,22 @@ def _check_post_roll_gate(
 def _add_react_flags(p: argparse.ArgumentParser) -> None:
     """Attach optional inline `--react` gating flags to a military verb."""
     p.add_argument("--react", action="store_true", help="Run zero-leak reaction gate BEFORE mutating VASSAL (holds cleanly if any response is needed).")
+    p.add_argument("--wait", action="store_true", help="With --react, block synchronously until reactions complete and auto-execute if all pass.")
+    p.add_argument("--no-wait", action="store_true", help="With --react, return immediately even when session syncReact is enabled.")
+    p.add_argument("--wait-timeout", type=float, default=90.0, help="Max seconds for --wait before async fallback (default: 90).")
     p.add_argument("--announce", default="", help="Custom silent [ACT] narration for --react (auto-generated if omitted).")
     p.add_argument("--to", action="append", default=[], help="Extra explicit target power(s) for --react.")
     p.add_argument("--label", default="", help="Custom barrier label for --react.")
     p.add_argument("--include-halleys", action="store_true", help="Also gate Halley's Comet during --react.")
+
+
+def _resolve_wait_arg(args: argparse.Namespace) -> Tuple[Optional[bool], float]:
+    wait_arg: Optional[bool] = None
+    if getattr(args, "wait", False):
+        wait_arg = True
+    elif getattr(args, "no_wait", False):
+        wait_arg = False
+    return wait_arg, float(getattr(args, "wait_timeout", 90.0) or 90.0)
 
 
 def _add_override_flag(p: argparse.ArgumentParser) -> None:
@@ -268,6 +280,7 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
     if getattr(args, "react", False) and ctx.session_path and ctx.session:
         ann = getattr(args, "announce", "") or f"{power} marches {u_desc}{ldr_desc}: {route_str} ({plan['cpCost']} CP)."
         lbl = getattr(args, "label", "") or f"{power} march {route_str}"
+        wait_arg, wait_to = _resolve_wait_arg(args)
         rc_r, outcome_r = check_reactions(
             ctx,
             sender=cp_power,
@@ -280,14 +293,19 @@ def cmd_march(args: argparse.Namespace, ctx: CliContext) -> int:
             include_halleys=bool(getattr(args, "include_halleys", False)),
             label=lbl,
             announce=ann,
+            wait=wait_arg,
+            wait_timeout=wait_to,
         )
         if rc_r != 0:
             return rc_r
-        if outcome_r in ("waiting", "escalated"):
-            print(
-                f"[HOLD] March {route_str} NOT yet executed in VASSAL while reaction check resolves. "
-                "Once cleared, re-run without `--react`."
-            )
+        if outcome_r in ("waiting", "escalated", "interrupted"):
+            if outcome_r == "interrupted":
+                print(f"[INTERRUPTED] March {route_str} NOT executed due to rival reaction above — pivot immediately.")
+            else:
+                print(
+                    f"[HOLD] March {route_str} NOT yet executed in VASSAL while reaction check resolves. "
+                    "Once cleared, re-run without `--react`."
+                )
             return 0
 
     post_batch(ctx, plan["actions"], actor=actor)
@@ -414,6 +432,7 @@ def cmd_transport(args: argparse.Namespace, ctx: CliContext) -> int:
     if getattr(args, "react", False) and ctx.session_path and ctx.session:
         ann = getattr(args, "announce", "") or f"{power} naval transports {u_desc}{ldr_desc}: {plan['origin']} -> {via_s} -> {plan['dest']} ({plan['cpCost']} CP)."
         lbl = getattr(args, "label", "") or f"{power} transport {plan['origin']}->{plan['dest']}"
+        wait_arg, wait_to = _resolve_wait_arg(args)
         rc_r, outcome_r = check_reactions(
             ctx,
             sender=cp_power,
@@ -425,14 +444,19 @@ def cmd_transport(args: argparse.Namespace, ctx: CliContext) -> int:
             include_halleys=bool(getattr(args, "include_halleys", False)),
             label=lbl,
             announce=ann,
+            wait=wait_arg,
+            wait_timeout=wait_to,
         )
         if rc_r != 0:
             return rc_r
-        if outcome_r in ("waiting", "escalated"):
-            print(
-                f"[HOLD] Transport {plan['origin']} -> {plan['dest']} NOT yet executed in VASSAL while reaction check resolves. "
-                "Once cleared, re-run without `--react`."
-            )
+        if outcome_r in ("waiting", "escalated", "interrupted"):
+            if outcome_r == "interrupted":
+                print(f"[INTERRUPTED] Transport {plan['origin']} -> {plan['dest']} NOT executed due to rival reaction above — pivot immediately.")
+            else:
+                print(
+                    f"[HOLD] Transport {plan['origin']} -> {plan['dest']} NOT yet executed in VASSAL while reaction check resolves. "
+                    "Once cleared, re-run without `--react`."
+                )
             return 0
 
     post_batch(ctx, plan["actions"], actor=actor)
@@ -564,6 +588,7 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
     if getattr(args, "react", False) and not is_winter and ctx.session_path and ctx.session:
         ann = getattr(args, "announce", "") or f"{power} sails {plan['shipsMoved']} ship(s): {plan['origin']} -> {plan['dest']}."
         lbl = getattr(args, "label", "") or f"{power} sail {plan['origin']}->{plan['dest']}"
+        wait_arg, wait_to = _resolve_wait_arg(args)
         rc_r, outcome_r = check_reactions(
             ctx,
             sender=cp_power,
@@ -574,14 +599,19 @@ def cmd_sail(args: argparse.Namespace, ctx: CliContext) -> int:
             include_halleys=bool(getattr(args, "include_halleys", False)),
             label=lbl,
             announce=ann,
+            wait=wait_arg,
+            wait_timeout=wait_to,
         )
         if rc_r != 0:
             return rc_r
-        if outcome_r in ("waiting", "escalated"):
-            print(
-                f"[HOLD] Sail {plan['origin']} -> {plan['dest']} NOT yet executed in VASSAL while reaction check resolves. "
-                "Once cleared, re-run without `--react`."
-            )
+        if outcome_r in ("waiting", "escalated", "interrupted"):
+            if outcome_r == "interrupted":
+                print(f"[INTERRUPTED] Sail {plan['origin']} -> {plan['dest']} NOT executed due to rival reaction above — pivot immediately.")
+            else:
+                print(
+                    f"[HOLD] Sail {plan['origin']} -> {plan['dest']} NOT yet executed in VASSAL while reaction check resolves. "
+                    "Once cleared, re-run without `--react`."
+                )
             return 0
 
     post_batch(ctx, plan["actions"], actor=actor)
@@ -1456,6 +1486,7 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
             ann = getattr(args, "announce", "") or f"{attacker} declares Siege Assault on {info['space']} ({info['attDice']}d6 vs {info['defDice']}d6)."
             lbl = getattr(args, "label", "") or f"{attacker} assault {info['space']}"
             att_has_leader = bool((info.get("attForces") or {}).get("leaders"))
+            wait_arg, wait_to = _resolve_wait_arg(args)
             rc_r, outcome_r = check_reactions(
                 ctx,
                 sender=cp_power,
@@ -1466,14 +1497,19 @@ def cmd_assault(args: argparse.Namespace, ctx: CliContext) -> int:
                 include_halleys=bool(getattr(args, "include_halleys", False)),
                 label=lbl,
                 announce=ann,
+                wait=wait_arg,
+                wait_timeout=wait_to,
             )
             if rc_r != 0:
                 return rc_r
-            if outcome_r in ("waiting", "escalated"):
-                print(
-                    f"[HOLD] Siege Assault on {info['space']} NOT yet rolled while reaction check resolves. "
-                    "Once cleared, re-run without `--react`."
-                )
+            if outcome_r in ("waiting", "escalated", "interrupted"):
+                if outcome_r == "interrupted":
+                    print(f"[INTERRUPTED] Siege Assault on {info['space']} NOT rolled due to rival reaction above — pivot immediately.")
+                else:
+                    print(
+                        f"[HOLD] Siege Assault on {info['space']} NOT yet rolled while reaction check resolves. "
+                        "Once cleared, re-run without `--react`."
+                    )
                 return 0
 
     roll_res: Optional[dict] = None
@@ -1634,6 +1670,7 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
         if getattr(args, "react", False) and ctx.session_path and ctx.session:
             ann = getattr(args, "announce", "") or f"Ottoman initiates Piracy in {info['seaZone']} targeting {target} (2 CP)."
             lbl = getattr(args, "label", "") or f"Ottoman piracy {info['seaZone']} vs {target}"
+            wait_arg, wait_to = _resolve_wait_arg(args)
             rc_r, outcome_r = check_reactions(
                 ctx,
                 sender="Ottoman",
@@ -1643,14 +1680,19 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
                 include_halleys=bool(getattr(args, "include_halleys", False)),
                 label=lbl,
                 announce=ann,
+                wait=wait_arg,
+                wait_timeout=wait_to,
             )
             if rc_r != 0:
                 return rc_r
-            if outcome_r in ("waiting", "escalated"):
-                print(
-                    f"[HOLD] Piracy in {info['seaZone']} vs {target} NOT yet rolled while reaction check resolves. "
-                    "Once cleared, re-run without `--react`."
-                )
+            if outcome_r in ("waiting", "escalated", "interrupted"):
+                if outcome_r == "interrupted":
+                    print(f"[INTERRUPTED] Piracy in {info['seaZone']} vs {target} NOT rolled due to rival reaction above — pivot immediately.")
+                else:
+                    print(
+                        f"[HOLD] Piracy in {info['seaZone']} vs {target} NOT yet rolled while reaction check resolves. "
+                        "Once cleared, re-run without `--react`."
+                    )
                 return 0
 
         anti_dice = int(info["antiPiracyDice"])

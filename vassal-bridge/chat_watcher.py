@@ -39,7 +39,9 @@ from his_cli.infra import (
     _is_barrier_expired,
     advance_baton,
     any_pane_queue_has_items,
+    append_chronicle_event,
     can_open_parallel_religion_check,
+    consume_on_deck_prepped,
     deliver_tmux,
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
@@ -63,7 +65,9 @@ from his_cli.infra import (
     open_parallel_religion_check,
     pane_queue_has_items,
     parse_pane_spec,
+    plan_on_deck_dispatches,
     post_act_silent,
+    resolve_on_deck_config,
     run_tmux,
     runtime_lock,
     sanitize_single_line,
@@ -103,11 +107,13 @@ ENGINE_NOISE_RE = re.compile(
 # Unsubmitted message prefixes our own harness sends to AI panes (for dropped-Enter recovery)
 HARNESS_MSG_PREFIXES: Tuple[str, ...] = (
     "[gm] ",
+    "[on-deck]",
     "[parallel ",
     "[react ",
     "[react escalation",
     "[response check ",
     "[secret diplo",
+    "[verified card reveal",
     "[vassal chat ",
     "[watchdog]",
     "[diplomacy timer]",
@@ -290,18 +296,23 @@ def _enrich_baton_chat_delivery(
             or (bool(last_real.get("passed")) and "pass" in msg_norm)
         )
 
+    prepped_tail = (
+        " [Prepped on-deck: run `./his sitrep --delta` to check only what changed, then execute immediately!]"
+        if rt.get("lastPreppedBaton") == next_power
+        else ""
+    )
     recap = format_baton_recap(recent, current_phase=rt.get("phase"))
     if same_content:
         if len(recent) <= 1:
-            return None
+            return (f"[VASSAL CHAT #{seq}] <{sender_label}> - {message}{prepped_tail}") if prepped_tail else None
         cue_m = BATON_CUE_RE.search(message.strip())
         cue_tail = cue_m.group(0).strip() if cue_m else "Your impulse!"
         return (
-            f"[VASSAL CHAT #{seq}] <{sender_label}> - @{next_power} {cue_tail} "
+            f"[VASSAL CHAT #{seq}] <{sender_label}> - @{next_power} {cue_tail}{prepped_tail} "
             f"|| Recent impulses ({len(recent)}): {recap}"
         )
 
-    return f"[VASSAL CHAT #{seq}] <{sender_label}> - {message} || Prior impulses ({len(recent)}): {recap}"
+    return f"[VASSAL CHAT #{seq}] <{sender_label}> - {message}{prepped_tail} || Prior impulses ({len(recent)}): {recap}"
 
 
 def _fast_handoff_human_turn(
@@ -334,10 +345,11 @@ def _fast_handoff_human_turn(
 
     parallel_check_msgs: Dict[str, str] = {}
     parallel_check_powers: List[str] = []
+    on_deck_deliveries: List[Tuple[str, str, str]] = []
     try:
         with runtime_lock(config_path):
             session = load_session(config_path)
-            on_deck_enabled = bool(session.get("onDeck"))
+            on_deck_enabled, on_deck_depth = resolve_on_deck_config(session)
             par_rel_enabled = bool(session.get("parallelReligion", True))
             rt = load_runtime(config_path, session)
             if rt.get("diplomacyOpen"):
@@ -403,6 +415,28 @@ def _fast_handoff_human_turn(
                         active_history=outcome.get("recentHistory") or [],
                         waiting_history=waiting_hist,
                     )
+            if outcome.get("nextPower"):
+                consume_on_deck_prepped(rt, outcome["nextPower"], phase=phase)
+            if (
+                on_deck_enabled
+                and not outcome["phaseEnded"]
+                and not parallel_check_msgs
+                and not outcome.get("parallelWaiting")
+                and outcome.get("nextPower")
+                and outcome["nextPower"] != human_p
+                and outcome["nextPower"] in cfg.panes
+            ):
+                on_deck_deliveries = plan_on_deck_dispatches(
+                    rt,
+                    anchor_power=outcome["nextPower"],
+                    active_label=outcome["nextPower"],
+                    phase=phase,
+                    human_power=human_p,
+                    panes=cfg.panes,
+                    hand_counts=hand_counts,
+                    consecutive_passes=outcome["consecutivePasses"],
+                    depth=on_deck_depth,
+                )
             if not cfg.dry_run:
                 save_runtime_atomic(config_path, rt)
     except Exception:
@@ -468,18 +502,21 @@ def _fast_handoff_human_turn(
             http_request_status("POST", cfg.url, "/api/chat", payload={"actor": human_p, "message": chat_msg})
         except Exception:
             return None, None, False
-        on_deck_p = outcome.get("onDeckPower")
-        if on_deck_enabled and on_deck_p and on_deck_p in cfg.panes and on_deck_p != next_power:
-            od_msg = format_on_deck_message(
-                active_power=next_power,
-                on_deck_power=on_deck_p,
-                phase=phase,
-                recent_history=outcome.get("onDeckHistory"),
-            )
+        if on_deck_deliveries:
             deliver_tmux(
-                [(on_deck_p, cfg.panes[on_deck_p], od_msg)],
+                on_deck_deliveries,
                 session_path=config_path,
-                quiet_roles={on_deck_p},
+                quiet_roles={r for r, _, _ in on_deck_deliveries},
+            )
+            append_chronicle_event(
+                config_path,
+                session,
+                {
+                    "kind": "on_deck",
+                    "phase": phase,
+                    "anchor": next_power,
+                    "powers": [r for r, _, _ in on_deck_deliveries],
+                },
             )
     return next_power, skip_note.strip() or None, True
 
@@ -603,6 +640,7 @@ class SessionSupervisor:
         self._turn_nudged: Dict[Tuple[str, float], float] = {}
         self._turn_escalated: Set[Tuple[str, float]] = set()
         self._turn_enter_retried: Dict[Tuple[str, float], float] = {}
+        self._on_deck_enter_retried: Dict[Tuple[str, float], float] = {}
         self._seen_dialogs: Set[Tuple[str, Tuple[str, ...]]] = set()
         self._last_dialog_check: float = 0.0
 
@@ -653,6 +691,7 @@ class SessionSupervisor:
                 if self.cfg.watchdog_enabled:
                     self.check_barrier_watchdog(session=session, rt=rt)
                     self.check_active_turn_watchdog(session=session, rt=rt)
+                    self.check_on_deck_enter_recovery(session=session, rt=rt)
         if self.cfg.dialog_watch_enabled:
             self.check_dialogs()
 
@@ -962,6 +1001,46 @@ class SessionSupervisor:
         self._turn_nudged = {k: v for k, v in self._turn_nudged.items() if k in active_keys or k[0] in deferred_roles}
         self._turn_escalated = {k for k in self._turn_escalated if k in active_keys or k[0] in deferred_roles}
         self._turn_enter_retried = {k: v for k, v in self._turn_enter_retried.items() if k in active_keys or k[0] in deferred_roles}
+
+    def check_on_deck_enter_recovery(
+        self,
+        session: Optional[dict] = None,
+        rt: Optional[dict] = None,
+    ) -> None:
+        """Recover dropped Enter keys on speculative `[ON-DECK]` panes (never nudges or escalates)."""
+        state = self._load_state(session, rt)
+        if state is None:
+            return
+        _session, cur_rt = state
+        if cur_rt.get("diplomacyOpen"):
+            return
+        prepped = cur_rt.get("onDeckPrepped") or {}
+        if not isinstance(prepped, dict) or not prepped:
+            self._on_deck_enter_retried.clear()
+            return
+        now = time.time()
+        live_keys: Set[Tuple[str, float]] = set()
+        for role, meta in prepped.items():
+            if role == "GM" or role not in self.cfg.panes or not isinstance(meta, dict):
+                continue
+            sent_at = float(meta.get("sentAt") or 0.0)
+            age = now - sent_at
+            if age < 8.0 or age > 180.0:
+                continue
+            key = (role, sent_at)
+            live_keys.add(key)
+            if (now - self._on_deck_enter_retried.get(key, 0.0)) < 15.0:
+                continue
+            target = self.cfg.panes[role]
+            draft = extract_pane_prompt_draft(target)
+            if draft and (
+                draft.lower().startswith("[on-deck]") or draft.lower().startswith("[pasted content")
+            ):
+                self._on_deck_enter_retried[key] = now
+                if not self.cfg.dry_run:
+                    run_tmux("send-keys", "-t", target, "Enter")
+                log_info(f"[WATCHDOG] Recovered dropped Enter on [ON-DECK] pane {role} ({target}).")
+        self._on_deck_enter_retried = {k: v for k, v in self._on_deck_enter_retried.items() if k in live_keys}
 
     def check_dialogs(self) -> None:
         now = time.monotonic()

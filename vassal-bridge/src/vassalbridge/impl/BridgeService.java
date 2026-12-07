@@ -161,6 +161,8 @@ public final class BridgeService {
           return MiniHttpServer.Response.ok(executeWithLogs(() -> sendDeck(body)));
         case "/api/decks/purge-diplomacy":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> purgeDiplomacyCards(body)));
+        case "/api/decks/extract":
+          return MiniHttpServer.Response.ok(executeWithLogs(() -> extractFromDeck(body)));
         case "/api/hands/transfer-random":
           return MiniHttpServer.Response.ok(executeWithLogs(() -> transferRandomHandCards(body)));
         case "/api/reactions/eligible":
@@ -749,7 +751,7 @@ public final class BridgeService {
             "Fog-of-war violation: viewer '" + viewer.raw + "' cannot move hidden piece " + id);
         }
         VASSAL.build.module.Map oldMap = piece.getMap();
-        Destination dest = DestinationResolver.resolveDestination(body, oldMap);
+        Destination dest = DestinationResolver.resolveDestination(body, oldMap, piece);
         if (viewer != null && !viewer.gm && !viewer.omni
             && DestinationResolver.isPrivateMap(dest.map) && !canViewMap(dest.map, viewer)) {
           throw new HttpException(403,
@@ -1169,6 +1171,183 @@ public final class BridgeService {
       if (diploDeck != null) {
         out.put("diplomacyDeckCount", diploDeck.getPieceCount());
       }
+      return out;
+    });
+  }
+
+  private Map<String, Object> extractFromDeck(Map<String, Object> body) {
+    String viewerParam = Json.str(body, "viewer");
+    ViewerContext viewer = PieceSerializer.isBlank(viewerParam) ? null : resolveViewer(viewerParam);
+    if (viewer == null || (!viewer.gm && !viewer.omni)) {
+      throw new HttpException(403,
+        "Fog-of-war violation: /api/decks/extract is GM-only (viewer=gm required).");
+    }
+    String cardQuery = Json.str(body, "card");
+    if (PieceSerializer.isBlank(cardQuery)) {
+      throw new HttpException(400, "Provide 'card' (card title, unique substring, or card number)");
+    }
+    String deckName = Json.str(body, "deck");
+    if (PieceSerializer.isBlank(deckName)) deckName = "Cards";
+    String commandName = Json.str(body, "command");
+    String actor = Json.str(body, "actor");
+    boolean doShuffle = Json.bool(body, "shuffle", true);
+    boolean dryRun = Json.bool(body, "dryRun", false);
+
+    final String finalDeckName = deckName;
+    final String trimmedQuery = cardQuery.trim();
+    int parsedNum = -1;
+    try {
+      parsedNum = Integer.parseInt(trimmedQuery.replaceFirst("^#", ""));
+    } catch (NumberFormatException ignored) {}
+    final int targetNum = parsedNum;
+    final String normQuery = PieceSerializer.normalizeKey(trimmedQuery);
+
+    return withActorSide(actor, () -> {
+      DrawPile dp = DestinationResolver.findDrawPileRequired(finalDeckName);
+      Deck deck = DestinationResolver.resolveLiveDeck(dp);
+      if (deck == null) {
+        throw new HttpException(404, "DrawPile '" + finalDeckName + "' has no active Deck");
+      }
+
+      List<GamePiece> exactMatches = new ArrayList<>();
+      List<GamePiece> subMatches = new ArrayList<>();
+      for (int i = 0; i < deck.getPieceCount(); i++) {
+        GamePiece p = deck.getPieceAt(i);
+        if (targetNum > 0 && HisCardRules.extractCardNumber(p) == targetNum) {
+          exactMatches.add(p);
+          continue;
+        }
+        String nm = PieceSerializer.safeName(p, true);
+        GamePiece inner = Decorator.getInnermost(p);
+        String bn = inner != null ? inner.getName() : null;
+        String n1 = PieceSerializer.normalizeKey(nm);
+        String n2 = PieceSerializer.normalizeKey(bn);
+        if (normQuery.equals(n1) || normQuery.equals(n2)) {
+          exactMatches.add(p);
+        } else if (n1.contains(normQuery) || n2.contains(normQuery)) {
+          subMatches.add(p);
+        }
+      }
+
+      List<GamePiece> matches = !exactMatches.isEmpty() ? exactMatches : subMatches;
+      if (matches.isEmpty()) {
+        Map<String, Object> miss = new LinkedHashMap<>();
+        miss.put("ok", true);
+        miss.put("found", false);
+        miss.put("dryRun", dryRun);
+        miss.put("deck", dp.getConfigureName());
+        miss.put("query", trimmedQuery);
+        miss.put("remainingCount", deck.getPieceCount());
+        return miss;
+      }
+      if (matches.size() > 1) {
+        throw new HttpException(400,
+          "Ambiguous card query '" + trimmedQuery + "' matched " + matches.size()
+          + " cards in '" + dp.getConfigureName() + "' — pass exact title or card number.");
+      }
+
+      GamePiece piece = matches.get(0);
+      String cardName = PieceSerializer.safeName(piece, true);
+      int cardNum = HisCardRules.extractCardNumber(piece);
+      List<String> availCmds = new ArrayList<>();
+      for (Map<String, Object> cm : PieceSerializer.extractKeyCommands(piece)) {
+        availCmds.add(String.valueOf(cm.get("name")));
+      }
+
+      Map<String, Object> out = new LinkedHashMap<>();
+      out.put("ok", true);
+      out.put("found", true);
+      out.put("dryRun", dryRun);
+      out.put("deck", dp.getConfigureName());
+      out.put("id", piece.getId());
+      out.put("name", cardName);
+      out.put("cardNumber", cardNum);
+      out.put("commands", availCmds);
+
+      if (dryRun) {
+        out.put("remainingCount", deck.getPieceCount());
+        return out;
+      }
+
+      GameModule gm = GameModule.getGameModule();
+      Set<VASSAL.build.module.Map> dirtyMaps = new LinkedHashSet<>();
+      if (deck.getMap() != null) dirtyMaps.add(deck.getMap());
+
+      Map<String, Object> destSpec = new LinkedHashMap<>();
+      if (body.containsKey("toMap")) destSpec.put("map", body.get("toMap"));
+      else if (body.containsKey("toSide")) destSpec.put("map", DestinationResolver.resolveSideName(Json.str(body, "toSide")));
+      else if (body.containsKey("map")) destSpec.put("map", body.get("map"));
+      if (body.containsKey("toDeck")) destSpec.put("deck", body.get("toDeck"));
+      if (body.containsKey("region")) destSpec.put("region", body.get("region"));
+      if (body.containsKey("location")) destSpec.put("location", body.get("location"));
+      if (body.containsKey("zone")) destSpec.put("zone", body.get("zone"));
+
+      // Pull the card out of the face-down Deck before executing commands or moving to target.
+      if (!PieceSerializer.isBlank(commandName)) {
+        Destination stageDest = !destSpec.isEmpty()
+            ? DestinationResolver.resolveDestination(destSpec, deck.getMap())
+            : new Destination(deck.getMap(), new Point(deck.getPosition().x + 120, deck.getPosition().y), false, true);
+        Command stageCmd = placePieceCommand(piece, stageDest, false, true, false);
+        if (!stageCmd.isNull()) {
+          gm.sendAndLog(stageCmd);
+        }
+        if (piece.getMap() != null) dirtyMaps.add(piece.getMap());
+
+        KeyCommand matched = PieceSerializer.findMatchingKeyCommand(piece, commandName, null);
+        if (matched == null) {
+          List<String> postCmds = new ArrayList<>();
+          for (Map<String, Object> cm : PieceSerializer.extractKeyCommands(piece)) {
+            postCmds.add(String.valueOf(cm.get("name")));
+          }
+          Command restore = placePieceCommand(piece, new Destination(deck.getMap(), new Point(deck.getPosition()), true, true), false, false, false);
+          if (!restore.isNull()) gm.sendAndLog(restore);
+          throw new HttpException(400,
+            "Command '" + commandName + "' not found/enabled on extracted card '" + cardName
+            + "' (id=" + piece.getId() + "). Available: " + postCmds);
+        }
+        KeyStroke ks = matched.getKeyStroke();
+        if (ks == null && matched.getNamedKeyStroke() != null) {
+          ks = matched.getNamedKeyStroke().getKeyStroke();
+        }
+        if (ks == null) {
+          throw new HttpException(400, "Matched command '" + matched.getName() + "' has no KeyStroke");
+        }
+        Command execCmd = piece.keyEvent(ks);
+        if (execCmd != null && !execCmd.isNull()) {
+          gm.sendAndLog(execCmd);
+        }
+        if (piece.getMap() != null) dirtyMaps.add(piece.getMap());
+        out.put("commandExecuted", matched.getName());
+      } else {
+        if (destSpec.isEmpty()) {
+          destSpec.put("deck", "Discard Pile");
+        }
+        Destination dest = DestinationResolver.resolveDestination(destSpec, deck.getMap());
+        boolean unmask = !dest.isDeck || Json.bool(body, "faceUp", true);
+        Command moveCmd = placePieceCommand(piece, dest, true, unmask, false);
+        if (!moveCmd.isNull()) {
+          gm.sendAndLog(moveCmd);
+        }
+        if (piece.getMap() != null) dirtyMaps.add(piece.getMap());
+      }
+
+      if (doShuffle && deck.getPieceCount() > 1) {
+        Command shuf = deck.shuffle();
+        if (shuf != null && !shuf.isNull()) {
+          gm.sendAndLog(shuf);
+        }
+      }
+
+      for (VASSAL.build.module.Map m : dirtyMaps) m.repaint();
+      DestinationResolver.repaintAllMaps();
+
+      boolean stillExists = gm.getGameState().getPieceForId(piece.getId()) != null;
+      out.put("exists", stillExists);
+      if (stillExists) {
+        out.put("map", piece.getMap() != null ? piece.getMap().getMapName() : null);
+        out.put("location", piece.getProperty("LocationName"));
+      }
+      out.put("remainingCount", deck.getPieceCount());
       return out;
     });
   }

@@ -21,6 +21,7 @@ from .data import (
     infer_piece_owner,
     is_leader_piece,
     is_schmalkaldic_active,
+    load_cards_json,
     load_tables_json,
     piece_display_name,
     space_is_fortified,
@@ -222,9 +223,18 @@ def check_pass_legality(
 def _keys_vp_for_power(power: str, key_count: int, tables: dict) -> int:
     chart = ((tables.get("powers") or {}).get(power) or {}).get("keysChart") or []
     best = 0
+    prev_best = 0
     for row in chart:
         if int(row.get("keys", 0)) <= key_count:
-            best = int(row.get("vp", 0))
+            raw_vp = row.get("vp", 0)
+            if isinstance(raw_vp, (int, float)) or (isinstance(raw_vp, str) and raw_vp.strip().lstrip("-").isdigit()):
+                prev_best = best
+                best = int(raw_vp)
+            else:
+                # Auto Win box (e.g. "Auto Win"): VASSAL advances the power's VP marker by one key step.
+                step = (best - prev_best) if best > prev_best else (1 if power == "Hapsburgs" else 2)
+                prev_best = best
+                best = best + step
     return best
 
 
@@ -234,7 +244,11 @@ def _prot_track_vp(prot_spaces: int, tables: dict) -> Tuple[int, int]:
     best = (15, 0)
     for row in track:
         if int(row.get("spaces", 0)) <= prot_spaces:
-            best = (int(row.get("papacyVP", 0)), int(row.get("protestantVP", 0)))
+            raw_pap = row.get("papacyVP", 0)
+            raw_prot = row.get("protestantVP", 0)
+            pap_vp = int(raw_pap) if isinstance(raw_pap, (int, float)) or str(raw_pap).strip().lstrip("-").isdigit() else best[0]
+            prot_vp = int(raw_prot) if isinstance(raw_prot, (int, float)) or str(raw_prot).strip().lstrip("-").isdigit() else best[1]
+            best = (pap_vp, prot_vp)
     return best
 
 
@@ -794,8 +808,17 @@ def compute_new_world_plan(
                 modifiers.append(f"{bn}@{zn or loc}")
             elif "explor" in low or "cabot" in low or exp_hit:
                 charts_cmd = next((c for c in cmds if "charts available" in c.lower()), None)
-                uncharted = bool(charts_cmd) or ("uncharted" in low) or ("-1" in low)
                 is_cabot = "cabot" in low
+                exp_prop = str((p.get("properties") or {}).get("Exploration") or "").strip().lower()
+                nm_low = nm.lower()
+                # Note: VASSAL keeps the 'Charts Available' toggle command enabled even on the Charted side,
+                # so explicit Charted state (Exploration='Charted' / name='Charted') must take precedence.
+                if is_cabot or exp_prop == "charted" or ("charted" in nm_low and "uncharted" not in nm_low) or ("0:" in nm_low):
+                    uncharted = False
+                elif exp_prop == "uncharted" or ("uncharted" in low) or ("-1" in low):
+                    uncharted = True
+                else:
+                    uncharted = bool(charts_cmd)
                 item: Dict[str, Any] = {
                     "power": (exp_hit[0] if exp_hit else owner) or "?",
                     "name": nm,
@@ -860,9 +883,15 @@ def compute_new_world_plan(
                         "commands": cmds,
                     })
         elif zn == "Colonies" and bn and bn not in ("France", "England", "Hapsburg"):
-            colonies.append({"name": nm, "basicName": bn, "location": loc, "id": p["id"]})
+            low_col = f"{bn} {nm}".lower()
+            col_pwr = infer_piece_owner(p) or normalize_power(loc) or loc
+            if any(mk in low_col for mk in ("galleon", "plantation", "colonial governor", "native uprising", "raider")):
+                modifiers.append(f"{col_pwr}:{nm}")
+            else:
+                colonies.append({"name": nm, "basicName": bn, "power": col_pwr, "location": loc, "id": p["id"]})
         elif zn == "Galleons" and bn:
-            modifiers.append(f"Galleons:{bn}")
+            mod_pwr = infer_piece_owner(p) or normalize_power(loc) or ""
+            modifiers.append(f"{mod_pwr}:{nm}" if mod_pwr else f"Galleons:{nm}")
 
     for mp in nw_powers:
         available_explorers[mp].sort(key=lambda x: (-x["rating"], x["name"], x["id"]))
@@ -1111,12 +1140,20 @@ def compute_new_world_riches_plan(
             ow = infer_piece_owner(piece)
             if ow in ("Hapsburgs", "England", "France", "Protestant"):
                 return ow
+            loc_pwr = normalize_power(str(piece.get("location") or ""))
+            if loc_pwr in ("Hapsburgs", "England", "France", "Protestant"):
+                return loc_pwr
             return colony_owner_map.get(norm_bn, "Hapsburgs")
 
+        nm_low = nm.lower()
         if "plantation" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
             plantations.add(_detect_pwr())
         elif "galleon" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
             galleons.add(_detect_pwr())
+        elif ("native uprising" in nm_low and "colonial governor" not in nm_low) and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            uprisings.add(_detect_pwr())
+        elif ("colonial governor" in nm_low and "native uprising" not in nm_low) and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
+            governors.add(_detect_pwr())
         elif "colonial governor" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
             governors.add(_detect_pwr())
         elif "native uprising" in low and zn in ("Colonies", "New World Conquests", "Galleons", "NewWorld"):
@@ -1129,7 +1166,8 @@ def compute_new_world_riches_plan(
             entries.append({"power": owner, "name": nm, "column": col_key, "isColony": False, "id": p["id"], "commands": cmds})
         elif zn in ("Colonies", "New World Conquests") and nk in colony_owner_map:
             col_key = "Potosi" if "potosi" in nk else "Colony"
-            entries.append({"power": colony_owner_map[nk], "name": nm, "column": col_key, "isColony": True, "id": p["id"], "commands": cmds})
+            col_owner = _detect_pwr() if "potosi" in nk else colony_owner_map[nk]
+            entries.append({"power": col_owner, "name": nm, "column": col_key, "isColony": True, "id": p["id"], "commands": cmds})
 
     # Rule 20.4 Raider order: French -> English -> Protestant
     raider_order = {"France": 0, "England": 1, "Protestant": 2}
@@ -1240,6 +1278,8 @@ def compute_pregnancy_plan(
     notes: List[str] = []
     if "catherine of aragon" in norm_key(wife_name):
         violations.append("Rule 21.3: Henry VIII cannot roll on the Pregnancy Chart while married to Catherine of Aragon.")
+    elif "divorce" in norm_key(wife_name):
+        violations.append("Rule 21.3: Henry VIII cannot roll on the Pregnancy Chart while on 'asks for a divorce' (must advance to Anne Boleyn first).")
     if edward_born:
         violations.append("Rule 21.3: Edward VI has already been born (no further Pregnancy Chart rolls if Healthy Edward).")
     if not violations:
@@ -1295,4 +1335,713 @@ def evaluate_pregnancy_roll(raw_die: int, plan: dict, *, mod: int = 0) -> dict:
         "result": row_text or desired,
         "command": matched_cmd,
         "pieceId": (plan.get("wife") or {}).get("id"),
+    }
+
+
+# ==================== Win-Clock Radar, Public Card Intel & Sitrep Delta ====================
+
+AUTO_WIN_KEY_THRESHOLDS: Dict[str, int] = {
+    "Ottoman": 11,
+    "Hapsburgs": 14,
+    "England": 9,
+    "France": 11,
+    "Papacy": 7,
+}
+
+_CARD_DECK_ENTRY_TURN_RE = re.compile(r"^turn\s+(\d+)$", re.IGNORECASE)
+_RULER_MANDATORY_RULERS: Dict[int, Tuple[str, str]] = {
+    10: ("Papacy", "clement vii"),
+    14: ("Papacy", "paul iii"),
+    19: ("England", "edward vi"),
+    20: ("France", "henry ii"),
+    21: ("England", "mary i"),
+    22: ("Papacy", "julius iii"),
+    23: ("England", "elizabeth i"),
+}
+
+
+def _card_entry_turn(card_meta: dict) -> int:
+    """Return the Turn number when a main-deck card enters play (1 for initial Deck/Turn 1)."""
+    deck = str(card_meta.get("deck") or "").strip()
+    if not deck or deck.lower() in ("deck", "main deck", "cards", "turn 1"):
+        return 1
+    m = _CARD_DECK_ENTRY_TURN_RE.match(deck)
+    if m:
+        return int(m.group(1))
+    if "turn 3" in deck.lower():
+        return 3
+    if "turn 4" in deck.lower():
+        return 4
+    if "turn 5" in deck.lower():
+        return 5
+    if "turn 6" in deck.lower():
+        return 6
+    if "turn 7" in deck.lower():
+        return 7
+    if "turn 8" in deck.lower():
+        return 8
+    # Variable cards (e.g. Mary I / Elizabeth I) only enter late via Pregnancy Chart
+    if "variable" in deck.lower():
+        return 99
+    return 1
+
+
+def compute_win_clock_and_threats(
+    state: dict,
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    diplo: DiplomacyState,
+    map_json: dict,
+    *,
+    target_power: Optional[str] = None,
+) -> dict:
+    """
+    Compute deterministic live Victory Clocks (Military Auto-Win Keys, 25 VP, 50 ProtSpaces,
+    Turn 4+ Domination) and, when `target_power` is specified, 1-2 hop land & 1-sea amphibious
+    Strike Radar (defensive threats to your Keys/Capitals/Electorates and exposed enemy Keys).
+    """
+    gp = state.get("globalProperties") or {}
+    turn = int(((state.get("turn") or {}).get("turn")) or 1)
+
+    keys_clean: Counter = Counter()
+    prot_spaces_clean = 0
+    for sp in decoded.values():
+        if sp["key"] and not sp["unrest"]:
+            keys_clean[sp["controller"]] += 1
+        if sp["christian"] and sp["religion"] == "Protestant" and not sp["unrest"]:
+            prot_spaces_clean += 1
+
+    vps: Dict[str, int] = {}
+    for p in MAJOR_POWERS:
+        raw = gp.get(POWERS[p]["vpProp"])
+        try:
+            vps[p] = int(raw) if raw is not None and str(raw).strip() != "" else 0
+        except (TypeError, ValueError):
+            vps[p] = 0
+
+    clocks: List[str] = []
+    # 1. Military Auto-Win Key clocks
+    for p, thresh in AUTO_WIN_KEY_THRESHOLDS.items():
+        k = keys_clean[p]
+        dist = thresh - k
+        if dist <= 0:
+            clocks.append(f"RED ALERT: {p} AT AUTO-WIN KEYS ({k}/{thresh})!")
+        elif dist <= 2:
+            clocks.append(f"KEY CLOCK: {p} {k}/{thresh} Keys ({dist} from Auto-Win!)")
+
+    # 2. Religious Auto-Win clock
+    if prot_spaces_clean >= 50:
+        clocks.append(f"RED ALERT: Protestant AT {prot_spaces_clean}/50 spaces!")
+    elif prot_spaces_clean >= 38:
+        clocks.append(f"RELIGION CLOCK: Protestant {prot_spaces_clean}/50 spaces ({50 - prot_spaces_clean} away)")
+
+    # 3. 25 VP & Turn 4+ Domination clocks
+    ranked = sorted(MAJOR_POWERS, key=lambda p: (-vps[p], p))
+    top_p, second_p = ranked[0], ranked[1]
+    lead = vps[top_p] - vps[second_p]
+    for p in ranked:
+        if vps[p] >= 25:
+            clocks.append(f"RED ALERT: {p} AT {vps[p]}/25 VP!")
+        elif vps[p] >= 18:
+            clocks.append(f"VP CLOCK: {p} {vps[p]}/25 VP ({25 - vps[p]} away)")
+    if turn >= 4 and lead >= 3:
+        tag = "RED ALERT" if lead >= 5 else "DOMINATION"
+        clocks.append(f"{tag} (T{turn}): {top_p}({vps[top_p]}) leads {second_p}({vps[second_p]}) by +{lead}/5")
+
+    key_threats: List[dict] = []
+    targets_in_reach: List[dict] = []
+
+    if target_power and target_power in MAJOR_POWERS:
+        # Map each minor power to its controlling major power (if active)
+        def _eff_major(owner: Optional[str]) -> Optional[str]:
+            if not owner:
+                return None
+            if owner in MAJOR_POWERS:
+                return owner
+            mc = diplo.major_controller(owner)
+            return mc if mc in MAJOR_POWERS else None
+
+        # Aggregate land stacks & naval presence per space / sea zone
+        land_by_space: Dict[str, Dict[str, int]] = {}
+        leaders_by_space: Dict[str, Dict[str, List[str]]] = {}
+        naval_by_space: Dict[str, Dict[str, int]] = {}
+        for sp_name, sp in decoded.items():
+            for u in sp["landUnits"]:
+                mp = _eff_major(u["owner"])
+                if mp:
+                    land_by_space.setdefault(sp_name, Counter())[mp] += int(u.get("count", 1))
+            for ldr in sp["leaders"]:
+                mp = _eff_major(ldr.get("owner"))
+                if mp:
+                    leaders_by_space.setdefault(sp_name, {}).setdefault(mp, []).append(ldr["name"])
+            for nv in sp["navalUnits"]:
+                mp = _eff_major(nv["owner"])
+                if mp:
+                    naval_by_space.setdefault(sp_name, Counter())[mp] += 1
+
+        sea_nav_owners: Dict[str, Set[str]] = {}
+        for sz_name, pcs in (sea_pieces or {}).items():
+            for pc in pcs:
+                mp = _eff_major(infer_piece_owner(pc))
+                if mp:
+                    sea_nav_owners.setdefault(sz_name, set()).add(mp)
+
+        # Build 1-sea amphibious port adjacency: sea_zone -> ports
+        sea_zones_meta = (map_json or {}).get("seaZones") or {}
+        port_to_seas: Dict[str, List[str]] = {}
+        for sz_name, sz_meta in sea_zones_meta.items():
+            for pt in sz_meta.get("ports") or []:
+                port_to_seas.setdefault(pt, []).append(sz_name)
+
+        def _within_two_hops(origin: str) -> Dict[str, Tuple[int, int]]:
+            """Return {space: (hops, min_cp)} within <= 2 land hops of `origin`."""
+            best: Dict[str, Tuple[int, int]] = {}
+            sp0 = decoded.get(origin)
+            if not sp0:
+                return best
+            first_edges = [(n, 1) for n in sp0["roads"]] + [(n, 2) for n in sp0["passes"]]
+            for n1, c1 in first_edges:
+                if n1 not in decoded:
+                    continue
+                if n1 not in best or (1, c1) < best[n1]:
+                    best[n1] = (1, c1)
+                sp1 = decoded[n1]
+                for n2, c2 in [(x, 1) for x in sp1["roads"]] + [(x, 2) for x in sp1["passes"]]:
+                    if n2 == origin or n2 not in decoded:
+                        continue
+                    cand = (2, c1 + c2)
+                    if n2 not in best or cand < best[n2]:
+                        best[n2] = cand
+            return best
+
+        def _amphib_ports(origin: str, mover: str) -> List[Tuple[str, str]]:
+            """Return [(dest_port, sea_zone)] reachable via 1-sea amphibious transport by `mover`."""
+            if origin not in port_to_seas:
+                return []
+            has_port_ship = naval_by_space.get(origin, {}).get(mover, 0) > 0
+            out: List[Tuple[str, str]] = []
+            seen_dest: Set[str] = set()
+            for sz in port_to_seas[origin]:
+                if not (has_port_ship or mover in sea_nav_owners.get(sz, set())):
+                    continue
+                for pt in (sea_zones_meta.get(sz) or {}).get("ports") or []:
+                    if pt != origin and pt not in seen_dest and pt in decoded:
+                        seen_dest.add(pt)
+                        out.append((pt, sz))
+            return out
+
+        def _is_high_value(sp: dict) -> bool:
+            return bool(sp["key"] or sp["capital"] or sp["electorate"])
+
+        # 1. Defensive threats against `target_power`'s high-value spaces
+        seen_threats: Set[Tuple[str, str, str]] = set()
+        for orig_name, owner_counts in land_by_space.items():
+            for enemy_p, enemy_u in owner_counts.items():
+                if enemy_p == target_power or enemy_u <= 0:
+                    continue
+                if not diplo.are_at_war(target_power, enemy_p):
+                    continue
+                ldrs = leaders_by_space.get(orig_name, {}).get(enemy_p) or []
+                ldr_tag = f"+{ldrs[0]}" if ldrs else ""
+                # Land reach <= 2 hops
+                for dest_name, (hops, cp_cost) in _within_two_hops(orig_name).items():
+                    dsp = decoded[dest_name]
+                    if _eff_major(dsp["controller"]) != target_power or not _is_high_value(dsp):
+                        continue
+                    garr = sum(
+                        int(u.get("count", 1))
+                        for u in dsp["landUnits"]
+                        if _eff_major(u["owner"]) in (target_power,) or diplo.are_allied(target_power, _eff_major(u["owner"]) or "")
+                    )
+                    if enemy_u > garr or (garr == 0 and enemy_u >= 1):
+                        sig = (dest_name, enemy_p, orig_name)
+                        if sig not in seen_threats:
+                            seen_threats.add(sig)
+                            key_threats.append({
+                                "space": dest_name,
+                                "garrison": garr,
+                                "enemy": enemy_p,
+                                "from": orig_name,
+                                "units": enemy_u,
+                                "leader": ldrs[0] if ldrs else None,
+                                "mode": f"{hops}h/{cp_cost}CP",
+                                "score": (10 if dsp["capital"] else (6 if dsp["key"] else 4)) + (enemy_u - garr) - hops,
+                                "text": f"{dest_name}({garr}u) <- {enemy_p}@{orig_name}({enemy_u}u{ldr_tag}, {hops}h/{cp_cost}CP)",
+                            })
+                # 1-sea amphibious transport threat
+                if enemy_u >= 2:
+                    for dest_name, sz in _amphib_ports(orig_name, enemy_p):
+                        dsp = decoded[dest_name]
+                        if _eff_major(dsp["controller"]) != target_power or not _is_high_value(dsp):
+                            continue
+                        garr = sum(
+                            int(u.get("count", 1))
+                            for u in dsp["landUnits"]
+                            if _eff_major(u["owner"]) == target_power
+                        )
+                        if min(enemy_u, 5) > garr:
+                            sig = (dest_name, enemy_p, orig_name)
+                            if sig not in seen_threats:
+                                seen_threats.add(sig)
+                                key_threats.append({
+                                    "space": dest_name,
+                                    "garrison": garr,
+                                    "enemy": enemy_p,
+                                    "from": orig_name,
+                                    "units": enemy_u,
+                                    "leader": ldrs[0] if ldrs else None,
+                                    "mode": f"amph:{sz}",
+                                    "score": (10 if dsp["capital"] else 6) + (min(enemy_u, 5) - garr) - 1,
+                                    "text": f"{dest_name}({garr}u) <- {enemy_p}@{orig_name}({enemy_u}u{ldr_tag}, amph via {sz})",
+                                })
+
+        # 2. Offensive exposed enemy high-value spaces within reach of `target_power`
+        seen_targets: Set[Tuple[str, str]] = set()
+        for orig_name, owner_counts in land_by_space.items():
+            my_u = owner_counts.get(target_power, 0)
+            if my_u <= 0:
+                continue
+            ldrs = leaders_by_space.get(orig_name, {}).get(target_power) or []
+            ldr_tag = f"+{ldrs[0]}" if ldrs else ""
+            for dest_name, (hops, cp_cost) in _within_two_hops(orig_name).items():
+                dsp = decoded[dest_name]
+                dctrl = _eff_major(dsp["controller"])
+                if not dctrl or dctrl == target_power or not _is_high_value(dsp):
+                    continue
+                if not diplo.are_at_war(target_power, dctrl):
+                    continue
+                garr = sum(
+                    int(u.get("count", 1))
+                    for u in dsp["landUnits"]
+                    if _eff_major(u["owner"]) != target_power
+                )
+                if my_u > garr:
+                    sig = (dest_name, orig_name)
+                    if sig not in seen_targets:
+                        seen_targets.add(sig)
+                        targets_in_reach.append({
+                            "space": dest_name,
+                            "controller": dctrl,
+                            "garrison": garr,
+                            "from": orig_name,
+                            "units": my_u,
+                            "mode": f"{hops}h/{cp_cost}CP",
+                            "score": (10 if dsp["capital"] else (6 if dsp["key"] else 4)) + (my_u - garr) - hops,
+                            "text": f"{dest_name}({dctrl}, {garr}u) <- {orig_name}({my_u}u{ldr_tag}, {hops}h/{cp_cost}CP)",
+                        })
+
+        key_threats.sort(key=lambda x: (-x["score"], x["space"]))
+        targets_in_reach.sort(key=lambda x: (-x["score"], x["space"]))
+        key_threats = key_threats[:5]
+        targets_in_reach = targets_in_reach[:5]
+
+    return {
+        "turn": turn,
+        "clocks": clocks,
+        "keyThreats": key_threats,
+        "targetsInReach": targets_in_reach,
+    }
+
+
+def compute_public_card_intel(
+    state: dict,
+    *,
+    target_power: Optional[str] = None,
+    own_hand_pieces: Optional[List[dict]] = None,
+) -> dict:
+    """
+    Fog-of-war-safe public card accounting & live probability tracker:
+    - Reconciles Discard Pile (spent this turn — reshuffles next turn per Rule 6.2!),
+      Removed From Game, Played Home Cards, and Draw Deck count.
+    - Computes live `P(any specific unseen live card is in a rival's hand)` from public
+      hand counts minus unplayed Home Cards (strictly public info, zero hand peeking).
+    - Lists key unseen Response, Combat, and entered Mandatory cards still live this turn.
+    """
+    turn = int(((state.get("turn") or {}).get("turn")) or 1)
+    decks = state.get("decks") or []
+    hands = state.get("hands") or {}
+    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
+    rulers = extract_rulers(pc_map)
+    by_num, by_title = card_meta_index()
+
+    def _piece_card_num(pc: dict) -> Optional[int]:
+        img = str(pc.get("image") or "")
+        m = re.search(r"HIS-(\d+)", img, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+        title = str(pc.get("name") or pc.get("basicName") or "").strip()
+        meta = by_title.get(norm_key(title))
+        return int(meta["number"]) if (meta and meta.get("number") is not None) else None
+
+    draw_deck_count = 0
+    discard_nums: Set[int] = set()
+    removed_nums: Set[int] = set()
+    discard_titles: List[str] = []
+    removed_titles: List[str] = []
+
+    for dk in decks:
+        dname = str(dk.get("name") or "")
+        if dname == "Cards":
+            draw_deck_count = int(dk.get("count") or 0)
+        elif dname == "Discard Pile":
+            for pc in dk.get("pieces") or []:
+                num = _piece_card_num(pc)
+                if num is not None:
+                    discard_nums.add(num)
+                    meta = by_num.get(num) or {}
+                    discard_titles.append(f"#{num} {meta.get('title') or pc.get('name') or '?'}")
+                else:
+                    discard_titles.append(str(pc.get("name") or pc.get("basicName") or "?"))
+        elif dname == "Removed From Game":
+            for pc in dk.get("pieces") or []:
+                num = _piece_card_num(pc)
+                if num is not None:
+                    removed_nums.add(num)
+                    meta = by_num.get(num) or {}
+                    removed_titles.append(f"#{num} {meta.get('title') or pc.get('name') or '?'}")
+                else:
+                    removed_titles.append(str(pc.get("name") or pc.get("basicName") or "?"))
+
+    # Count played Home Cards currently visible on `Power Cards` map per power
+    played_home_by_power: Counter = Counter()
+    for pc in pc_map.get("pieces") or []:
+        props = pc.get("properties") or {}
+        if str(props.get("Home") or "") == "1":
+            loc = norm_key(str(pc.get("location") or pc.get("zone") or ""))
+            for mp in MAJOR_POWERS:
+                pmeta = POWERS[mp]
+                if any(v in loc for v in (norm_key(mp), norm_key(pmeta["adjective"]))):
+                    played_home_by_power[mp] += 1
+                    break
+
+    # Public main-deck card count held by rivals (subtracting unplayed Home Cards)
+    rival_main_cards = 0
+    for mp in MAJOR_POWERS:
+        if target_power and mp == target_power:
+            continue
+        cnt = int((hands.get(mp) or {}).get("count") or 0)
+        total_homes = 2 if mp == "Papacy" else 1
+        unplayed_homes = max(0, total_homes - played_home_by_power[mp])
+        rival_main_cards += max(0, cnt - unplayed_homes)
+
+    own_nums: Set[int] = set()
+    for pc in own_hand_pieces or []:
+        num = _piece_card_num(pc)
+        if num is not None:
+            own_nums.add(num)
+
+    # Also treat already-replaced ruler Mandatory cards as resolved (they self-delete in VASSAL)
+    resolved_ruler_nums: Set[int] = set()
+    for num, (rpwr, rname_low) in _RULER_MANDATORY_RULERS.items():
+        cur_r = norm_key(rulers.get(rpwr, ""))
+        if cur_r and rname_low in cur_r:
+            resolved_ruler_nums.add(num)
+
+    unseen_pool = draw_deck_count + rival_main_cards
+    prob_rival_pct = int(round(100.0 * rival_main_cards / unseen_pool)) if unseen_pool > 0 else 0
+
+    all_cards = load_cards_json()
+    spent_notable: List[str] = []
+    unseen_responses: List[str] = []
+    unseen_combats: List[str] = []
+    unseen_mandatories: List[str] = []
+
+    for c in all_cards:
+        if c.get("variant2P"):
+            continue
+        cat = str(c.get("category") or "")
+        if cat in ("Home", "Diplomacy"):
+            continue
+        num = c.get("number")
+        if not isinstance(num, int) or num >= 200:
+            continue
+        entry_t = _card_entry_turn(c)
+        if entry_t > turn:
+            continue
+        title = str(c.get("title") or f"#{num}")
+        if num in discard_nums:
+            if cat in ("Response", "Combat", "Mandatory"):
+                spent_notable.append(f"#{num} {title}")
+            continue
+        if num in removed_nums or num in own_nums or num in resolved_ruler_nums:
+            continue
+        if cat == "Response":
+            unseen_responses.append(title)
+        elif cat == "Combat":
+            unseen_combats.append(title)
+        elif cat == "Mandatory":
+            unseen_mandatories.append(f"#{num} {title}")
+
+    return {
+        "turn": turn,
+        "drawDeckCount": draw_deck_count,
+        "rivalMainCards": rival_main_cards,
+        "probRivalHeldPct": prob_rival_pct,
+        "discardCount": len(discard_titles),
+        "removedCount": len(removed_titles),
+        "discardTitles": discard_titles,
+        "removedTitles": removed_titles,
+        "spentNotable": spent_notable,
+        "unseenResponses": unseen_responses,
+        "unseenCombats": unseen_combats,
+        "unseenMandatories": unseen_mandatories,
+    }
+
+
+def build_sitrep_snapshot(
+    state: dict,
+    decoded: Dict[str, dict],
+    sea_pieces: Dict[str, List[dict]],
+    diplo: DiplomacyState,
+    foreign_wars: List[dict],
+    *,
+    latest_seq: int,
+    target_power: Optional[str] = None,
+    own_hand_pieces: Optional[List[dict]] = None,
+) -> dict:
+    """Build a compact JSON-serializable board snapshot for fast `./his sitrep --delta` diffs."""
+    gp = state.get("globalProperties") or {}
+    hands = state.get("hands") or {}
+    turn = int(((state.get("turn") or {}).get("turn")) or 1)
+    by_num, by_title = card_meta_index()
+
+    vps: Dict[str, int] = {}
+    hand_counts: Dict[str, int] = {}
+    keys: Counter = Counter()
+    for p in MAJOR_POWERS:
+        raw_vp = gp.get(POWERS[p]["vpProp"])
+        try:
+            vps[p] = int(raw_vp) if raw_vp is not None and str(raw_vp).strip() != "" else 0
+        except (TypeError, ValueError):
+            vps[p] = 0
+        hand_counts[p] = int((hands.get(p) or {}).get("count") or 0)
+
+    spaces_snap: Dict[str, dict] = {}
+    for sp_name, sp in decoded.items():
+        if sp["key"] and not sp["unrest"]:
+            keys[sp["controller"]] += 1
+        units_by_owner: Counter = Counter()
+        for u in sp["landUnits"]:
+            units_by_owner[u["owner"]] += int(u.get("count", 1))
+        naval_by_owner: Counter = Counter()
+        for nv in sp["navalUnits"]:
+            naval_by_owner[nv["owner"]] += 1
+        leaders = sorted(l["name"] for l in sp["leaders"])
+        ctrl_allies = diplo.allies_of(sp["controller"]) if sp["controller"] else set()
+        is_besieged = bool(
+            space_is_fortified(sp)
+            and any(u["owner"] not in ctrl_allies for u in sp["landUnits"])
+        )
+        spaces_snap[sp_name] = {
+            "ctrl": sp["controller"],
+            "rel": sp["religion"],
+            "unrest": bool(sp["unrest"]),
+            "siege": is_besieged,
+            "units": dict(sorted(units_by_owner.items())),
+            "leaders": leaders,
+            "naval": dict(sorted(naval_by_owner.items())),
+        }
+
+    seas_snap: Dict[str, dict] = {}
+    for sz_name, pcs in (sea_pieces or {}).items():
+        nv_cnt: Counter = Counter()
+        ldrs: List[str] = []
+        for pc in pcs:
+            ow = infer_piece_owner(pc) or "?"
+            if is_leader_piece(pc):
+                ldrs.append(piece_display_name(pc))
+            else:
+                nv_cnt[ow] += 1
+        if nv_cnt or ldrs:
+            seas_snap[sz_name] = {
+                "naval": dict(sorted(nv_cnt.items())),
+                "leaders": sorted(ldrs),
+            }
+
+    fw_snap: Dict[str, str] = {}
+    for fw in foreign_wars or []:
+        fw_snap[str(fw.get("key") or fw.get("title") or "?")] = (
+            f"{fw.get('friendlyTotal', 0)}/{fw.get('requiredFriendly', 0)} vs {fw.get('enemyTotal', 0)}"
+        )
+
+    own_hand_map: Dict[str, str] = {}
+    for pc in own_hand_pieces or []:
+        pid = str(pc.get("id") or "")
+        if not pid:
+            continue
+        raw_n = str(pc.get("name") or pc.get("basicName") or "?")
+        meta = by_title.get(norm_key(raw_n)) or {}
+        if not meta:
+            m = re.search(r"HIS-(\d+)", str(pc.get("image") or ""), re.IGNORECASE)
+            if m:
+                meta = by_num.get(int(m.group(1))) or {}
+        num = meta.get("number")
+        own_hand_map[pid] = f"#{num} {meta.get('title') or raw_n}" if num is not None else raw_n
+
+    return {
+        "turn": turn,
+        "logSeq": int(latest_seq),
+        "power": target_power,
+        "vps": vps,
+        "hands": hand_counts,
+        "keys": {p: keys[p] for p in ("Ottoman", "Hapsburgs", "England", "France", "Papacy")},
+        "protSpaces": int(gp.get("ProtestantSpaces") or 0),
+        "wars": sorted(diplo.wars),
+        "allies": sorted(diplo.allies),
+        "foreignWars": fw_snap,
+        "ownHand": own_hand_map,
+        "spaces": spaces_snap,
+        "seas": seas_snap,
+    }
+
+
+def diff_sitrep_snapshots(prev: dict, curr: dict) -> dict:
+    """Compute a concise, high-signal semantic diff between two sitrep snapshots."""
+    vp_changes: List[str] = []
+    for p in MAJOR_POWERS:
+        old_v = int((prev.get("vps") or {}).get(p, 0))
+        new_v = int((curr.get("vps") or {}).get(p, 0))
+        if old_v != new_v:
+            vp_changes.append(f"{p} {old_v}->{new_v} ({new_v - old_v:+d})")
+
+    key_changes: List[str] = []
+    for p in ("Ottoman", "Hapsburgs", "England", "France", "Papacy"):
+        old_k = int((prev.get("keys") or {}).get(p, 0))
+        new_k = int((curr.get("keys") or {}).get(p, 0))
+        if old_k != new_k:
+            key_changes.append(f"{p} {old_k}->{new_k}")
+
+    hand_changes: List[str] = []
+    for p in MAJOR_POWERS:
+        old_h = int((prev.get("hands") or {}).get(p, 0))
+        new_h = int((curr.get("hands") or {}).get(p, 0))
+        if old_h != new_h:
+            hand_changes.append(f"{p} {old_h}->{new_h}")
+
+    prot_old = int(prev.get("protSpaces") or 0)
+    prot_new = int(curr.get("protSpaces") or 0)
+    prot_delta = prot_new - prot_old
+
+    old_wars = set(prev.get("wars") or [])
+    new_wars = set(curr.get("wars") or [])
+    old_allies = set(prev.get("allies") or [])
+    new_allies = set(curr.get("allies") or [])
+
+    diplo_changes: List[str] = []
+    for w in sorted(new_wars - old_wars):
+        diplo_changes.append(f"+WAR({w})")
+    for w in sorted(old_wars - new_wars):
+        diplo_changes.append(f"-WAR({w})")
+    for a in sorted(new_allies - old_allies):
+        diplo_changes.append(f"+ALLY({a})")
+    for a in sorted(old_allies - new_allies):
+        diplo_changes.append(f"-ALLY({a})")
+
+    fw_changes: List[str] = []
+    old_fws = prev.get("foreignWars") or {}
+    new_fws = curr.get("foreignWars") or {}
+    for k in sorted(set(old_fws.keys()) | set(new_fws.keys())):
+        if old_fws.get(k) != new_fws.get(k):
+            if k not in old_fws:
+                fw_changes.append(f"+{k}({new_fws[k]})")
+            elif k not in new_fws:
+                fw_changes.append(f"-{k}(cleared)")
+            else:
+                fw_changes.append(f"{k}: {old_fws[k]} -> {new_fws[k]}")
+
+    old_hand = prev.get("ownHand") or {}
+    new_hand = curr.get("ownHand") or {}
+    own_added = [new_hand[k] for k in sorted(set(new_hand.keys()) - set(old_hand.keys()))]
+    own_removed = [old_hand[k] for k in sorted(set(old_hand.keys()) - set(new_hand.keys()))]
+
+    changed_spaces: List[str] = []
+    old_spaces = prev.get("spaces") or {}
+    new_spaces = curr.get("spaces") or {}
+    for sp_name in sorted(set(old_spaces.keys()) | set(new_spaces.keys())):
+        a = old_spaces.get(sp_name) or {}
+        b = new_spaces.get(sp_name) or {}
+        if a == b:
+            continue
+        bits: List[str] = []
+        if a.get("ctrl") != b.get("ctrl"):
+            bits.append(f"ctrl {a.get('ctrl')}->{b.get('ctrl')}")
+        if a.get("rel") != b.get("rel"):
+            bits.append(f"rel {a.get('rel')}->{b.get('rel')}")
+        if a.get("unrest") != b.get("unrest"):
+            bits.append("UNREST+" if b.get("unrest") else "unrest-cleared")
+        if a.get("siege") != b.get("siege"):
+            bits.append("BESIEGED" if b.get("siege") else "siege-lifted")
+        if a.get("units") != b.get("units"):
+            u_old = a.get("units") or {}
+            u_new = b.get("units") or {}
+            u_parts = []
+            for ow in sorted(set(u_old.keys()) | set(u_new.keys())):
+                ov, nv = int(u_old.get(ow, 0)), int(u_new.get(ow, 0))
+                if ov != nv:
+                    u_parts.append(f"{ow} {ov}->{nv}u")
+            if u_parts:
+                bits.append("units: " + ", ".join(u_parts))
+        if a.get("leaders") != b.get("leaders"):
+            lo, ln = set(a.get("leaders") or []), set(b.get("leaders") or [])
+            l_parts = [f"+{x}" for x in sorted(ln - lo)] + [f"-{x}" for x in sorted(lo - ln)]
+            if l_parts:
+                bits.append("leaders: " + ", ".join(l_parts))
+        if a.get("naval") != b.get("naval"):
+            n_old = a.get("naval") or {}
+            n_new = b.get("naval") or {}
+            n_parts = []
+            for ow in sorted(set(n_old.keys()) | set(n_new.keys())):
+                ov, nv = int(n_old.get(ow, 0)), int(n_new.get(ow, 0))
+                if ov != nv:
+                    n_parts.append(f"{ow} {ov}->{nv}s")
+            if n_parts:
+                bits.append("naval: " + ", ".join(n_parts))
+        if bits:
+            changed_spaces.append(f"{sp_name}: " + "; ".join(bits))
+
+    changed_seas: List[str] = []
+    old_seas = prev.get("seas") or {}
+    new_seas = curr.get("seas") or {}
+    for sz_name in sorted(set(old_seas.keys()) | set(new_seas.keys())):
+        a = old_seas.get(sz_name) or {}
+        b = new_seas.get(sz_name) or {}
+        if a == b:
+            continue
+        bits = []
+        if a.get("naval") != b.get("naval"):
+            n_old, n_new = a.get("naval") or {}, b.get("naval") or {}
+            n_parts = [
+                f"{ow} {int(n_old.get(ow, 0))}->{int(n_new.get(ow, 0))}s"
+                for ow in sorted(set(n_old.keys()) | set(n_new.keys()))
+                if int(n_old.get(ow, 0)) != int(n_new.get(ow, 0))
+            ]
+            if n_parts:
+                bits.append(", ".join(n_parts))
+        if a.get("leaders") != b.get("leaders"):
+            lo, ln = set(a.get("leaders") or []), set(b.get("leaders") or [])
+            bits.extend([f"+{x}" for x in sorted(ln - lo)] + [f"-{x}" for x in sorted(lo - ln)])
+        if bits:
+            changed_seas.append(f"[{sz_name}]: " + "; ".join(bits))
+
+    has_changes = bool(
+        vp_changes or key_changes or hand_changes or prot_delta or diplo_changes
+        or fw_changes or own_added or own_removed or changed_spaces or changed_seas
+    )
+    return {
+        "fromTurn": prev.get("turn"),
+        "toTurn": curr.get("turn"),
+        "fromSeq": prev.get("logSeq"),
+        "toSeq": curr.get("logSeq"),
+        "hasChanges": has_changes,
+        "vpChanges": vp_changes,
+        "keyChanges": key_changes,
+        "handChanges": hand_changes,
+        "protSpacesDelta": prot_delta,
+        "protSpacesNow": prot_new,
+        "diploChanges": diplo_changes,
+        "foreignWarChanges": fw_changes,
+        "ownHandAdded": own_added,
+        "ownHandRemoved": own_removed,
+        "changedSpaces": changed_spaces,
+        "changedSeas": changed_seas,
     }

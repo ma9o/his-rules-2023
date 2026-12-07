@@ -29,17 +29,23 @@ from his_cli.infra import (
     BATON_CUE_TAIL_RE,
     DEFAULT_BATON_RECAP_LIMIT,
     DEFAULT_MEMORY_DIR,
+    DEFAULT_ON_DECK_DEPTH,
     DEFAULT_URL,
     MAJOR_POWERS,
+    MAX_ON_DECK_DEPTH,
     PARALLEL_CHECK_OWNER,
     RELIGION_PARALLEL_POWERS,
     SHELL_COMMANDS,
     advance_baton,
+    append_chronicle_event,
     atomic_write_json,
     auto_checkpoint_save,
     can_open_parallel_religion_check,
     cancel_parallel_state,
+    clear_barrier_sync_wait,
     clear_seen_card_ids,
+    clear_sitrep_snapshot,
+    consume_on_deck_prepped,
     deliver_tmux,
     diplomacy_remaining_seconds,
     effective_memory_dir,
@@ -76,6 +82,8 @@ from his_cli.infra import (
     parse_parallel_check_reply,
     pause_active_power,
     peek_gm_queue,
+    plan_on_deck_dispatches,
+    pop_sync_barrier_result,
     post_act_silent,
     prune_expired_barriers,
     record_barrier_reply,
@@ -84,6 +92,7 @@ from his_cli.infra import (
     redact_barrier_for_json,
     repo_root,
     reset_impulse_ledger,
+    resolve_on_deck_config,
     resolve_session_path,
     resume_active_power,
     run_tmux,
@@ -512,19 +521,23 @@ def _build_power_brief(
 
     if is_turn1:
         read_part = (
-            f"Read AGENTS.md, player-aids/README.md, and player-aids/strategy/ (starting with {guide}, "
-            f"plus rivals' guides), then run `./his sitrep` (and `./his --help` for all commands; "
-            f"interact ONLY via `./his`, never raw curl). Consult rules/ on demand."
+            f"IMMEDIATELY read (in parallel) before taking any action: "
+            f"(1) AGENTS.md, player-aids/README.md, and ALL strategy guides in player-aids/strategy/ (especially {guide}); "
+            f"(2) the ENTIRE ruleset (rules/01-introduction.md through rules/23-victory.md plus rules/tables.md — "
+            f"query cards/map via `./his card`, `./his space`, `./his table`); "
+            f"then run `./his sitrep` (and `./his --help` for commands; interact ONLY via `./his`, never raw curl)."
         )
     else:
         prev_turn = turn - 1
-        mem_prefix = (
-            f"Read {mem_dir}/{role}/strategy.md, {mem_dir}/{role}/turn-{prev_turn}.md, and player-aids/README.md "
-            f"(consult older {mem_dir}/{role}/turn-*.md, rules/, and player-aids/strategy/ only on demand), "
-            if mem_dir
-            else "Read player-aids/README.md (consult rules/ on demand), "
+        mem_files = f"{mem_dir}/{role}/strategy.md, {mem_dir}/{role}/turn-{prev_turn}.md, " if mem_dir else ""
+        older_note = f" (consult older {mem_dir}/{role}/turn-*.md on demand)" if mem_dir else ""
+        read_part = (
+            f"Fresh context — IMMEDIATELY read (in parallel) before planning: "
+            f"(1) {mem_files}player-aids/README.md, and ALL strategy guides in player-aids/strategy/ (especially {guide}){older_note}; "
+            f"(2) the ENTIRE ruleset (rules/01-introduction.md through rules/23-victory.md plus rules/tables.md — "
+            f"query cards/map via `./his card`, `./his space`, `./his table`); "
+            f"then run `./his sitrep` (interact ONLY via `./his`, never raw curl)."
         )
-        read_part = f"{mem_prefix}then run `./his sitrep` (interact ONLY via `./his`, never raw curl)."
 
     turn_label = f"Turn {turn}" if turn is not None else "Fresh context"
     if with_strategy and turn is not None:
@@ -677,7 +690,9 @@ def init_session(
     human_name: Optional[str] = None,
     saves_dir: str = "saves",
     memory_dir: str = DEFAULT_MEMORY_DIR,
-    on_deck: bool = False,
+    on_deck: bool = True,
+    on_deck_depth: int = DEFAULT_ON_DECK_DEPTH,
+    sync_react: bool = False,
     parallel_religion: bool = True,
     no_verify: bool = False,
     no_tag: bool = False,
@@ -728,8 +743,11 @@ def init_session(
         "paneIds": {} if no_verify else collect_pane_ids(panes),
         "harnesses": {} if no_verify else detect_panes_harnesses(panes),
     }
-    if on_deck:
-        session["onDeck"] = True
+    eff_depth = max(1, min(int(on_deck_depth or DEFAULT_ON_DECK_DEPTH), MAX_ON_DECK_DEPTH))
+    session["onDeck"] = bool(on_deck)
+    session["onDeckDepth"] = eff_depth
+    if sync_react:
+        session["syncReact"] = True
     if not parallel_religion:
         session["parallelReligion"] = False
     if human_name:
@@ -814,6 +832,7 @@ def reset_panes(
             for r in recipients:
                 watch.pop(r, None)
                 clear_seen_card_ids(r, path)
+                clear_sitrep_snapshot(r, path)
             fresh_rt["watchRules"] = watch
             save_runtime_atomic(path, fresh_rt)
 
@@ -1074,6 +1093,8 @@ def check_reactions(
     announce: str = "",
     interrupt_on_action: bool = False,
     timeout: float = DEFAULT_POLL_TIMEOUT_SEC,
+    wait: Optional[bool] = None,
+    wait_timeout: float = 90.0,
     enter_delay: Optional[float] = None,
     dry_run: bool = False,
     event_card: Optional[str] = None,
@@ -1423,6 +1444,11 @@ def check_reactions(
 
     reply_owner = from_role if from_role in panes else "GM"
     deliveries = _build_deliveries(reply_owner)
+    eff_wait = (
+        False
+        if dry_run
+        else (bool(session.get("syncReact", False)) if wait is None else bool(wait))
+    )
 
     if not dry_run:
         with runtime_lock(path):
@@ -1440,8 +1466,23 @@ def check_reactions(
                 order=all_targets,
                 timeout_sec=max(15.0, float(timeout)),
                 interrupt_on_action=bool(interrupt_on_action),
+                sync_wait=eff_wait,
             )
             save_runtime_atomic(path, fresh_rt)
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": "react_open",
+                "actor": from_role,
+                "trigger": norm_trigger,
+                "label": clean_label,
+                "boardTargets": explicit_ai,
+                "secretTargetCount": len(secret_ai),
+                "syncWait": eff_wait,
+            },
+            runtime=runtime,
+        )
 
     # CRITICAL FOG-OF-WAR MASK: never echo secret_ai target names to caller stdout!
     errors = deliver_tmux(
@@ -1457,6 +1498,40 @@ def check_reactions(
         return 1, "error"
 
     board_str = ", ".join(explicit_ai) if explicit_ai else "none"
+    if eff_wait:
+        deadline = time.monotonic() + max(1.0, float(wait_timeout))
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            with runtime_lock(path):
+                poll_rt = load_runtime(path, session)
+                sync_res = pop_sync_barrier_result(poll_rt, reply_owner)
+                if sync_res is not None:
+                    save_runtime_atomic(path, poll_rt)
+                    print(sync_res.get("summary") or f"[REACT COMPLETE: {clean_label}]")
+                    outcome = "all_clear" if sync_res.get("allPassed") else "interrupted"
+                    return 0, outcome
+                live_b = (poll_rt.get("barriers") or {}).get(reply_owner)
+                if not isinstance(live_b, dict) or live_b.get("kind") != "react":
+                    # Barrier was externally cancelled/flushed/expired
+                    print(f"[WAITING] Reaction window '{clean_label}' closed externally.")
+                    return 0, "waiting"
+        # Timeout elapsed -> gracefully downgrade to async tmux delivery
+        with runtime_lock(path):
+            poll_rt = load_runtime(path, session)
+            sync_res = pop_sync_barrier_result(poll_rt, reply_owner)
+            if sync_res is not None:
+                save_runtime_atomic(path, poll_rt)
+                print(sync_res.get("summary") or f"[REACT COMPLETE: {clean_label}]")
+                outcome = "all_clear" if sync_res.get("allPassed") else "interrupted"
+                return 0, outcome
+            if clear_barrier_sync_wait(poll_rt, reply_owner):
+                save_runtime_atomic(path, poll_rt)
+        print(
+            f"[WAITING] Reaction window '{clean_label}' still open after {int(wait_timeout)}s "
+            f"(board targets: {board_str}; response gate active) — {reply_owner} will wake via tmux once replies complete."
+        )
+        return 0, "waiting"
+
     print(
         f"[WAITING] Reaction window '{clean_label}' opened (board targets: {board_str}; response gate active) — "
         f"{reply_owner} will wake once replies complete."
@@ -1467,6 +1542,7 @@ def check_reactions(
 # ==================== Subcommand Handlers ====================
 
 def cmd_init(args: argparse.Namespace, ctx: CliContext) -> int:
+    on_deck_on = not bool(getattr(args, "no_on_deck", False))
     return init_session(
         ctx,
         pane_specs=args.pane,
@@ -1474,7 +1550,9 @@ def cmd_init(args: argparse.Namespace, ctx: CliContext) -> int:
         human_name=args.human_name,
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
-        on_deck=bool(getattr(args, "on_deck", False)),
+        on_deck=on_deck_on,
+        on_deck_depth=int(getattr(args, "on_deck_depth", DEFAULT_ON_DECK_DEPTH) or DEFAULT_ON_DECK_DEPTH),
+        sync_react=bool(getattr(args, "sync_react", False)),
         parallel_religion=(not bool(getattr(args, "no_parallel_religion", False))),
         no_verify=bool(args.no_verify),
         no_tag=bool(args.no_tag),
@@ -1551,7 +1629,12 @@ def cmd_session_status(args: argparse.Namespace, ctx: CliContext) -> int:
     if mem_dir:
         middle_lines.append(f"Memory dir:     {mem_dir}")
     if session.get("onDeck"):
-        middle_lines.append("On-deck prep:   enabled")
+        od_depth = resolve_on_deck_config(session)[1]
+        prepped = sorted((runtime.get("onDeckPrepped") or {}).keys())
+        prep_s = f" (prepped: {', '.join(prepped)})" if prepped else ""
+        middle_lines.append(f"On-deck prep:   enabled (depth={od_depth}){prep_s}")
+    if session.get("syncReact"):
+        middle_lines.append("Sync react:     enabled")
     if not session.get("parallelReligion", True):
         middle_lines.append("Parallel rel:   disabled")
     for line in format_runtime_status_lines(runtime, compact=False, middle_lines=middle_lines):
@@ -1665,7 +1748,9 @@ def cmd_bootstrap(args: argparse.Namespace, ctx: CliContext) -> int:
         human_name=args.human_name,
         saves_dir=args.saves_dir,
         memory_dir=args.memory_dir,
-        on_deck=bool(getattr(args, "on_deck", False)),
+        on_deck=(not bool(getattr(args, "no_on_deck", False))),
+        on_deck_depth=int(getattr(args, "on_deck_depth", DEFAULT_ON_DECK_DEPTH) or DEFAULT_ON_DECK_DEPTH),
+        sync_react=bool(getattr(args, "sync_react", False)),
         parallel_religion=(not bool(getattr(args, "no_parallel_religion", False))),
         no_verify=False,
         no_tag=False,
@@ -1904,15 +1989,18 @@ def _cue_turn_file_update(args: argparse.Namespace, ctx: CliContext, *, mode: st
                 )
             else:
                 strat_path = f"{mem_dir}/{role}/strategy.md"
+                guide = STRATEGY_GUIDES.get(role, "player-aids/strategy/")
                 if args.turn == 1:
                     review_clause = (
-                        f"run `./his sitrep` and review player-aids/README.md & player-aids/strategy/ "
-                        f"(your guide plus rivals'), then carefully write {strat_path}"
+                        f"run `./his sitrep` and ensure you have read the entire ruleset (rules/01-introduction.md–rules/23-victory.md + rules/tables.md), "
+                        f"player-aids/README.md, and all guides in player-aids/strategy/ (especially {guide}), "
+                        f"then carefully write {strat_path}"
                     )
                 else:
                     review_clause = (
-                        f"run `./his sitrep`, review {strat_path} and {mem_dir}/{role}/turn-{args.turn - 1}.md "
-                        f"(and player-aids/README.md / earlier turns as needed), then carefully update {strat_path}"
+                        f"run `./his sitrep` and review {strat_path}, {mem_dir}/{role}/turn-{args.turn - 1}.md, "
+                        f"player-aids/README.md, all guides in player-aids/strategy/ (especially {guide}), and the ruleset, "
+                        f"then carefully update {strat_path}"
                     )
                 msg = (
                     f"Start of Turn {args.turn}{summary_part}: {review_clause} "
@@ -2056,6 +2144,11 @@ def cmd_watch(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
+    wait_arg: Optional[bool] = None
+    if getattr(args, "wait", False):
+        wait_arg = True
+    elif getattr(args, "no_wait", False):
+        wait_arg = False
     rc, _outcome = check_reactions(
         ctx,
         sender=args.sender,
@@ -2077,11 +2170,187 @@ def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
         announce=args.announce,
         interrupt_on_action=bool(args.interrupt_on_action),
         timeout=float(args.timeout),
+        wait=wait_arg,
+        wait_timeout=float(getattr(args, "wait_timeout", 90.0) or 90.0),
         enter_delay=args.enter_delay,
         dry_run=bool(args.dry_run),
         message=args.message,
     )
     return rc
+
+
+def cmd_on_deck(args: argparse.Namespace, ctx: CliContext) -> int:
+    """[GM] Live toggle / configure pipelined off-turn `[ON-DECK]` pre-thinking for the active session."""
+    path, session = require_session(ctx)
+    action = (getattr(args, "action", None) or "status").strip().lower()
+    on_deck_enabled, on_deck_depth = resolve_on_deck_config(session)
+
+    if action == "status":
+        rt = load_runtime(path, session)
+        prepped = rt.get("onDeckPrepped") or {}
+        if ctx.as_json:
+            print(json.dumps({
+                "onDeck": on_deck_enabled,
+                "onDeckDepth": on_deck_depth,
+                "syncReact": bool(session.get("syncReact", False)),
+                "prepped": prepped,
+            }, indent=2))
+            return 0
+        print(f"On-deck prep: {'enabled' if on_deck_enabled else 'disabled'} (depth={on_deck_depth})")
+        print(f"Sync react:   {'enabled' if session.get('syncReact') else 'disabled'}")
+        if prepped:
+            bits = [f"{p} (phase={v.get('phase')})" for p, v in sorted(prepped.items())]
+            print("Prepped now:  " + ", ".join(bits))
+        else:
+            print("Prepped now:  (none)")
+        return 0
+
+    if not is_gm_caller(ctx):
+        raise PermissionError(f"GM-only control: Power AI ({ctx.caller_role}) cannot modify on-deck settings.")
+
+    if action == "clear":
+        with runtime_lock(path):
+            rt = load_runtime(path, session)
+            rt["onDeckPrepped"] = {}
+            rt["onDeckPower"] = None
+            save_runtime_atomic(path, rt)
+        print("Cleared onDeckPrepped state.")
+        return 0
+
+    if action == "on":
+        session["onDeck"] = True
+        if args.value is not None:
+            session["onDeckDepth"] = max(1, min(int(args.value), MAX_ON_DECK_DEPTH))
+        elif "onDeckDepth" not in session:
+            session["onDeckDepth"] = DEFAULT_ON_DECK_DEPTH
+    elif action == "off":
+        session["onDeck"] = False
+    elif action == "depth":
+        if args.value is None:
+            print(f"ERROR: Provide a depth between 1 and {MAX_ON_DECK_DEPTH} (e.g. `./his on-deck depth 2`).", file=sys.stderr)
+            return 2
+        session["onDeck"] = True
+        session["onDeckDepth"] = max(1, min(int(args.value), MAX_ON_DECK_DEPTH))
+    elif action == "sync-react":
+        val_s = str(args.value or "on").strip().lower()
+        session["syncReact"] = val_s in ("on", "true", "1", "yes")
+    atomic_write_json(path, session, prefix=".his-session.")
+    new_en, new_d = resolve_on_deck_config(session)
+    print(f"Updated {path}: onDeck={new_en}, onDeckDepth={new_d}, syncReact={bool(session.get('syncReact', False))}")
+    return 0
+
+
+def cmd_reveal(args: argparse.Namespace, ctx: CliContext) -> int:
+    """
+    Rule 9.1 verifiable private card reveal: confirms the caller actually holds `<card>`
+    in VASSAL and sends a bridge-verified private message to `--to <Power(s)>`.
+    """
+    path, session = require_session(ctx)
+    panes = normalize_panes(session)
+    human_power = normalize_role(session.get("humanPower"))
+    from_role = resolve_sender_role(args.sender, ctx, allow_gm=False)
+    if not from_role or from_role not in MAJOR_POWERS:
+        print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
+        return 2
+
+    recipient_roles, err = expand_recipients(
+        args.to, panes, from_role=from_role, human_power=human_power, include_human_in_all=True
+    )
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 2
+    recipient_roles = [r for r in recipient_roles if r != from_role]
+    if not recipient_roles:
+        print("ERROR: Specify at least one other power via --to <Power>.", file=sys.stderr)
+        return 2
+
+    force, _free, override_reason = resolve_override(args, ctx)
+    rt = load_runtime(path, session)
+    diplo_open = bool(rt.get("diplomacyOpen", False))
+    if not diplo_open and not force:
+        print(
+            "BLOCKED: Private card reveals (`./his reveal`) are only allowed during the "
+            "Diplomacy Negotiation Segment (Rule 9.1; diplomacyOpen=false). "
+            "Talk publicly via `./his chat \"...\"` or pass `--override \"<reason>\"` if an event requires a reveal.",
+            file=sys.stderr,
+        )
+        return 3
+
+    hand_resp = http_get_json(ctx.base_url, "/api/hand", {"side": from_role, "viewer": ctx.viewer})
+    matched = match_hand_card(args.card, hand_resp.get("pieces") or [])
+    info = matched["info"]
+    num_s = f"#{info['number']}" if info.get("number") is not None else "#?"
+    cp_s = f"{info['cp']} CP" if info.get("cp") is not None else "no CP"
+    cat_s = str(info.get("category") or "Event")
+    text_s = sanitize_single_line(str(info.get("text") or ""))
+    note_s = sanitize_single_line(" ".join(args.note or []))
+    note_part = f" | Note: {note_s}" if note_s else ""
+
+    deliveries: List[Tuple[str, str, str]] = []
+    for role in recipient_roles:
+        body = (
+            f"[VERIFIED CARD REVEAL: {from_role} -> {role}] "
+            f"{from_role} holds {num_s} {info['title']} ({cp_s}, {cat_s})"
+            + (f' — "{text_s}"' if text_s else "")
+            + note_part
+        )
+        if role in panes:
+            deliveries.append((role, panes[role], body))
+        elif human_power and role == human_power and "GM" in panes:
+            deliveries.append((f"{human_power} via GM", panes["GM"], body))
+        else:
+            print(f"ERROR: No tmux pane registered for '{role}' in {path}.", file=sys.stderr)
+            return 2
+
+    if args.dry_run:
+        for role, _tgt, msg in deliveries:
+            print(f"[DRY-RUN] -> {role}: {msg}")
+        return 0
+
+    errors = deliver_tmux(
+        deliveries,
+        enter_delay_sec=args.enter_delay,
+        dry_run=False,
+        session_path=path,
+        guard_ai_input=True,
+    )
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    # Re-open diplomacyDone for recipients who just received a verified reveal during Diplomacy
+    if diplo_open:
+        with runtime_lock(path):
+            fresh_rt = load_runtime(path, session)
+            if fresh_rt.get("diplomacyOpen"):
+                ddone = list(fresh_rt.get("diplomacyDone") or [])
+                changed = False
+                for r in recipient_roles:
+                    if r in ddone:
+                        ddone.remove(r)
+                        changed = True
+                if changed:
+                    fresh_rt["diplomacyDone"] = ddone
+                    save_runtime_atomic(path, fresh_rt)
+
+    emit_override_audit(ctx, "reveal", override_reason, power=from_role)
+    append_chronicle_event(
+        path,
+        session,
+        {
+            "kind": "card_reveal",
+            "from": from_role,
+            "to": recipient_roles,
+            "cardNumber": info.get("number"),
+            "cardTitle": info.get("title"),
+            "diplomacyOpen": diplo_open,
+            "note": note_s,
+        },
+        runtime=rt,
+    )
+    print(f"Verified reveal sent ({from_role} -> {', '.join(recipient_roles)}): {num_s} {info['title']} ({cp_s}, {cat_s})")
+    return 0
 
 
 def deliver_parallel_ottoman_launch(
@@ -2152,9 +2421,27 @@ def handle_parallel_check_decision(
         print(f"[DRY-RUN] Parallel check reply {from_role}: {decision}" + (f" ({note})" if note else ""))
         return 0
 
+    parallel_on_deck_deliveries: List[Tuple[str, str, str]] = []
+    on_deck_enabled, on_deck_depth = resolve_on_deck_config(session)
     with runtime_lock(path):
         fresh_rt = load_runtime(path, session)
         res = record_parallel_check_reply(fresh_rt, from_role, decision, note=note)
+        if res["status"] == "activated":
+            consume_on_deck_prepped(fresh_rt, "Ottoman", phase="action")
+            if on_deck_enabled:
+                hand_counts = fetch_hand_counts(base_url, viewer=from_role)
+                parallel_on_deck_deliveries = plan_on_deck_dispatches(
+                    fresh_rt,
+                    anchor_power="Ottoman",
+                    active_label="Papacy/Protestant || Ottoman",
+                    phase="action",
+                    human_power=human_power,
+                    panes=panes,
+                    hand_counts=hand_counts,
+                    consecutive_passes=0,
+                    depth=on_deck_depth,
+                    exclude_powers=("Papacy", "Protestant", "Ottoman"),
+                )
         if res["status"] in ("sequential", "waiting", "activated"):
             save_runtime_atomic(path, fresh_rt)
 
@@ -2189,7 +2476,7 @@ def handle_parallel_check_decision(
             )
         return 0
 
-    # Activated! Wake Ottoman immediately in parallel.
+    # Activated! Wake Ottoman immediately in parallel (+ pre-warm post-Ottoman powers on-deck).
     errs = deliver_parallel_ottoman_launch(
         res,
         panes=panes,
@@ -2203,6 +2490,24 @@ def handle_parallel_check_decision(
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+    if parallel_on_deck_deliveries:
+        deliver_tmux(
+            parallel_on_deck_deliveries,
+            enter_delay_sec=enter_delay,
+            dry_run=False,
+            session_path=path,
+            quiet_roles={r for r, _, _ in parallel_on_deck_deliveries},
+        )
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": "on_deck",
+                "phase": "action",
+                "anchor": "Ottoman",
+                "powers": [r for r, _, _ in parallel_on_deck_deliveries],
+            },
+        )
     if res.get("religionCurrent") == from_role:
         print(
             f"Recorded {from_role} religious-only confirmation — parallel mode ACTIVE! "
@@ -2554,6 +2859,16 @@ def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
             save_runtime_atomic(path, fresh_rt)
 
     if handled:
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": "barrier_reply",
+                "from": from_role,
+                "owner": target_owner,
+                "reply": reply_text,
+            },
+        )
         if delivery is not None:
             owner_role, payload = delivery
             owner_target = panes.get(owner_role)
@@ -2658,9 +2973,11 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
 
     panes = normalize_panes(session)
     human_power = normalize_role(session.get("humanPower"))
+    on_deck_enabled, on_deck_depth = resolve_on_deck_config(session)
 
     parallel_check_msgs: Dict[str, str] = {}
     parallel_check_powers: List[str] = []
+    on_deck_deliveries: List[Tuple[str, str, str]] = []
     with runtime_lock(path):
         runtime = load_runtime(path, session)
         hand_counts = fetch_hand_counts(base_url, viewer=from_role) if phase == "action" else None
@@ -2720,10 +3037,80 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
                     active_history=baton.get("recentHistory") or [],
                     waiting_history=waiting_hist,
                 )
+        # Pipelined multi-slot off-turn `[ON-DECK]` pre-thinking (deduplicated per power)
+        if baton.get("nextPower"):
+            consume_on_deck_prepped(runtime, baton["nextPower"], phase=phase)
+        if baton.get("parallelAutoActivated"):
+            consume_on_deck_prepped(runtime, "Ottoman", phase="action")
+            if on_deck_enabled:
+                on_deck_deliveries = plan_on_deck_dispatches(
+                    runtime,
+                    anchor_power="Ottoman",
+                    active_label="Papacy/Protestant || Ottoman",
+                    phase="action",
+                    human_power=human_power,
+                    panes=panes,
+                    hand_counts=hand_counts,
+                    consecutive_passes=0,
+                    depth=on_deck_depth,
+                    exclude_powers=("Papacy", "Protestant", "Ottoman"),
+                )
+        elif (
+            on_deck_enabled
+            and not baton["phaseEnded"]
+            and not parallel_check_msgs
+            and not baton.get("parallelWaiting")
+            and not baton.get("parallelLane")
+            and baton.get("nextPower")
+            and baton["nextPower"] != human_power
+            and baton["nextPower"] in panes
+        ):
+            on_deck_deliveries = plan_on_deck_dispatches(
+                runtime,
+                anchor_power=baton["nextPower"],
+                active_label=baton["nextPower"],
+                phase=phase,
+                human_power=human_power,
+                panes=panes,
+                hand_counts=hand_counts,
+                consecutive_passes=baton["consecutivePasses"],
+                depth=on_deck_depth,
+            )
         if not args.dry_run:
             save_runtime_atomic(path, runtime)
 
     emit_override_audit(ctx, "next", override_reason, power=from_role, dry_run=bool(args.dry_run))
+    if not args.dry_run:
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": "baton",
+                "from": from_role,
+                "next": baton.get("nextPower"),
+                "phase": phase,
+                "passed": bool(args.passed),
+                "summary": baton.get("summary") or "",
+                "skipped": baton.get("skipped") or [],
+                "phaseEnded": bool(baton.get("phaseEnded")),
+            },
+        )
+
+    if not args.dry_run and phase == "action":
+        try:
+            st_shot = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
+            t_num = int(((st_shot.get("turn") or {}).get("turn")) or 0)
+            seq_num = int(st_shot.get("latestLogSeq") or 0)
+            shots_dir = os.path.join(repo_root(), "saves", "screenshots")
+            os.makedirs(shots_dir, exist_ok=True)
+            arch_path = os.path.join(shots_dir, f"t{t_num}-seq{seq_num}-{from_role.lower()}.png")
+            http_get_json(
+                ctx.base_url,
+                "/api/screenshot",
+                {"map": "Map", "viewer": ctx.viewer, "maxSize": 1600, "saveTo": arch_path},
+            )
+        except Exception:
+            pass
 
     next_power = baton["nextPower"]
     phase_ended = baton["phaseEnded"]
@@ -2915,21 +3302,24 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"ERROR: Failed posting VASSAL baton chat: {resp}", file=sys.stderr)
         return 1
 
-    # Opt-in speculative [ON-DECK] read-only prep ping for the AI power after next_power
-    on_deck_p = baton.get("onDeckPower")
-    if session.get("onDeck") and on_deck_p and on_deck_p in panes and on_deck_p != next_power:
-        od_msg = format_on_deck_message(
-            active_power=next_power,
-            on_deck_power=on_deck_p,
-            phase=phase,
-            recent_history=baton.get("onDeckHistory"),
-        )
+    # Pipelined deduplicated `[ON-DECK]` read-only prep pings for upcoming AI power(s)
+    if on_deck_deliveries:
         deliver_tmux(
-            [(on_deck_p, panes[on_deck_p], od_msg)],
+            on_deck_deliveries,
             enter_delay_sec=args.enter_delay,
             dry_run=False,
             session_path=path,
-            quiet_roles={on_deck_p},
+            quiet_roles={r for r, _, _ in on_deck_deliveries},
+        )
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": "on_deck",
+                "phase": phase,
+                "anchor": next_power,
+                "powers": [r for r, _, _ in on_deck_deliveries],
+            },
         )
 
     recap_note = f", recap: {len(recent)} impulse(s)" if len(recent) > 1 else ""
@@ -3048,13 +3438,22 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
                 print(status_msg)
             return 0
 
-    # 2. Enforce timed Negotiation Segment timer; outside Phase 3 Diplomacy, allow private
-    # roundtable whispers (`[WHISPER]`) via `./his send` (informal/non-binding only).
+    # 2. Enforce secret diplomacy rule (Rule 9.1): outside Diplomacy Negotiation Segment,
+    # all Power-to-Power communication goes through public VASSAL chat (`./his chat`).
     runtime = load_runtime(path, session)
     diplomacy_open = bool(runtime.get("diplomacyOpen", False))
     is_power_to_power = (from_role != "GM") and any(r != "GM" for r in recipient_roles)
     rem_sec = diplomacy_remaining_seconds(runtime) if diplomacy_open else None
-    if is_power_to_power and diplomacy_open and rem_sec is not None and rem_sec <= 0:
+    if is_power_to_power and not diplomacy_open:
+        print(
+            "BLOCKED: Secret tmux diplomacy is CLOSED (diplomacyOpen=false). "
+            "All Power-to-Power communication outside the Negotiation Segment must go through "
+            "public VASSAL chat (`./his chat \"...\"`), except replies to an active `./his react` window. "
+            "Only GM <-> Power messages are allowed right now.",
+            file=sys.stderr,
+        )
+        return 3
+    if is_power_to_power and rem_sec is not None and rem_sec <= 0:
         cap_str = (
             format_duration(float(runtime["diplomacyDurationSec"]))
             if runtime.get("diplomacyDurationSec")
@@ -3067,14 +3466,11 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         return 3
 
-    if diplomacy_open:
-        diplo_tag = (
-            f"SECRET DIPLO ({format_duration(rem_sec)} left)"
-            if (rem_sec is not None and rem_sec > 0)
-            else "SECRET DIPLO"
-        )
-    else:
-        diplo_tag = "WHISPER"
+    diplo_tag = (
+        f"SECRET DIPLO ({format_duration(rem_sec)} left)"
+        if (rem_sec is not None and rem_sec > 0)
+        else "SECRET DIPLO"
+    )
 
     is_gm_single_ai = (
         from_role == "GM"
@@ -3185,31 +3581,46 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         enter_delay_sec=enter_delay,
         dry_run=args.dry_run,
         session_path=path,
-        guard_ai_input=(diplomacy_open or is_power_to_power),
+        guard_ai_input=diplomacy_open,
     )
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    # Public roundtable visibility for off-phase whispers: everyone sees WHO whispered to WHOM
-    # (via silent [INFO] VASSAL chat visible to Human + AI sitreps, without waking idle panes),
-    # while the whisper contents stay private.
-    if is_power_to_power and not diplomacy_open and not args.dry_run:
-        whisper_targets = [r for r in recipient_roles if r != "GM"]
-        if whisper_targets:
-            try:
-                http_request_status(
-                    "POST",
-                    ctx.base_url,
-                    "/api/chat",
-                    payload={
-                        "actor": "GM",
-                        "message": f"[INFO] {from_role} leans over and whispers privately to {', '.join(whisper_targets)}.",
-                    },
-                )
-            except Exception:
-                pass
+    # Auto-reopen diplomacyDone when a recipient receives a new [SECRET DIPLO] counter-offer
+    if is_power_to_power and diplomacy_open and not args.dry_run:
+        try:
+            with runtime_lock(path):
+                fresh_rt = load_runtime(path, session)
+                if fresh_rt.get("diplomacyOpen"):
+                    ddone = list(fresh_rt.get("diplomacyDone") or [])
+                    reopened = False
+                    for r in recipient_roles:
+                        if r != "GM" and r in ddone:
+                            ddone.remove(r)
+                            reopened = True
+                    if reopened:
+                        fresh_rt["diplomacyDone"] = ddone
+                        save_runtime_atomic(path, fresh_rt)
+        except Exception:
+            pass
+
+    if not args.dry_run:
+        ev_kind = "gm_message" if from_role == "GM" else (
+            "to_gm" if recipient_roles == ["GM"] else "secret_diplo"
+        )
+        append_chronicle_event(
+            path,
+            session,
+            {
+                "kind": ev_kind,
+                "from": from_role,
+                "to": recipient_roles,
+                "message": message,
+            },
+            runtime=runtime,
+        )
 
 
     # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger & other parallel lane)
@@ -3278,7 +3689,45 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
                     (fresh_rt.get("barriers") or {}).pop(PARALLEL_CHECK_OWNER, None)
                     reset_impulse_ledger(fresh_rt, active_power=target_p)
                     fresh_rt["phase"] = gm_cue_phase
+                    consume_on_deck_prepped(fresh_rt, target_p, phase=gm_cue_phase)
+                    gm_on_deck_deliveries: List[Tuple[str, str, str]] = []
+                    od_enabled, od_depth = resolve_on_deck_config(session)
+                    if od_enabled and gm_cue_phase in ("action", "spring", "dow"):
+                        hc_gm = (
+                            fetch_hand_counts(str(session.get("url") or ctx.base_url or DEFAULT_URL).rstrip("/"), viewer="gm")
+                            if gm_cue_phase == "action"
+                            else None
+                        )
+                        gm_on_deck_deliveries = plan_on_deck_dispatches(
+                            fresh_rt,
+                            anchor_power=target_p,
+                            active_label=target_p,
+                            phase=gm_cue_phase,
+                            human_power=human_power,
+                            panes=panes,
+                            hand_counts=hc_gm,
+                            consecutive_passes=int(fresh_rt.get("consecutivePasses", 0) or 0),
+                            depth=od_depth,
+                        )
                     save_runtime_atomic(path, fresh_rt)
+                if gm_on_deck_deliveries:
+                    deliver_tmux(
+                        gm_on_deck_deliveries,
+                        enter_delay_sec=enter_delay,
+                        dry_run=False,
+                        session_path=path,
+                        quiet_roles={r for r, _, _ in gm_on_deck_deliveries},
+                    )
+                    append_chronicle_event(
+                        path,
+                        session,
+                        {
+                            "kind": "on_deck",
+                            "phase": gm_cue_phase,
+                            "anchor": target_p,
+                            "powers": [r for r, _, _ in gm_on_deck_deliveries],
+                        },
+                    )
             except Exception:
                 pass
         elif gm_is_resume:
@@ -3308,7 +3757,10 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_init.add_argument("--human-name", default=None, help="Human's VASSAL player nickname (optional)")
     p_init.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_init.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Per-power memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
-    p_init.add_argument("--on-deck", action="store_true", help="Enable opt-in speculative [ON-DECK] read-only prep pings for next-in-line AIs")
+    p_init.add_argument("--on-deck", action="store_true", help="(Default ON; kept for compatibility) Enable pipelined [ON-DECK] off-turn prep pings")
+    p_init.add_argument("--no-on-deck", action="store_true", help="Disable pipelined [ON-DECK] off-turn prep pings")
+    p_init.add_argument("--on-deck-depth", type=int, default=DEFAULT_ON_DECK_DEPTH, help=f"Number of upcoming AIs pre-warmed ahead in Action Phase (1..{MAX_ON_DECK_DEPTH}, default: {DEFAULT_ON_DECK_DEPTH})")
+    p_init.add_argument("--sync-react", action="store_true", help="Enable synchronous blocking `--wait` by default on `./his react` and inline `--react`")
     p_init.add_argument("--no-parallel-religion", action="store_true", help="Disable post-France religious-only parallelization of Papacy/Protestant with Ottoman")
     p_init.add_argument("--no-verify", action="store_true", help="Skip checking tmux pane existence")
     p_init.add_argument("--no-tag", action="store_true", help="Skip applying color-coded tmux pane border badges")
@@ -3325,7 +3777,10 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_boot.add_argument("--human-name", default=None, help="Human's VASSAL player nickname")
     p_boot.add_argument("--saves-dir", default="saves", help="Directory for .vsav checkpoints (default: saves)")
     p_boot.add_argument("--memory-dir", default=DEFAULT_MEMORY_DIR, help=f"Memory/strategy directory (default: {DEFAULT_MEMORY_DIR})")
-    p_boot.add_argument("--on-deck", action="store_true", help="Enable opt-in speculative [ON-DECK] read-only prep pings for next-in-line AIs")
+    p_boot.add_argument("--on-deck", action="store_true", help="(Default ON; kept for compatibility) Enable pipelined [ON-DECK] off-turn prep pings")
+    p_boot.add_argument("--no-on-deck", action="store_true", help="Disable pipelined [ON-DECK] off-turn prep pings")
+    p_boot.add_argument("--on-deck-depth", type=int, default=DEFAULT_ON_DECK_DEPTH, help=f"Number of upcoming AIs pre-warmed ahead in Action Phase (1..{MAX_ON_DECK_DEPTH}, default: {DEFAULT_ON_DECK_DEPTH})")
+    p_boot.add_argument("--sync-react", action="store_true", help="Enable synchronous blocking `--wait` by default on `./his react` and inline `--react`")
     p_boot.add_argument("--no-parallel-religion", action="store_true", help="Disable post-France religious-only parallelization of Papacy/Protestant with Ottoman")
     p_boot.add_argument("--agy-cmd", default="agy", help="Launch command for agy (default: agy)")
     p_boot.add_argument("--codex-cmd", default="codex", help="Launch command for codex (default: codex)")
@@ -3387,6 +3842,9 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_react.add_argument("--announce", default="", help="Live narration posted as silent [ACT] VASSAL chat")
     p_react.add_argument("--interrupt-on-action", action="store_true", help="Wake caller immediately on first non-[PASS]")
     p_react.add_argument("--timeout", type=float, default=DEFAULT_POLL_TIMEOUT_SEC, help="Auto-expiry seconds (default: 600)")
+    p_react.add_argument("--wait", action="store_true", help="Block synchronously until reactions resolve (or --wait-timeout falls back to async tmux wakeup)")
+    p_react.add_argument("--no-wait", action="store_true", help="Disable synchronous wait even when session syncReact is enabled")
+    p_react.add_argument("--wait-timeout", type=float, default=90.0, help="Max seconds for --wait before graceful async fallback (default: 90)")
     p_react.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
     p_react.add_argument("--dry-run", action="store_true", help="Preview without posting chat or messaging panes")
     p_react.add_argument("message", nargs="*", help="Extra prompt note, or status|cancel|flush")
@@ -3420,6 +3878,22 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_par.add_argument("action", nargs="?", default="status", choices=["status", "cancel"], help="status (default) or cancel")
     p_par.add_argument("--dry-run", action="store_true", help="Preview without modifying runtime")
     p_par.set_defaults(func=cmd_parallel)
+
+    p_od = add_sub("on-deck", help="[GM] Inspect, toggle (`on`/`off`), tune (`depth N`, `sync-react on|off`), or `clear` off-turn prep.")
+    p_od.add_argument("action", nargs="?", default="status", choices=["status", "on", "off", "depth", "clear", "sync-react"], help="status (default), on, off, depth, clear, or sync-react")
+    p_od.add_argument("value", nargs="?", default=None, help="Optional depth (1..3) or on/off value")
+    p_od.set_defaults(func=cmd_on_deck)
+
+    p_rev = add_sub("reveal", help="Rule 9.1 bridge-verified private card reveal from your hand to `--to <Power>`.")
+    p_rev.add_argument("card", help="Card title, substring, or number in your hand")
+    p_rev.add_argument("--to", action="append", default=[], required=True, help="Recipient power(s), comma-separated or repeatable")
+    p_rev.add_argument("--from", dest="sender", default=None, help="Revealing power (auto-detected via HIS_ROLE)")
+    p_rev.add_argument("--override", default=None, help="Audited override reason")
+    p_rev.add_argument("--force", action="store_true", help="Suppress outside-Diplomacy warning")
+    p_rev.add_argument("--enter-delay", type=float, default=None, help=ENTER_DELAY_HELP)
+    p_rev.add_argument("--dry-run", action="store_true", help="Preview without messaging panes")
+    p_rev.add_argument("note", nargs="*", help="Optional private note accompanying the verified card reveal")
+    p_rev.set_defaults(func=cmd_reveal)
 
     p_watch = add_sub("watch", help="Set private standing Response card filters (avoid needless reaction wakeups).")
     p_watch.add_argument("--from", dest="sender", default=None, help="Own power (auto-detected via HIS_ROLE)")

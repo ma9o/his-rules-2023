@@ -436,6 +436,7 @@ def _consolidate_map_counters_for_change(
     power: str,
     *,
     exclude_space: Optional[str] = None,
+    exclude_spaces: Optional[Set[str]] = None,
     exclude_kind: Optional[str] = None,
     excluded_ids: Optional[Set[str]] = None,
     actor: str = "GM",
@@ -453,6 +454,9 @@ def _consolidate_map_counters_for_change(
         return None, [], [], set()
     cmds_map = commands_by_id or {}
     excl_ids = set(excluded_ids or ())
+    excl_spaces = set(exclude_spaces or ())
+    if exclude_space:
+        excl_spaces.add(exclude_space)
     cur_pool: List[dict] = [dict(x, inSpace=False) for x in pool_land]
 
     groups: Dict[Tuple[str, str], List[dict]] = {}
@@ -463,7 +467,7 @@ def _consolidate_map_counters_for_change(
             if u.get("owner") != power or u.get("id") in excl_ids:
                 continue
             uk = normalize_unit_kind(u.get("kind") or "") or "regular"
-            if exclude_space and sp_name == exclude_space and (exclude_kind is None or uk == exclude_kind):
+            if sp_name in excl_spaces and (exclude_kind is None or uk == exclude_kind):
                 continue
             cnt = int(u.get("count") or 0)
             if cnt <= 0 or _flip_alt_count(str(u.get("basicName") or ""), cnt) is not None:

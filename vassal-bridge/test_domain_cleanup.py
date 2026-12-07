@@ -1806,6 +1806,251 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertIn("Istanbul", [s["name"] for s in other_sps])
         self.assertNotIn("Paris", [s["name"] for s in other_sps])
 
+    def test_game8_turn3_regression_fixes(self):
+        # 1. Charted Exploration marker keeps 'Charts Available' toggle command in VASSAL -> must be uncharted=False
+        nw_state = {
+            "maps": {
+                "Map": {
+                    "pieces": [
+                        _piece(
+                            "eng_exp_ch",
+                            name="Charted",
+                            basic="English Exploration",
+                            zone="Crossing Atlantic",
+                            loc="Crossing Atlantic",
+                            props={"Exploration": "Charted"},
+                        ),
+                        _piece(
+                            "fra_exp_un",
+                            name="French Exploration",
+                            basic="French Exploration",
+                            zone="Crossing Atlantic",
+                            loc="Crossing Atlantic",
+                            props={},
+                        ),
+                    ]
+                }
+            },
+            "globalProperties": {},
+        }
+        nw = compute_new_world_plan(
+            nw_state,
+            commands_by_id={
+                "eng_exp_ch": ["Charts Available", "Delete"],
+                "fra_exp_un": ["Charts Available", "Delete"],
+            },
+        )
+        by_pwr = {e["power"]: e for e in nw["explorations"]}
+        self.assertFalse(by_pwr["England"]["uncharted"])
+        self.assertTrue(by_pwr["France"]["uncharted"])
+
+        # 2. Multi-source foreign-war divert must NOT consolidate counters from an already-diverted source space
+        buda = self.map_json["spaces"]["Buda"]
+        alg = self.map_json["spaces"]["Algiers"]
+        belg = self.map_json["spaces"]["Belgrade"]
+        live_fw = {
+            "pieces": [
+                _piece("fw_persia", name="War in Persia", basic="War in Persia", loc="Rhodes", x=4920, y=2320),
+                _piece("key_buda", name="N", basic="Ottoman Key", loc="Buda", x=buda["x"], y=buda["y"], props={"Power": "Ottoman", "Religion": "1", "Unrest": "N"}),
+                _piece("key_alg", name="N", basic="Ottoman Key", loc="Algiers", x=alg["x"], y=alg["y"], props={"Power": "Ottoman", "Religion": "3", "Unrest": "N"}),
+                _piece("key_belg", name="N", basic="Ottoman Key", loc="Belgrade", x=belg["x"], y=belg["y"], props={"Power": "Ottoman", "Religion": "1", "Unrest": "N"}),
+                _piece("buda_4r", name="4 Ottoman regulars", basic="4 Ottoman regulars", loc="Buda", x=buda["x"], y=buda["y"]),
+                _piece("buda_2r", name="2 Ottoman regulars", basic="2 Ottoman regulars", loc="Buda", x=buda["x"], y=buda["y"]),
+                _piece("buda_1r", name="1 Ottoman regular", basic="1 Ottoman regular", loc="Buda", x=buda["x"], y=buda["y"]),
+                _piece("alg_2r", name="2 Ottoman regulars", basic="2 Ottoman regulars", loc="Algiers", x=alg["x"], y=alg["y"]),
+                _piece("belg_1a", name="1 Ottoman regular", basic="1 Ottoman regular", loc="Belgrade", x=belg["x"], y=belg["y"]),
+                _piece("belg_1b", name="1 Ottoman regular", basic="1 Ottoman regular", loc="Belgrade", x=belg["x"], y=belg["y"]),
+            ]
+        }
+        # Pool has only ONE 1-regular + one 2-regular + one 6-regular -> Algiers split requires map consolidation;
+        # it MUST consolidate Belgrade (1+1 -> 2), NEVER Buda (4+2 -> 6) whose 2r was already diverted!
+        pool = [
+            _piece("pool_1a", name="1 Ottoman regular", basic="1 Ottoman regular", loc="Land/Naval Units"),
+            _piece("pool_2a", name="2 Ottoman regulars", basic="2 Ottoman regulars", loc="Land/Naval Units"),
+            _piece("pool_6a", name="6 Ottoman regulars", basic="6 Ottoman regulars", loc="Land/Naval Units"),
+        ]
+        div = plan_foreign_war_divert(
+            live_fw,
+            {"pieces": []},
+            pool,
+            self.map_json,
+            "persia",
+            [("Buda", "2reg"), ("Algiers", "1reg")],
+            actor="Ottoman",
+        )
+        self.assertEqual(div["movedTotal"], 3)
+        # Ensure Buda's 2r was moved ONLY to War in Persia (never returned to pool by a consolidation step)
+        buda_2r_moves = [a for a in div["actions"] if a.get("pieceId") == "buda_2r"]
+        self.assertEqual(len(buda_2r_moves), 1)
+        self.assertEqual(buda_2r_moves[0].get("map"), "Map")
+        self.assertNotIn("pool_6a", {a.get("pieceId") for a in div["actions"]})
+
+        # 3. Six Wives advanceMaritalStatus spec & Pregnancy Chart block on 'asks for a divorce'
+        self.assertTrue(domain.lookup_event_card_spec("Six Wives of Henry VIII").get("advanceMaritalStatus"))
+        pr_state = {
+            "maps": {
+                "Power Cards": {
+                    "pieces": [
+                        _piece("ms_tok", name="Henry's Marital Status", basic="Henry's Marital Status", zone="Henry's Marital Status", loc="asks for a divorce"),
+                    ]
+                }
+            },
+            "globalProperties": {},
+        }
+        pr = compute_pregnancy_plan(pr_state)
+        self.assertFalse(pr["validation"]["ok"])
+        self.assertTrue(any("asks for a divorce" in v for v in pr["validation"]["violations"]))
+
+        # 4. Rule 12.4: flip --unrest off must charge 1 CP (not 2 CP)
+        from his_cli.commands import actions as actions_mod
+        import inspect
+        flip_src = inspect.getsource(actions_mod.cmd_flip)
+        self.assertIn("raw_unrest_cp = 1 if", flip_src)
+        self.assertIn("record_impulse_cp(rt, actor, 1)", flip_src)
+
+    def test_new_world_dry_run_and_colony_owner(self):
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from his_cli.commands import gm as gm_mod
+
+        state = {
+            "maps": {
+                "Map": {
+                    "pieces": [
+                        _piece("pr1", name="Puerto Rico", basic="Puerto Rico", zone="Colonies", loc="France", props={"Owner": "Hapsburg"}),
+                        _piece("in1", name="Inca", basic="Inca", zone="New World Conquests", loc="Inca", props={"Owner": "Hapsburg"}),
+                    ]
+                }
+            },
+            "globalProperties": {"IncaConquered": "Hapsburg"},
+        }
+        plan = compute_new_world_plan(state, commands_by_id={})
+        self.assertEqual(len(plan["colonies"]), 1)
+        self.assertEqual(plan["colonies"][0]["power"], "Hapsburgs")
+
+        ctx = SimpleNamespace(base_url="http://127.0.0.1:18421", viewer="gm", as_json=False, session={}, session_path=Path(".his-session.json"))
+        args = argparse.Namespace(dry_run=True, apply=True, mod=0, riches=True, mercator=False)
+        out = io.StringIO()
+        with mock.patch.object(gm_mod, "fetch_commands_by_id", return_value={}), \
+             mock.patch.object(gm_mod, "roll_vassal_dice", side_effect=AssertionError("must not roll dice on dry-run")), \
+             mock.patch.object(gm_mod, "http_post_json", side_effect=AssertionError("must not mutate on dry-run")):
+            with redirect_stdout(out):
+                rc = gm_mod._new_world_riches(args, ctx, state, {}, plan["tables"])
+        self.assertEqual(rc, 0)
+        self.assertIn("[DRY-RUN] Phase 2: New World Riches", out.getvalue())
+        self.assertIn("Hapsburgs Puerto Rico", out.getvalue())
+        self.assertIn("Hapsburgs Inca", out.getvalue())
+
+        # Galleons placed in England/France Galleons boxes (VASSAL regions: English, French, Hapsburg)
+        # must credit England/France (not default to Hapsburgs), Potosi credits its box owner,
+        # Native Uprising distinguishes its active face from Colonial Governor/Native Uprising basicName,
+        # and a Galleons marker in Colonies must be listed under modifiers, not colonies.
+        gal_state = {
+            "maps": {
+                "Map": {
+                    "pieces": [
+                        _piece("gal_en", name="Galleons", basic="Galleons", zone="Galleons", loc="English"),
+                        _piece("gal_fr", name="Galleons", basic="Galleons", zone="Colonies", loc="France"),
+                        _piece("up_fr", name="Native Uprising", basic="Colonial Governor/Native Uprising", zone="Galleons", loc="French"),
+                        _piece("raider_en", name="English Raider", basic="English Raider", zone="Galleons", loc="Hapsburg"),
+                        _piece("col_en", name="Roanoke", basic="Roanoke", zone="Colonies", loc="England", props={"Owner": "English"}),
+                        _piece("pot_fr", name="Potosi", basic="Potosi", zone="Colonies", loc="France"),
+                    ]
+                }
+            },
+            "globalProperties": {},
+        }
+        gplan = compute_new_world_plan(gal_state, commands_by_id={})
+        self.assertEqual([c["name"] for c in gplan["colonies"]], ["Roanoke", "Potosi"])
+        self.assertIn("England:Galleons", gplan["modifiers"])
+        self.assertIn("France:Galleons", gplan["modifiers"])
+        rplan = compute_new_world_riches_plan(gal_state, commands_by_id={})
+        self.assertEqual(rplan["galleons"], ["England", "France"])
+        self.assertEqual(rplan["nativeUprisings"], ["France"])
+        self.assertEqual(rplan["colonialGovernors"], [])
+        potosi_ent = next(e for e in rplan["entries"] if e["name"] == "Potosi")
+        self.assertEqual(potosi_ent["power"], "France")
+
+        # `--marker galleons --power England` spawns into Map/Galleons/English (exact VASSAL region name),
+        # while `--marker potosi --power France` spawns into Map/Colonies/France.
+        m_args = argparse.Namespace(marker="galleons", power="England", actor="GM", remove=False, dry_run=False)
+        spawned = []
+        with mock.patch.object(gm_mod, "http_post_json", side_effect=lambda u, p, body: (spawned.append((p, body)) or {"piece": {"id": "p99"}})):
+            with redirect_stdout(io.StringIO()):
+                rc2 = gm_mod._new_world_marker(m_args, ctx, gal_state, "galleons")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(spawned[0][0], "/api/pieces/spawn")
+        self.assertEqual(spawned[0][1]["slot"], "Galleons")
+        self.assertEqual(spawned[0][1]["zone"], "Galleons")
+        self.assertEqual(spawned[0][1]["region"], "English")
+
+        p_args = argparse.Namespace(marker="potosi", power="France", actor="GM", remove=False, dry_run=False)
+        spawned_p = []
+        with mock.patch.object(gm_mod, "http_post_json", side_effect=lambda u, p, body: (spawned_p.append((p, body)) or {"piece": {"id": "p100"}})):
+            with redirect_stdout(io.StringIO()):
+                rc3 = gm_mod._new_world_marker(p_args, ctx, gal_state, "potosi")
+        self.assertEqual(rc3, 0)
+        self.assertEqual(spawned_p[0][1]["zone"], "Colonies")
+        self.assertEqual(spawned_p[0][1]["region"], "France")
+
+        # `--marker raider --power England --remove` matches 'English Raider'
+        rm_args = argparse.Namespace(marker="raider", power="England", actor="GM", remove=True, dry_run=False)
+        deleted = []
+        with mock.patch.object(gm_mod, "http_post_json", side_effect=lambda u, p, body: (deleted.append((p, body)) or {"ok": True})):
+            with redirect_stdout(io.StringIO()):
+                rc4 = gm_mod._new_world_marker(rm_args, ctx, gal_state, "raider")
+        self.assertEqual(rc4, 0)
+        self.assertEqual(deleted[0][0], "/api/pieces/delete")
+        self.assertEqual(deleted[0][1]["pieceIds"], ["raider_en"])
+
+    def test_deck_extract_gm_only_rule_19_8(self):
+        import argparse
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from his_cli.commands import gm as gm_mod
+
+        ext_calls = []
+        e_args = argparse.Namespace(
+            deck_action="extract", name="Clement VII", from_deck="Cards",
+            command="Play Mandatory Event", to=None, no_shuffle=False, dry_run=False, actor="GM", force=False,
+        )
+        gm_ctx = SimpleNamespace(
+            base_url="http://127.0.0.1:18421", viewer="gm", caller_role="GM", actor="GM",
+            as_json=False, session={}, session_path=Path(".his-session.json"),
+        )
+        with mock.patch.object(
+            gm_mod,
+            "http_post_json",
+            side_effect=lambda u, p, body: (
+                ext_calls.append((p, body))
+                or {"ok": True, "found": True, "cardNumber": 10, "name": "Clement VII", "deck": "Cards", "commandExecuted": "Play Mandatory Event", "remainingCount": 30, "logSeq": 749}
+            ),
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = gm_mod.cmd_deck(e_args, gm_ctx)
+        self.assertEqual(rc, 0)
+        self.assertEqual(ext_calls[0][0], "/api/decks/extract")
+        self.assertEqual(ext_calls[0][1]["card"], "Clement VII")
+        self.assertEqual(ext_calls[0][1]["command"], "Play Mandatory Event")
+        self.assertIn("Play Mandatory Event", out.getvalue())
+
+        ai_ctx = SimpleNamespace(
+            base_url="http://127.0.0.1:18421", viewer="France", caller_role="France", actor="France",
+            as_json=False, session={}, session_path=Path(".his-session.json"),
+        )
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc_ai = gm_mod.cmd_deck(e_args, ai_ctx)
+        self.assertEqual(rc_ai, 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
