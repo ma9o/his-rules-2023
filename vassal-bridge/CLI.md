@@ -23,7 +23,7 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 - **Audited self-service overrides (`--override "<reason>"`):** Player AIs and GM can pass `--override "<reason>"` (implies `--force`; add `--free` too when an event makes the action 0 CP) or `--mod` / `--actor` when authorized by a card event, peace treaty, or edge case. Every `--override` posts a silent `[ACT] [OVERRIDE <Caller> <cmd>] <reason>` entry to VASSAL chat, records it in runtime, and is surfaced in GM's `./his log --audit` (`--- Overrides (N) ---`). Legacy `--force` stays accepted.
 - **Fog-of-war & communication remain strictly enforced:** `--viewer` is enforced across all read/write endpoints including `/api/pieces/spawn` and `/api/batch` (no peeking at or spawning into rival hands or face-down decks; `move`/`command`/`delete` reject hidden pieces), and `--from` sender identity, `chat` attribution, and `diplomacyOpen` secret-chat gating remain enforced at all times.
 - Playing a card `--as cp`, `--as mandatory`, or CP-granting Home Event (`#2 Holy Roman Emperor`, `#3 Six Wives --dow`) seeds the impulse CP ledger (off-turn plays like *Here I Stand* never overwrite the active power's impulse); CP-spending verbs (`march`, `transport`, `sail`, `build`, `assault`, `piracy`, `refo` bundles, `debate`, `jesuit`, `track`, `flip --unrest clear`, `flip --controller` adjacent, `new-world --launch`) automatically debit CP (skip with `--free`).
-- **Auto-apply defaults:** `--roll` and `--resolve` apply their board outcome automatically on `refo`, `debate`, `chateau`, `pregnancy`, `intercept`, `avoid`, `assault` (auto-captures fallen Key; `--no-capture` opts out), and `piracy` (places Piracy marker & sinks anti-piracy corsairs). Pass `--no-apply` to roll without mutating VASSAL (`--apply` remains accepted as a no-op alias).
+- **Auto-apply defaults:** `--roll` and `--resolve` apply their board outcome automatically on `refo`, `debate`, `chateau`, `pregnancy`, `intercept`, `avoid`, `assault` (auto-captures fallen Key; `--no-capture` opts out), and `piracy` (places Piracy marker & sinks anti-piracy corsairs). Pass `--no-apply` to roll without mutating VASSAL.
 
 ---
 
@@ -31,8 +31,8 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 
 | Command | Purpose & Flags |
 | :--- | :--- |
-| `./his sitrep` | **1-call impulse startup:** status + Alerts + **Win-Clock & Strike Radar** + log delta + own hand + **Card & Deck Intel** (Rule 6.2 reshuffle + live rival-held probability) + own/rival forces & per-power screenshot (`saves/board-<power>.png`).<br>`[--power P] [--log-limit 200] [--brief-hand] [--full-hand] [--ids] [--delta] [--no-screenshot] [--compact] [--turn-start] [--no-advance]`<br>`--delta`: fast baton-arrival diff against your last saved sitrep snapshot (prints only changed VPs/Keys/Hands/Map spaces/Seas + log delta, skips redundant forces & PNG — ideal after `[ON-DECK]` pre-thinking!).<br>`--compact`: reaction-wakeup mode (brief hand, `<=12` log lines, no cursor advance, omits forces & PNG).<br>`--turn-start`: appends `vp-audit`, debaters, discards/removed cards, and New World summary. |
-| `./his forces` | Compact map overview of all armies, leaders (`[B/C]`), sieges, and port/sea fleets.<br>`[--power\|--side P \| --all]` |
+| `./his sitrep` | **1-call impulse startup:** status + Alerts + **Win-Clock** + log delta + own hand + own/rival forces & per-power screenshot (`saves/board-<power>.png`).<br>`[--power P] [--log-limit 200] [--brief-hand] [--full-hand] [--ids] [--delta] [--no-screenshot] [--compact] [--turn-start] [--no-advance]`<br>`--delta`: fast baton-arrival diff against your last saved sitrep snapshot (prints only changed VPs/Keys/Hands/Map spaces/Seas + log delta, skips redundant forces & PNG — ideal after `[ON-DECK]` pre-thinking!).<br>`--compact`: reaction-wakeup mode (brief hand, `<=12` log lines, no cursor advance, omits forces & PNG).<br>`--turn-start`: appends `vp-audit`, debaters, discards/removed cards, and New World summary. |
+| `./his forces` | Compact map overview of all armies, leaders (`[B/C]`), sieges, and port/sea fleets.<br>`[P] [--power\|--side P]` |
 | `./his hand` | Formatted private hand (card `#`, CP, category, verbatim text; piece IDs & commands hidden by default for Power AIs unless `--ids`).<br>`[--side P] [--brief] [--ids]` |
 | `./his status` | Turn, VPs, hand counts, Keys, Rulers, Tracks, Flags, Decks, Wars/Allies, Session state. |
 | `./his log` | Tail new VASSAL log entries using the role's `.his-cursors/` cursor.<br>`[--since N \| --last N \| --all] [--limit 200] [--no-advance] [--cursor-file PATH] [--audit]`<br>**`--audit`** *(GM)*: 1-call baton-chain audit — groups entries chronologically by actor/power, highlights `[VALIDATION VIOLATION]`/anomalies and `--- Overrides (N) ---` (`--override` entries), and appends hand counts, Turn, and `vp-audit` health (`[OK]`/`[DRIFT]`). |
@@ -202,7 +202,7 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
   ```bash
   ./his flip <space> [--religion Catholic|Protestant] [--controller P] [--unrest clear|on] [--marker <Slot>] [--remove-marker <Slot>] [--free] [--override "<reason>"] [--force] [--actor P] [--dry-run]
   ```
-  - Automatically delegates Key-space `--controller` changes to atomic Map ↔ Power Cards Key swaps (preserving religion/unrest), auto-deploys Electorate regulars on Protestant conversion, and spawns/removes palette space markers (`Fortress`, `Pirate Haven`, etc.) validated against `/api/meta`. *(Standalone `capture-key <space> --by <Power>` remains available via `--all-commands`.)*
+  - Automatically delegates Key-space `--controller` changes to atomic Map ↔ Power Cards Key swaps (preserving religion/unrest), auto-deploys Electorate regulars on Protestant conversion, and spawns/removes palette space markers (`Fortress`, `Pirate Haven`, etc.) validated against `/api/meta`.
 - **Leader & Reformer Relocation, Capture, Ransom, Elimination & Excommunication:**
   ```bash
   ./his leader <name> (--to <space> [--with <leader2,...>] | --capture <Power> | --ransom <space> | --eliminate | --excommunicate) [--actor P] [--override "<reason>"] [--force] [--dry-run]
@@ -268,15 +268,6 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 ```
 - Auto-targets the owner of the pending `./his react`, `parallel_check`, or `./his poll` barrier waiting on your power (`--to` overrides). Plays cards or executes intercept/avoid rolls + replies in a single call. `religious` / `sequential` answer the post-France religious-only parallel check so Ottoman can launch concurrently.
 
-### Standing Private Response Filter (`./his watch`)
-
-```bash
-./his watch --card "Foul Weather" --actors France,Ottoman
-./his watch --card "Gout" --off
-./his watch --off-all
-./his watch --clear [--card "Foul Weather"]
-```
-
 ### Baton Passing, Off-Turn Prep, Verified Card Reveals & Direct Messaging
 
 ```bash
@@ -287,7 +278,6 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 ```
 - **`./his reveal`:** Rule 9.1 bridge-verified private card reveal — confirms you hold `<card>` in VASSAL and sends `[VERIFIED CARD REVEAL]` to `--to <Power>` (also auto-reopens recipient's `diplomacyDone` during Diplomacy, just like incoming `[SECRET DIPLO]` counter-offers).
 - **Pipelined off-turn `[ON-DECK]` reasoning (default ON, `depth=2`):** `./his next`, GM phase cues, Human `/done`, and parallel-religion launches wake the next 1–2 upcoming AI powers read-only (`onDeckPrepped` prevents duplicate pings!) so they run `./his sitrep`, inspect `saves/board-<power>.png`, and prepare Plan A + Contingency B while waiting. When their baton arrives, they run `./his sitrep --delta` and commit immediately.
-- **Persistent Chronicle (`<memoryDir>/chronicle.jsonl`):** Automatically logs secret diplomacy, card reveals, baton handoffs, on-deck dispatches, reaction outcomes, and `--override` audits for GM/Observer analysis (strictly off-limits to Power AIs).
 - `./his next` defaults `--phase` to the active runtime phase, enforces Rule 11 illegal-pass & card-play rules (`--override` / `--force`), clears the impulse ledger and `[PASS IMPULSE]` opt-outs, auto-skips 0-card AI powers, detects 6 consecutive passes, updates `activePower`, and passes `@<NextPower>` (and sends a read-only `[ON-DECK]` prep ping to the following AI if session `--on-deck` is enabled).
 - **Post-France parallel religious track (`Papacy` → `Protestant` || `Ottoman`):** Enabled by default (`--no-parallel-religion` on `init`/`bootstrap` opts out). In Action Phase, once France finishes (and `Ottoman` has cards with `consecutivePasses <= 3`, with AI Papacy/Protestant), `./his next` (and Human-France `/done`) simultaneously cues Papacy (`[PARALLEL CHECK + YOUR IMPULSE]`, executing right away) and pings Protestant (`[PARALLEL CHECK]`). Once active religious power(s) confirm `./his respond religious` (strictly religious actions or Pass, no military/naval moves or events affecting Ottoman), **Ottoman** wakes immediately via `[PARALLEL IMPULSE]` with its own isolated impulse ledger, `impulsePassers`, and watchdog lane. Whichever lane finishes first waits cleanly at the join barrier until both complete, then `batonHistory` and `consecutivePasses` reconcile in exact canonical Impulse Order (`Papacy` → `Protestant` → `Ottoman`) before advancing to the next power. If either replies `./his respond sequential` (or Papacy finishes without confirming), the check fails closed to normal sequential play.
 - **Rolling 5-impulse baton recap:** Every `./his next`, Human `/done` / `/pass` (auto-summarizing VASSAL log lines when bare `/done` is used), and GM turn-cue handoff appends to `runtime["batonHistory"]` (kept across `dow` → `spring` → `action` within a turn, cleared at turn boundaries / Diplomacy / Winter / checkpoint `load`). Each waking power automatically receives the chronological summary of up to the **5 preceding impulses** since its last awake turn (delivered cleanly via `chat_watcher.py`, GM handoffs, and `./his sitrep` / `./his session`, without duplicating summaries in VASSAL Chatter).
@@ -307,9 +297,8 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 | `./his parallel` | `./his parallel [status\|cancel] [--dry-run]` *(inspect or abort an active religious-only parallel check / dual-lane window)* |
 | `./his flush-gm` | Deliver deferred GM or Diplomacy AI messages queued while typing (alias: `flush-queues`). `[--enter-delay S] [--dry-run]` |
 | `./his turn-advance` | `./his turn-advance --to <N> [--execute] [--no-debaters] [--no-reset] [--no-checkpoint] [--summary "..."]`<br>Guided Turn `N -> N+1`: checkpoint, `turn next`, debaters, turn deck, purge `(D)`, `deal-turn`, `reset --with-strategy`. |
-| `./his deal-turn` | `./his deal-turn [--deck Cards] [--override Power:Count] [--force] [--no-checkpoint] [--dry-run]` *(auto-checkpoints)* |
+| `./his deal-turn` | `./his deal-turn [--deck Cards] [--override Power:Count] [--force] [--no-checkpoint] [--dry-run]` *(auto-purges stray `(D)` cards & auto-checkpoints)* |
 | `./his deal` | `./his deal <Power:Count...> [--deck Cards]` |
-| `./his purge-diplomacy` | `./his purge-diplomacy [--deck Cards]` |
 | `./his winter-cleanup` | `./his winter-cleanup [--no-checkpoint] [--dry-run]` *(removes Loaned markers, clears major alliances, returns Piracy markers to `Power Cards`, +1 capital regulars, auto-checkpoints)* |
 | `./his turn` | `./his turn <next\|prev\|set> [--value N] [--no-checkpoint]` *(`next` auto-checkpoints & fires End Turn)* |
 | `./his memory` | `./his memory --turn <N> [--memory-dir D] [--summary "..."] [--powers P] [--timeout 600] [--dry-run]` |

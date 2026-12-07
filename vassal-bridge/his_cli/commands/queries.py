@@ -25,12 +25,11 @@ from his_cli.domain import (
     compute_new_world_plan,
     compute_piracy_info,
     compute_power_forces,
-    compute_public_card_intel,
     compute_reach,
     compute_sitrep_alerts,
     compute_spring_targets,
     compute_vp_audit,
-    compute_win_clock_and_threats,
+    compute_win_clock,
     decode_spaces,
     diff_sitrep_snapshots,
     evaluate_refo_debater_bonus,
@@ -43,7 +42,6 @@ from his_cli.domain import (
     find_shortest_land_path,
     format_all_forces_lines,
     format_leader_badge,
-    format_validation_lines,
     get_space_lookup,
     infer_piece_owner,
     is_schmalkaldic_active,
@@ -51,10 +49,10 @@ from his_cli.domain import (
     load_map_json,
     load_tables_json,
     piece_display_name,
+    resolve_card_meta,
     resolve_space_name,
     space_has_jesuit,
     trace_friendly_path,
-    validate_refo_posthoc,
 )
 from his_cli.infra import (
     DEFAULT_BATON_RECAP_LIMIT,
@@ -625,49 +623,32 @@ def cmd_hand(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def _print_win_clock_lines(win_clock: dict) -> None:
     clocks = win_clock.get("clocks") or []
-    threats = win_clock.get("keyThreats") or []
-    targets = win_clock.get("targetsInReach") or []
     if clocks:
         print("Win-Clock: " + " | ".join(clocks))
-    if threats:
-        print("Threats:   " + " | ".join(t["text"] for t in threats))
-    if targets:
-        print("In Reach:  " + " | ".join(t["text"] for t in targets))
 
 
-def _print_card_intel_lines(intel: dict) -> None:
-    print(
-        f"\n=== Card & Deck Intel (Turn {intel['turn']} — Rule 6.2: ALL non-removed discards reshuffle each turn) ==="
-    )
-    print(
-        f"  Live Pool:  {intel['drawDeckCount']} in Cards deck | {intel['rivalMainCards']} main-deck card(s) in rivals' hands "
-        f"| P(unseen live card held by rival) ≈ {intel['probRivalHeldPct']}%"
-    )
-    spent = intel.get("spentNotable") or []
-    if spent:
-        print(f"  Spent T{intel['turn']} (Discard={intel['discardCount']}): {', '.join(spent)}")
-    else:
-        print(f"  Discard:    {intel['discardCount']} card(s) | Removed forever: {intel['removedCount']} card(s)")
-    if spent and intel.get("removedCount"):
-        print(f"  Removed:    {intel['removedCount']} card(s) permanently out of play")
-    unseen_r = intel.get("unseenResponses") or []
-    unseen_c = intel.get("unseenCombats") or []
-    unseen_m = intel.get("unseenMandatories") or []
-    if unseen_r:
-        print(f"  Unseen Responses ({len(unseen_r)}): {', '.join(unseen_r)}")
-    if unseen_c:
-        print(f"  Unseen Combats ({len(unseen_c)}):   {', '.join(unseen_c)}")
-    if unseen_m:
-        print(f"  Unseen Mandatories ({len(unseen_m)}): {', '.join(unseen_m)}")
+def _deck_card_titles(decks: List[dict], deck_name: str) -> List[str]:
+    by_num, by_title = card_meta_index()
+    out: List[str] = []
+    for dk in decks or []:
+        if str(dk.get("name") or "") != deck_name:
+            continue
+        for pc in dk.get("pieces") or []:
+            num, meta = resolve_card_meta(pc, by_num, by_title)
+            if num is not None:
+                out.append(f"#{num} {(meta or {}).get('title') or pc.get('name') or '?'}")
+            else:
+                out.append(str(pc.get("name") or pc.get("basicName") or "?"))
+    return out
 
 
 def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
     """
     One-call impulse startup digest:
       1. Compact status (VP, hands, keys, rulers, tracks, flags, decks, wars/allies, session)
-      2. Actionable Alerts + Live Win-Clock & Tactical Strike Radar
+      2. Actionable Alerts + Deterministic Live Win-Clock
       3. Recent VASSAL log delta since this viewer's last check (advances per-viewer cursor)
-      4. Own private hand + Fog-of-war-safe Public Card & Deck Probability Intel
+      4. Own private hand
       5. Own & rival forces + per-power board screenshot (`saves/board-<power>.png`)
       - `--delta`: fast baton-arrival diff against the last saved sitrep snapshot (no full dump/PNG)
     """
@@ -731,9 +712,7 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             target_power, hand_pieces, forces, rulers, runtime=rt, religion_map=rel_map, foreign_wars=foreign_wars
         )
 
-    win_clock = compute_win_clock_and_threats(
-        state, decoded, sea_pieces, diplo, map_json, target_power=target_power
-    )
+    win_clock = compute_win_clock(state, decoded)
     need_snap = delta_mode or (should_advance and not compact)
     curr_snap = (
         build_sitrep_snapshot(
@@ -815,27 +794,19 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
                 pass
 
     all_forces = compute_all_forces(decoded, sea_pieces, diplo) if not compact else None
-    card_intel = (
-        compute_public_card_intel(
-            state,
-            target_power=target_power,
-            own_hand_pieces=hand_pieces if hand_accessible else None,
-        )
-        if (not compact or ctx.as_json or turn_start)
-        else None
-    )
 
     turn_start_bundle: Optional[dict] = None
     if turn_start:
         audit = compute_vp_audit(state, map_json)
         active_debaters = extract_active_debaters(maps, include_offboard=False, include_excomm_luther=True)
         nw = compute_new_world_plan(state)
+        decks = state.get("decks") or []
         turn_start_bundle = {
             "turn": audit["turn"],
             "vpAudit": audit,
             "debaters": active_debaters,
-            "discards": card_intel["discardTitles"],
-            "removed": card_intel["removedTitles"],
+            "discards": _deck_card_titles(decks, "Discard Pile"),
+            "removed": _deck_card_titles(decks, "Removed From Game"),
             "newWorld": nw,
         }
 
@@ -859,7 +830,6 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             "recentImpulses": recent_impulses,
             "foreignWars": foreign_wars,
             "winClock": win_clock,
-            "cardIntel": card_intel,
         }
         if all_forces is not None:
             out["allForces"] = all_forces
@@ -963,9 +933,6 @@ def cmd_sitrep(args: argparse.Namespace, ctx: CliContext) -> int:
             print(f"\n{hdr}")
             for ln in other_lines:
                 print(ln)
-
-    if not compact and card_intel is not None:
-        _print_card_intel_lines(card_intel)
 
     if turn_start_bundle is not None:
         audit = turn_start_bundle["vpAudit"]
@@ -1382,7 +1349,7 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         att_die_mod=preview_die_mod,
     )
 
-    want_roll = bool(getattr(args, "roll", False) or getattr(args, "apply", False))
+    want_roll = bool(getattr(args, "roll", False))
     do_apply = want_roll and not bool(getattr(args, "no_apply", False))
     deb_bonus = getattr(args, "debater_bonus", None)
     extra_dice = int(getattr(args, "extra_dice", 0) or 0)
@@ -1741,15 +1708,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
     emit_override_audit(ctx, "refo", refo_audit, power=att_side)
 
     post_rt = load_runtime(ctx.session_path, ctx.session) if (ctx.session_path and ctx.session) else None
-    val = validate_refo_posthoc(
-        info,
-        att_side,
-        sp_name,
-        is_counter=is_counter,
-        debater_bonus=deb_bonus,
-        cp_cost=eff_cp,
-        runtime=post_rt,
-    )
 
     next_eligible: List[dict] = []
     if attempts_left_after > 0:
@@ -1812,7 +1770,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         "deployedElectorateTroops": deployed_elec,
         "electorateNote": elec_note,
         "cpCost": eff_cp,
-        "validation": val,
     }
     if ctx.as_json:
         print(json.dumps(result_obj, indent=2))
@@ -1852,8 +1809,6 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         scan_zone = eff_tzone or info.get("language") or "All"
         elig_s = ", ".join(f"{r['space']} ({r['winProb']:.0f}%)" for r in next_eligible)
         print(f"  Next eligible ({scan_zone}): {elig_s}")
-    for ln in format_validation_lines(val):
-        print(ln)
     return 0
 
 
@@ -2645,7 +2600,6 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_frc = add_sub("forces", help="Compact board overview of all on-map armies, leaders, sieges, and port/sea fleets.")
     p_frc.add_argument("power_pos", nargs="?", default=None, help="Optional power name to filter (same as --power/--side)")
     p_frc.add_argument("--power", "--side", dest="power", default=None, help="Filter to a single power (default: all powers + minors)")
-    p_frc.add_argument("--all", action="store_true", help="Show all powers (default)")
     p_frc.set_defaults(func=cmd_forces)
 
     p_hnd = add_sub("hand", help="Inspect own private hand (card #, CP, category, text; pass --ids for VASSAL piece IDs).")
@@ -2693,7 +2647,6 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_refo.add_argument("--target-zone", default=None, help="Target language zone of the action/event")
     p_refo.add_argument("--limit", type=int, default=20, help="Max ranked targets in --zone scan (default: 20)")
     p_refo.add_argument("--roll", action="store_true", help="Roll native VASSAL dice and auto-apply flip (and Electorate/Carlstadt/Tetzel effects)")
-    p_refo.add_argument("--apply", action="store_true", help="(Default on --roll; retained for compatibility)")
     p_refo.add_argument("--no-apply", action="store_true", help="Roll only without mutating religion/unrest/StPetersCP")
     p_refo.add_argument("--debater-bonus", default=None, help="Commit eligible debater for validated Rule 18.2 bonus (1 debater bonus/impulse)")
     p_refo.add_argument("--side", default=None, help="Reformation attacker side (Protestant or England; auto-detected)")

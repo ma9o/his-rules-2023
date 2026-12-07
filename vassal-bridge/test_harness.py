@@ -621,9 +621,9 @@ class TestUnifiedCliE2E(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("4 -> 3", out)
 
-        rc, out, err = _run_his(["--config", self.cfg_path, "capture-key", "Milan", "--by", "Hapsburgs"], {"HIS_ROLE": "GM"})
+        rc, out, err = _run_his(["--config", self.cfg_path, "flip", "Milan", "--controller", "Hapsburgs"], {"HIS_ROLE": "GM"})
         self.assertEqual(rc, 0, err)
-        self.assertIn("France -> Hapsburgs", out)
+        self.assertIn("captured Key -> Hapsburgs", out)
 
         rc, out, err = _run_his(["--config", self.cfg_path, "command", "milan_key", "Unrest"], {"HIS_ROLE": "GM"})
         self.assertEqual(rc, 0, err)
@@ -646,22 +646,8 @@ class TestUnifiedCliE2E(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("button=OK", out)
 
-    def test_react_watch_impulse_pass_and_next_phases(self):
-        # 1. Watch rule mutes England's Foul Weather against France -> ALL CLEAR!
-        rc, out, err = _run_his(["--config", self.cfg_path, "watch", "--card", "Foul Weather", "--actors", "Ottoman"], {"HIS_ROLE": "England"})
-        self.assertEqual(rc, 0, err)
-        self.assertIn("only wake on actions by Ottoman", out)
-
-        with mock.patch("his_cli.commands.orchestration.deliver_tmux", return_value=[]):
-            rc, out, err = _run_his(
-                ["--config", self.cfg_path, "react", "--trigger", "move", "--dest", "Paris", "--announce", "Moving to Paris"],
-                {"HIS_ROLE": "France"},
-            )
-            self.assertEqual(rc, 0, err)
-            self.assertIn("[ALL CLEAR]", out)
-
-        # Clear watch rule -> England is eligible again, then replies [PASS IMPULSE]
-        _run_his(["--config", self.cfg_path, "watch", "--clear"], {"HIS_ROLE": "England"})
+    def test_react_impulse_pass_and_next_phases(self):
+        # England is eligible for Foul Weather and replies [PASS IMPULSE]
         delivered = []
 
         def fake_deliver(items, **kwargs):
@@ -1089,9 +1075,9 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
         pd = (rt_drawn.get("impulse") or {}).get("pendingDebate")
         self.assertIsNotNone(pd)
 
-        # Stage 2: --resolve --apply automatically resolves the persisted pendingDebate pair!
+        # Stage 2: --resolve automatically resolves & applies the persisted pendingDebate pair!
         rc2, out2, err2 = _run_his(
-            ["--config", self.cfg_path, "debate", "--zone", "German", "--resolve", "--apply"],
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--resolve"],
             env_extra={"HIS_ROLE": "Papacy"},
         )
         self.assertEqual(rc2, 0, err2)
@@ -1143,7 +1129,7 @@ class TestV2GameplayAndSupervisor(unittest.TestCase):
     def test_refo_roll_apply_and_per_impulse_guardrails(self):
         # First attempt on Leipzig (adjacent to Protestant Wittenberg) succeeds & records Leipzig in impulse ledger
         rc, out, err = _run_his(
-            ["--config", self.cfg_path, "refo", "Leipzig", "--roll", "--apply", "--debater-bonus", "Carlstadt"],
+            ["--config", self.cfg_path, "refo", "Leipzig", "--roll", "--debater-bonus", "Carlstadt"],
             env_extra={"HIS_ROLE": "Protestant"},
         )
         self.assertEqual(rc, 0, err)
@@ -2489,7 +2475,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         )
         self.assertEqual(rc, 0, err)
         self.assertIn("Spring Deployment France: Paris -> Dijon", out)
-        self.assertIn("Validation: OK", out)
+        self.assertNotIn("[VALIDATION VIOLATION]", out)
 
         # Illegal Spring Deployment from non-capital (Dijon) -> BLOCKED for Power AI, GM still executes with violation
         self.bridge.map_pieces.append(
@@ -2534,7 +2520,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         bridge_common.update_impulse_runtime(
             self.cfg_path, self.session, lambda rt: bridge_common.record_impulse_card(rt, "France", "Test Card", 3)
         )
-        # 1. Legal build: 1 regular (2 CP) + 1 merc (1 CP) = 3/3 CP -> Validation: OK
+        # 1. Legal build: 1 regular (2 CP) + 1 merc (1 CP) = 3/3 CP -> clean (no violation footer)
         rc, out, err = _run_his(
             ["--config", self.cfg_path, "build", "Paris", "--units", "1reg,1merc"],
             {"HIS_ROLE": "France"},
@@ -2542,7 +2528,8 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("Built France at Paris", out)
         self.assertIn("3 CP", out)
-        self.assertIn("Validation: OK", out)
+        self.assertNotIn("[VALIDATION VIOLATION]", out)
+        self.assertNotIn("Validation: OK", out)
 
         # 2. Second build pushing CP to 5/3 emits advisory Rule 11 CP check WARN (does not hard-block)
         rc2, _, err2 = _run_his(
@@ -2552,36 +2539,40 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertIn("WARN: Rule 11 CP check", err2)
 
-        # 3. Raw `./his move` is unlocked for Power AI & reports Rule 13.1 post-hoc violation
+        # 3. Raw `./his move` and `./his adjust +1` execute cleanly for Power AI without noisy post-hoc footers
         rc3, out3, err3 = _run_his(
             ["--config", self.cfg_path, "move", "fr_paris_2reg", "--to", "Calais"],
             {"HIS_ROLE": "France"},
         )
         self.assertEqual(rc3, 0, err3)
-        self.assertIn("[VALIDATION VIOLATION]", out3)
-        self.assertIn("NOT at war", out3)
+        self.assertNotIn("[VALIDATION VIOLATION]", out3)
 
-        # 4. `./his adjust +1` is unlocked for Power AI & reports Rule 12 post-hoc violation when placing in enemy Vienna
         rc4, out4, err4 = _run_his(
             ["--config", self.cfg_path, "adjust", "Vienna", "--type", "regular", "--delta", "+1"],
             {"HIS_ROLE": "France"},
         )
         self.assertEqual(rc4, 0, err4)
-        self.assertIn("[VALIDATION VIOLATION]", out4)
-        self.assertIn("Rule 12", out4)
+        self.assertNotIn("[VALIDATION VIOLATION]", out4)
 
-        # 5. Raw `./his flip` giving Protestant political control pre-SL -> post-hoc Rule 21.6 violation (with --force for AI)
+        # 4. `./his flip` giving Protestant political control pre-SL -> advisory Rule 21.6 WARN without --force, silent with --force
         self.bridge.global_props["SLeague"] = "no"
         self.bridge.map_pieces.append(
             {"id": "hex_worms", "basicName": "", "name": "N", "location": "Worms", "zone": "", "properties": {"Status": "2", "Unrest": "N"}}
         )
+        rc5_warn, _, err5_warn = _run_his(
+            ["--config", self.cfg_path, "flip", "Worms", "--control", "Protestant"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc5_warn, 0, err5_warn)
+        self.assertIn("Rule 21.6", err5_warn)
+
         rc5, out5, err5 = _run_his(
             ["--config", self.cfg_path, "flip", "Worms", "--control", "Protestant", "--force"],
             {"HIS_ROLE": "Protestant"},
         )
         self.assertEqual(rc5, 0, err5)
-        self.assertIn("[VALIDATION VIOLATION]", out5)
-        self.assertIn("Rule 21.6", out5)
+        self.assertIn("controller -> Protestant", out5)
+        self.assertNotIn("Rule 21.6", err5)
 
         # 6. Regression: `./his march --units 1merc` works cleanly with `--free` (0 CP) AND with CP budget for Power AI!
         self.bridge.map_pieces.append(
@@ -2632,7 +2623,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         rc, out, err = _run_his(["--config", self.cfg_path, "new-world", "--launch", "explore"], {"HIS_ROLE": "France"})
         self.assertEqual(rc, 0, err)
         self.assertIn("French Exploration (Uncharted)", out)
-        self.assertIn("Validation: OK", out)
+        self.assertNotIn("[VALIDATION VIOLATION]", out)
 
         # 2. Launch Colonize (moves Montreal -> Crossing Atlantic, 3 CP)
         rc2, out2, err2 = _run_his(["--config", self.cfg_path, "new-world", "--launch", "colonize"], {"HIS_ROLE": "France"})
@@ -2698,15 +2689,15 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.assertEqual(rc_sp, 0, err_sp)
         self.assertIn("Francis I[B1/C8]", out_sp)
 
-        # Interception Paris -> Dijon with --roll --apply (mock dice [6,4]=10 + B1 = 11 >= 9 -> SUCCESS & MOVED!)
+        # Interception Paris -> Dijon with --roll (mock dice [6,4]=10 + B1 = 11 >= 9 -> SUCCESS & MOVED!)
         rc_ic, out_ic, err_ic = _run_his(
-            ["--config", self.cfg_path, "intercept", "Paris", "Dijon", "--roll", "--apply"],
+            ["--config", self.cfg_path, "intercept", "Paris", "Dijon", "--roll"],
             {"HIS_ROLE": "France"},
         )
         self.assertEqual(rc_ic, 0, err_ic)
         self.assertIn("battle=+1", out_ic)
         self.assertIn("SUCCESS! [MOVED IN VASSAL]", out_ic)
-        self.assertIn("Validation: OK", out_ic)
+        self.assertNotIn("[VALIDATION VIOLATION]", out_ic)
 
         # Avoid Battle into attacker_origin -> flags post-hoc Rule 13.3 violation!
         rc_av, out_av, err_av = _run_his(
@@ -2747,7 +2738,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
         self.bridge.pc_pieces.append(
             {"id": "ch_vp", "basicName": "Chateaux VP", "name": "Chateaux VP", "zone": "French Chateaux", "location": "1C", "commands": [{"name": "Add VP"}]}
         )
-        rc_ch, out_ch, err_ch = _run_his(["--config", self.cfg_path, "chateau", "--roll", "--apply"], {"HIS_ROLE": "France"})
+        rc_ch, out_ch, err_ch = _run_his(["--config", self.cfg_path, "chateau", "--roll"], {"HIS_ROLE": "France"})
         self.assertEqual(rc_ch, 0, err_ch)
         self.assertIn("+2 — Milan controlled by France", out_ch)
         self.assertIn("[ChateauxVP UPDATED]", out_ch)
@@ -2759,7 +2750,7 @@ class TestTier1And2AndPostHocValidation(unittest.TestCase):
             {"id": "w_jane", "basicName": "Jane Seymour", "name": "Jane Seymour", "zone": "Henry's Marital Status", "location": "marries Jane Seymour", "properties": {"Wife": "1"}, "commands": [{"name": "5: Sickly Edward"}, {"name": "6: Healthy Edward"}]},
         ])
         # Mock dice returns [6, 4] -> rawDie=6 -> +1=7 -> clamped Line 6; also unit-test bump-up directly!
-        rc_pr, out_pr, err_pr = _run_his(["--config", self.cfg_path, "pregnancy", "--roll", "--apply"], {"HIS_ROLE": "England"})
+        rc_pr, out_pr, err_pr = _run_his(["--config", self.cfg_path, "pregnancy", "--roll"], {"HIS_ROLE": "England"})
         self.assertEqual(rc_pr, 0, err_pr)
         self.assertIn("Jane Seymour bonus: +1", out_pr)
         self.assertIn("Line 6", out_pr)
@@ -2880,7 +2871,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         rc_nt, out_nt, err_nt = _run_his(["--config", self.cfg_path, "track", "german-nt", "+1"], {"HIS_ROLE": "Protestant"})
         self.assertEqual(rc_nt, 0, err_nt)
         self.assertIn("German New Testament COMPLETE (6/6)", out_nt)
-        self.assertIn("Validation: OK", out_nt)
+        self.assertNotIn("[VALIDATION VIOLATION]", out_nt)
 
         # Now that GermanNTCP == 6, translate german-bible +1 -> uses Bibles zone (y=500, NOT New Testament y=200!)
         self.bridge.global_props["GermanNTCP"] = "6"
@@ -2956,11 +2947,16 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertTrue(any(a["op"] == "move" and a["pieceId"] == "hkey_card1" and a["region"] == "Genoa" for a in actions))
         self.assertTrue(any(a["op"] == "command" and a["pieceId"] == "bastia_hex" and a["command"] == "Hapsburg" for a in actions))
 
-        # Direct At War marker with inactive minor still flags Rule 9.2 / 22.2 violation
-        direct_war_map = {"pieces": [{"id": "war_es", "basicName": "At War", "name": "At War", "location": "England and Scotland", "zone": "MajorPowerDiplomacy"}]}
-        val_dw = board.validate_activate_minor_posthoc(direct_war_map, board.load_map_json(), "Scotland", "England")
-        self.assertFalse(val_dw["ok"])
-        self.assertTrue(any("directly At War" in v for v in val_dw["violations"]))
+        # Direct At War marker with inactive minor still triggers Rule 9.2 / 22.2 pre-execution block for Power AI
+        self.bridge.map_pieces.append(
+            {"id": "war_es", "basicName": "At War", "name": "At War", "location": "England and Scotland", "zone": "MajorPowerDiplomacy"}
+        )
+        rc_dw, _, err_dw = _run_his(
+            ["--config", self.cfg_path, "activate-minor", "Scotland", "--by", "England"],
+            {"HIS_ROLE": "England"},
+        )
+        self.assertEqual(rc_dw, 2)
+        self.assertIn("directly At War", err_dw)
 
     def test_naval_combat_intercept_avoid_and_land_naval_retreat(self):
         map_json = board.load_map_json()
@@ -3000,7 +2996,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
 
         # 3. Naval intercept from Ionian Sea -> Aegean Sea
         rc_ni, out_ni, err_ni = _run_his(
-            ["--config", self.cfg_path, "intercept", "Ionian Sea", "Aegean Sea", "--power", "Hapsburgs", "--roll", "--apply", "--json"],
+            ["--config", self.cfg_path, "intercept", "Ionian Sea", "Aegean Sea", "--power", "Hapsburgs", "--roll", "--json"],
             {"HIS_ROLE": "GM"},
         )
         self.assertEqual(rc_ni, 0, err_ni)
@@ -3084,7 +3080,7 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertFalse(pl["validation"]["ok"])
         self.assertTrue(any("Home card" in v for v in pl["validation"]["violations"]))
 
-        # 2. cmd_refo: Power AI auto-charges 2 CP bundle (emits advisory WARN on 1 CP budget); GM `--cp 2` reports post-hoc violation
+        # 2. cmd_refo: Power AI auto-charges 2 CP bundle (emits advisory WARN on 1 CP budget); GM `--cp 2` records manual cpCost
         self.bridge.map_pieces.extend([
             {"id": "hex_leip2", "name": "N", "basicName": "", "location": "Leipzig", "properties": {"Status": "2", "Unrest": "N"}},
             {"id": "hex_witt2", "name": "N", "basicName": "", "location": "Wittenberg", "properties": {"Status": "16", "Unrest": "N"}},
@@ -3106,7 +3102,6 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertEqual(rc_rf, 0, err_rf)
         rf = json.loads(out_rf)
         self.assertEqual(rf["cpCost"], 2)
-        self.assertFalse(rf["validation"]["ok"])  # 2 > 1 CP budget
 
         # 3. cmd_debate: stateful --draw charges 3 CP once, --resolve does NOT double-charge & auto-rolls Campeggio 1d6!
         self.bridge.religion_pieces = [
@@ -3158,13 +3153,13 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         self.assertFalse(dm["validation"]["ok"])
         self.assertTrue(any("Papacy and Ottoman" in v for v in dm["validation"]["violations"]))
 
-        # 7. cmd_capture_key: --json includes validation
+        # 7. cmd_flip --controller on Key space: --dry-run --json previews atomic Key capture
         rc_ck, out_ck, err_ck = _run_his(
-            ["--config", self.cfg_path, "capture-key", "Milan", "--by", "Hapsburgs", "--dry-run", "--json"],
+            ["--config", self.cfg_path, "flip", "Milan", "--controller", "Hapsburgs", "--dry-run", "--json"],
             {"HIS_ROLE": "GM"},
         )
         self.assertEqual(rc_ck, 0, err_ck)
-        self.assertIn("validation", json.loads(out_ck))
+        self.assertEqual(json.loads(out_ck)["space"], "Milan")
 
         # 8. cmd_flip --unrest clear: charges 1 CP (Rule 12.4) unless --free and runs Rule 12.4 validation
         bridge_common.update_impulse_runtime(
@@ -3176,7 +3171,8 @@ class TestWave3NavalRetreatTracksValidationAndAudit(unittest.TestCase):
         )
         self.assertEqual(rc_fl, 0, err_fl)
         fl = json.loads(out_fl)
-        self.assertTrue(fl["validation"]["ok"])
+        self.assertEqual(fl["space"], "Milan")
+        self.assertTrue(any("unrest -> OFF" in a for a in fl["actions"]))
         self.assertEqual(bridge_common.load_runtime(self.cfg_path, self.session)["impulse"]["cpSpent"], 1)
 
     def test_log_audit_grouping_and_vp_summary(self):
@@ -3292,12 +3288,15 @@ class TestWave2PyCliConsolidation(unittest.TestCase):
             "retreat", "battle", "assault", "piracy", "adjust",
         )
         action_cmds = (
-            "play", "retrieve", "leader", "draw", "capture-key", "flip", "diplo-mark", "activate-minor",
+            "play", "retrieve", "leader", "draw", "flip", "diplo-mark", "activate-minor",
             "track", "sort-stacks", "tidy", "sort", "command", "move", "spawn",
             "delete", "prop", "roll", "chat", "button", "debate", "debater",
             "chateau", "pregnancy",
         )
         self.assertNotIn("recruit", choices)
+        self.assertNotIn("capture-key", choices)
+        self.assertNotIn("purge-diplomacy", choices)
+        self.assertNotIn("watch", choices)
         self.assertIn("respond", choices)
         self.assertEqual(choices["respond"].get_default("func").__module__, "his_cli.commands.orchestration")
         for name in military_cmds:
@@ -4126,7 +4125,7 @@ class TestActionSpaceHardening(unittest.TestCase):
         self.bridge.requests.clear()
         self.bridge.dice_queue = [[1, 1, 1, 1], [6, 6, 6, 6, 6, 6], [5]]
         rc_res, out_res, err_res = _run_his(
-            ["--config", self.cfg_path, "debate", "--zone", "German", "--resolve", "--apply", "--json"],
+            ["--config", self.cfg_path, "debate", "--zone", "German", "--resolve", "--json"],
             {"HIS_ROLE": "Papacy"},
         )
         self.assertEqual(rc_res, 0, err_res)
@@ -4997,7 +4996,6 @@ class TestStreamlinedHarnessActions(unittest.TestCase):
         self.assertEqual(db_ok["zone"], "English")
         self.assertEqual(db_ok["defender"], "Bullinger")
         self.assertEqual(db_ok["defDice"], 4)
-        self.assertTrue(db_ok["validation"]["ok"], db_ok["validation"])
 
         # 2. Round 2 tiebreaker pool fallback: sole committed Tyndale is drawn automatically instead of crashing;
         #    and if R1 targeted committed, R2 still picks uncommitted first!
@@ -5675,7 +5673,7 @@ class TestStreamlinedHarnessActions(unittest.TestCase):
         )
         self.assertEqual(rc_hd_dry, 0, err_hd_dry)
         self.assertIn("Power Cards/French Ruler", out_hd_dry)
-        self.assertIn("Validation: OK", out_hd_dry)
+        self.assertNotIn("[VALIDATION VIOLATION]", out_hd_dry)
 
         self.bridge.requests.clear()
         rc_hd, out_hd, err_hd = _run_his(
@@ -5851,7 +5849,7 @@ class TestStreamlinedHarnessActions(unittest.TestCase):
         )
         self.assertEqual(rc_adj_ev, 0, err_adj_ev)
         self.assertNotIn("WARN: Cross-power", err_adj_ev)
-        self.assertTrue(json.loads(out_adj_ev)["validation"]["ok"])
+        self.assertEqual(len(json.loads(out_adj_ev)["plan"]["added"]), 1)
 
         rc_ti2b, out_ti2b, err_ti2b = _run_his(
             ["--config", self.cfg_path, "build", "Mohacs", "--units", "1reg", "--power", "Hapsburgs", "--json"],
@@ -6705,16 +6703,14 @@ class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
             {"id": "rem_95t", "name": "Luther's 95 Theses", "basicName": "Luther's 95 Theses", "image": "HIS-008.svg", "properties": {"CP": "0"}},
         ]
 
-        # 1. Full sitrep emits Win-Clock, Card & Deck Intel (Rule 6.2), and per-power board-france.png
+        # 1. Full sitrep emits Win-Clock and per-power board-france.png (no Strike Radar or Card Intel clutter)
         rc1, out1, err1 = _run_his(["--config", self.cfg_path, "sitrep"], {"HIS_ROLE": "France"})
         self.assertEqual(rc1, 0, err1)
         self.assertIn("Win-Clock:", out1)
         self.assertIn("Hapsburgs 20/25 VP", out1)
-        self.assertIn("Card & Deck Intel", out1)
-        self.assertIn("Rule 6.2", out1)
-        self.assertIn("#31 Foul Weather", out1)
-        self.assertIn("Unseen Responses", out1)
-        self.assertNotIn("Foul Weather,", out1.split("Unseen Responses")[1].splitlines()[0])
+        self.assertNotIn("Card & Deck Intel", out1)
+        self.assertNotIn("Threats:", out1)
+        self.assertNotIn("In Reach:", out1)
         self.assertIn("board-france.png", out1)
 
         # 2. Immediate `--delta` shows no changes AND does NOT call `/api/screenshot`
@@ -6825,7 +6821,7 @@ class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
             self.assertEqual(rc_late, 0, err_late)
             self.assertEqual([r for r, _, _ in delivered], ["England", "France"])
 
-    def test_verifiable_reveal_diplomacy_auto_reopen_and_chronicle(self):
+    def test_verifiable_reveal_and_diplomacy_auto_reopen(self):
         # Open Diplomacy and mark England done
         rc_op, _, err_op = _run_his(["--config", self.cfg_path, "diplomacy", "open"], {"HIS_ROLE": "GM"})
         self.assertEqual(rc_op, 0, err_op)
@@ -6833,7 +6829,7 @@ class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
         self.assertEqual(rc_dn, 0, err_dn)
         self.assertIn("England", bridge_common.load_runtime(self.cfg_path, self.session)["diplomacyDone"])
 
-        # France sends verified card reveal to England -> delivers verified text, reopens England's diplomacyDone, logs chronicle!
+        # France sends verified card reveal to England -> delivers verified text and reopens England's diplomacyDone!
         delivered = []
         with mock.patch("his_cli.commands.orchestration.deliver_tmux", side_effect=lambda items, **kw: delivered.extend(items) or []):
             rc_rv, out_rv, err_rv = _run_his(
@@ -6857,15 +6853,6 @@ class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
             )
             self.assertEqual(rc_sd, 0, err_sd)
             self.assertNotIn("England", bridge_common.load_runtime(self.cfg_path, self.session)["diplomacyDone"])
-
-        # Chronicle JSONL recorded both events under `<memoryDir>/chronicle.jsonl`!
-        cpath = os.path.join(self.mem_dir, "chronicle.jsonl")
-        self.assertTrue(os.path.isfile(cpath))
-        with open(cpath, "r", encoding="utf-8") as f:
-            events = [json.loads(ln) for ln in f if ln.strip()]
-        kinds = [e["kind"] for e in events]
-        self.assertIn("card_reveal", kinds)
-        self.assertIn("secret_diplo", kinds)
 
     def test_secret_diplo_closed_blocks_power_to_power_send_and_reveal(self):
         # 1. With diplomacyOpen=False, Power-to-Power `./his send` is BLOCKED (must use public `./his chat`)
@@ -6927,12 +6914,6 @@ class TestPipelinedOffTurnReasoningAndWorldModel(unittest.TestCase):
         self.assertEqual(len(delivered), 1)
         self.assertIn("[SECRET DIPLO", delivered[0][2])
         self.assertEqual([b for _, p, b in self.bridge.requests if p == "/api/chat"], [])
-
-        cpath = os.path.join(self.mem_dir, "chronicle.jsonl")
-        with open(cpath, "r", encoding="utf-8") as f:
-            events = [json.loads(ln) for ln in f if ln.strip()]
-        self.assertEqual([e for e in events if e.get("kind") == "whisper"], [])
-        self.assertEqual(len([e for e in events if e.get("kind") == "secret_diplo"]), 1)
 
 
 class TestBestEffortMoveProtocol(unittest.TestCase):
@@ -7063,11 +7044,6 @@ class TestBestEffortMoveProtocol(unittest.TestCase):
         self.assertIn("Belgrade", (rt.get("impulse") or {}).get("siegesStarted") or [])
         chats2 = [b["message"] for _, p, b in self.bridge.requests if p == "/api/chat"]
         self.assertTrue(any("withdraws 1u into Belgrade fortifications" in c for c in chats2), chats2)
-        # Verify chronicle logged best_effort_human events
-        cpath = os.path.join(self.mem_dir, "chronicle.jsonl")
-        with open(cpath, "r", encoding="utf-8") as f:
-            be_evs = [json.loads(ln) for ln in f if ln.strip() and json.loads(ln).get("kind") == "best_effort_human"]
-        self.assertGreaterEqual(len(be_evs), 2)
 
     def test_march_react_field_battle_vs_human_executes_move_first_then_flags_battle(self):
         # France marches 4reg from Milan into unfortified Pavia held by Hapsburgs (Human) 2reg.

@@ -110,19 +110,7 @@ from his_cli.domain.validation import (
     UNIT_BUILD_COSTS,
     format_validation_lines,
     make_validation,
-    validate_activate_minor_posthoc,
-    validate_build_posthoc,
-    validate_capture_key_posthoc,
-    validate_cp_posthoc,
-    validate_debate_posthoc,
-    validate_diplo_mark_posthoc,
-    validate_flip_posthoc,
-    validate_move_posthoc,
-    validate_piracy_posthoc,
-    validate_play_posthoc,
-    validate_refo_posthoc,
-    validate_track_posthoc,
-    validate_unrest_posthoc,
+    validate_build,
 )
 
 
@@ -620,10 +608,7 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             "UNIT_BUILD_COSTS",
             "make_validation",
             "format_validation_lines",
-            "validate_cp_posthoc",
-            "validate_build_posthoc",
-            "validate_flip_posthoc",
-            "validate_move_posthoc",
+            "validate_build",
             "format_leader_badge",
             "plan_build",
             "plan_deploy",
@@ -643,13 +628,14 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertEqual(format_leader_badge("Suleiman"), "Suleiman[B2/C12]")
         self.assertEqual(format_leader_badge("Barbarossa"), "Barbarossa[B2/P1]")
 
-        # validation helpers
+        # validation helpers (silent when OK; emits violations/warnings when present)
         self.assertEqual(UNIT_BUILD_COSTS["regular"], 2)
         val_ok = make_validation(notes=["all clear"])
         self.assertTrue(val_ok["ok"])
-        self.assertTrue(any("Validation: OK — all clear" in ln for ln in format_validation_lines(val_ok)))
-        cp_v = validate_cp_posthoc({"impulse": {"power": "France", "card": "Papal Bull", "cpBudget": 2, "cpSpent": 3}}, "France")
-        self.assertEqual(len(cp_v), 1)
+        self.assertEqual(format_validation_lines(val_ok), [])
+        val_bad = make_validation(violations=["Rule 12: bad build"])
+        self.assertFalse(val_bad["ok"])
+        self.assertTrue(any("[VALIDATION VIOLATION] Rule 12: bad build" in ln for ln in format_validation_lines(val_bad)))
 
         paris = self.map_json["spaces"]["Paris"]
         dijon = self.map_json["spaces"]["Dijon"]
@@ -682,20 +668,14 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         all_f = compute_all_forces(decoded, seas, diplo)
         self.assertTrue(any("Francis I[B1/C8]" in ln for ln in format_all_forces_lines(all_f)))
 
-        # plan_build + posthoc build/flip/move checks
+        # plan_build + active build rule validation
         b_plan = plan_build(live_map, pool, self.map_json, "France", "Paris", "2reg,1merc")
         self.assertTrue(b_plan["validation"]["ok"])
         self.assertEqual(b_plan["cpCost"], 5)
         self.assertEqual(len([a for a in b_plan["actions"] if a.get("op") == "move"]), 2)
 
-        b_prot_err = validate_build_posthoc(decoded["Paris"], "Protestant", "regular", 1, diplo=diplo, sl_active=False)
+        b_prot_err = validate_build(decoded["Paris"], "Protestant", "regular", 1, diplo=diplo, sl_active=False)
         self.assertFalse(b_prot_err["ok"])
-        flip_err = validate_flip_posthoc(decoded["Paris"], want_ctrl="Protestant", sl_active=False)
-        self.assertFalse(flip_err["ok"])
-        mv_val = validate_move_posthoc(live_map, self.map_json, "France", ["fr_reg_rou"], dest_space="Brussels", diplo=diplo)
-        self.assertFalse(mv_val["ok"])
-        self.assertTrue(any("Rule 13.1:" in v for v in mv_val["violations"]))
-        self.assertTrue(any("Non-adjacent land move" in w for w in mv_val["warnings"]))
 
         # plan_march non-war Rule 13.1 violation is a hard blocker (as well as warning)
         stq = self.map_json["spaces"]["St. Quentin"]
@@ -799,15 +779,6 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             "compute_naval_casualties",
             "compute_naval_battle",
             "plan_retreat",
-            "validate_play_posthoc",
-            "validate_refo_posthoc",
-            "validate_debate_posthoc",
-            "validate_piracy_posthoc",
-            "validate_diplo_mark_posthoc",
-            "validate_activate_minor_posthoc",
-            "validate_track_posthoc",
-            "validate_capture_key_posthoc",
-            "validate_unrest_posthoc",
         ):
             self.assertIn(sym, domain.__all__)
             self.assertTrue(hasattr(domain, sym))
@@ -896,26 +867,6 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertFalse(land_ret_bad["validation"]["ok"])
         land_ret_ok = plan_retreat(live_land_ret, [], self.map_json, "France", "Dijon", "Orléans", attacker_origin="Paris")
         self.assertTrue(land_ret_ok["validation"]["ok"])
-
-        # Post-hoc validators (all 9 new Wave 3 validators)
-        self.assertFalse(validate_play_posthoc("France", {"title": "Wartburg", "category": "Mandatory", "cp": 4}, "cp", [])["ok"])
-        self.assertFalse(validate_refo_posthoc({"eligible": False, "space": "Rome"}, "Protestant", "Rome")["ok"])
-        self.assertFalse(validate_debate_posthoc("French", "Papacy", {"name": "Eck", "committed": True}, {"name": "Calvin"})["ok"])
-        self.assertFalse(validate_piracy_posthoc(live_snap, self.map_json, "North Sea", "England", {"seaZone": "North Sea", "corsairs": 0, "portControllers": []})["ok"])
-        self.assertFalse(validate_diplo_mark_posthoc(live_snap, "Papacy", "Ottoman", "ally")["ok"])
-        # Commit 5c96e44: inherited war when transferring minor ally Genoa from Hapsburgs -> France
-        live_act = {
-            "pieces": [
-                _piece("ally_hg", name="Allied", basic="Allied", zone="Diplomatic Status", loc="Hapsburgs and Genoa"),
-                _piece("war_fg", name="At War", basic="At War", zone="Diplomatic Status", loc="France and Genoa"),
-            ]
-        }
-        act_val = validate_activate_minor_posthoc(live_act, self.map_json, "Genoa", "France")
-        self.assertTrue(act_val["ok"])
-        self.assertTrue(any("ends inherited war" in n for n in act_val["notes"]))
-        self.assertTrue(validate_track_posthoc("stpeters-cp", 4, 5, "Papacy")["ok"])
-        self.assertFalse(validate_capture_key_posthoc(decoded, "Dijon", "France")["ok"])  # Dijon is not a key
-        self.assertTrue(validate_unrest_posthoc(decoded, "Marseille", "France", clear=True)["ok"])
 
     def test_no_bridge_common_imports_and_canonical_merc_in_domain(self) -> None:
         domain_dir = os.path.join(_SCRIPT_DIR, "his_cli", "domain")
@@ -1182,17 +1133,6 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertEqual(splan["shipsMoved"], 2)
         self.assertEqual(splan["shipKinds"], {"squadron": 1, "corsair": 1})
 
-        # 4. Proactive Watch tip alert when holding #31 Foul Weather with no watch rule
-        hand_fw = [{"id": "c_fw", "name": "Foul Weather", "image": "HIS-031.png", "properties": {"CP": "2"}}]
-        empty_forces = {"sieges": [], "unrestSpaces": []}
-        alerts_no_watch = compute_sitrep_alerts("France", hand_fw, empty_forces, {}, runtime={"watchRules": {}})
-        self.assertTrue(any("Watch tip:" in a and "Foul Weather" in a for a in alerts_no_watch))
-        alerts_with_watch = compute_sitrep_alerts(
-            "France", hand_fw, empty_forces, {},
-            runtime={"watchRules": {"France": {"foul weather": {"actors": ["Hapsburgs"]}}}},
-        )
-        self.assertFalse(any("Watch tip:" in a for a in alerts_with_watch))
-
     def test_religion_domain_augsburg_bible_drm_zwingli_and_burned_debater_vp(self) -> None:
         from his_cli.domain.religion import (
             analyze_refo_space,
@@ -1273,18 +1213,8 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertNotIn("bonusMarkers", audit["breakdown"]["Papacy"]["parts"])
         self.assertNotIn("bonusMarkers", audit["breakdown"]["Protestant"]["parts"])
 
-        # 6. validate_debate_posthoc allows Bullinger in Round 2 of English zone & committed R2 attacker
-        v_bul = validate_debate_posthoc(
-            "English",
-            "Papacy",
-            {"name": "Tetzel", "religion": "Catholic", "committed": True},
-            {"name": "Bullinger", "religion": "Lutheran", "committed": False},
-            round2=True,
-        )
-        self.assertTrue(v_bul["ok"], v_bul["violations"])
-
     def test_loaned_squadrons_algiers_independent_key_and_cross_map_change(self) -> None:
-        from his_cli.domain import compute_spring_targets, plan_build, plan_key_capture, plan_march, validate_build_posthoc
+        from his_cli.domain import compute_spring_targets, plan_build, plan_key_capture, plan_march, validate_build
         from his_cli.domain.data import piece_display_name
 
         # 1. Loaned squadron: infer_piece_owner, piece_display_name, Spring Deployment, and sail
@@ -1370,13 +1300,13 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             ]
         }
         dec_alg, _ = decode_spaces(alg_map, self.map_json)
-        v_alg_cor = validate_build_posthoc(dec_alg["Algiers"], "Ottoman", "corsair", 1, global_props={"BarbaryPirates": "true"})
+        v_alg_cor = validate_build(dec_alg["Algiers"], "Ottoman", "corsair", 1, global_props={"BarbaryPirates": "true"})
         self.assertTrue(v_alg_cor["ok"], v_alg_cor["violations"])
-        v_oran_cor = validate_build_posthoc(dec_alg["Oran"], "Ottoman", "corsair", 1, global_props={"BarbaryPirates": "true"})
+        v_oran_cor = validate_build(dec_alg["Oran"], "Ottoman", "corsair", 1, global_props={"BarbaryPirates": "true"})
         self.assertTrue(v_oran_cor["ok"], v_oran_cor["violations"])
-        v_alg_reg = validate_build_posthoc(dec_alg["Algiers"], "Ottoman", "regular", 1, global_props={"BarbaryPirates": "true"})
+        v_alg_reg = validate_build(dec_alg["Algiers"], "Ottoman", "regular", 1, global_props={"BarbaryPirates": "true"})
         self.assertFalse(v_alg_reg["ok"])
-        v_alg_fr = validate_build_posthoc(
+        v_alg_fr = validate_build(
             dec_alg["Algiers"],
             "Ottoman",
             "regular",
@@ -1636,29 +1566,7 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertEqual(ott_row_2["modifierDelta"], -1)
 
     def test_main3x_override_bug_regressions(self):
-        # 1. Home Card --as discard: allowed cleanly in event/off-turn/barrier/Wartburg context; blocked voluntarily
-        home_card = {"title": "Patron of the Arts", "category": "Home", "cp": 5}
-        v_vol = validate_play_posthoc("France", home_card, "discard", [], runtime={"activePower": "France", "impulse": {}})
-        self.assertFalse(v_vol["ok"])
-        v_evt = validate_play_posthoc(
-            "France",
-            home_card,
-            "discard",
-            [],
-            runtime={"activePower": "England", "impulse": {"power": "England", "card": "Mercenaries Demand Pay", "cardMode": "event"}},
-        )
-        self.assertTrue(v_evt["ok"], v_evt["violations"])
-        self.assertEqual(v_evt["warnings"], [])
-        v_wart = validate_play_posthoc(
-            "Papacy",
-            {"title": "Papal Bull", "category": "Home", "cp": 4},
-            "discard",
-            [],
-            runtime={"activePower": "Papacy", "impulse": {"power": "Papacy", "combatCards": [{"power": "Protestant", "card": "The Wartburg"}]}},
-        )
-        self.assertTrue(v_wart["ok"], v_wart["violations"])
-
-        # 2. Rule 16.1 sailing into enemy-controlled port occupied by enemy naval units (Cagliari)
+        # 1. Rule 16.1 sailing into enemy-controlled port occupied by enemy naval units (Cagliari)
         cag = self.map_json["spaces"]["Cagliari"]
         bc = self.map_json["seaZones"]["Barbary Coast"]
         cag_empty_map = {
@@ -1685,10 +1593,6 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         s_occ = plan_sail(cag_occ_map, self.map_json, "Ottoman", "Barbary Coast", "Cagliari", move_all=True)
         self.assertTrue(s_occ["validation"]["ok"], s_occ["validation"]["violations"])
         self.assertTrue(any("Rule 16.1" in n for n in s_occ["validation"]["notes"]))
-
-        # validate_move_posthoc also permits Rule 16.1 enemy-occupied port attack
-        vm_occ = validate_move_posthoc(cag_occ_map, self.map_json, "Ottoman", ["ott_sq1"], dest_space="Cagliari")
-        self.assertTrue(vm_occ["ok"], vm_occ["violations"])
 
         # Winter return into enemy-occupied port remains blocked
         s_occ_win = plan_sail(cag_occ_map, self.map_json, "Ottoman", "Barbary Coast", "Cagliari", move_all=True, winter=True)
@@ -1770,9 +1674,9 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         }
         dec_moh, _ = decode_spaces(moh_map, self.map_json)
         fw_def = [{"targetPower": "Hapsburgs", "mandatoryRebuild": True, "title": "War in Persia", "friendlyTotal": 2, "requiredFriendly": 5, "deficit": 3, "key": "persia"}]
-        v_norm = validate_build_posthoc(dec_moh["Mohacs"], "Hapsburgs", "regular", 1, foreign_wars=fw_def)
+        v_norm = validate_build(dec_moh["Mohacs"], "Hapsburgs", "regular", 1, foreign_wars=fw_def)
         self.assertFalse(v_norm["ok"])
-        v_ti = validate_build_posthoc(
+        v_ti = validate_build(
             dec_moh["Mohacs"],
             "Hapsburgs",
             "regular",
@@ -1781,7 +1685,7 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
             runtime={"impulse": {"power": "Protestant", "card": "Trace Italienne", "cardMode": "event", "freeBuildKind": "regular", "freeBuildRemaining": 1, "freeBuildCard": "Trace Italienne"}},
         )
         self.assertTrue(v_ti["ok"], v_ti["violations"])
-        v_adj = validate_build_posthoc(
+        v_adj = validate_build(
             dec_moh["Mohacs"],
             "Hapsburgs",
             "regular",

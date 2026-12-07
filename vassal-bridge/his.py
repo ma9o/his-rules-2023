@@ -10,15 +10,15 @@ by modular command handlers under `his_cli/commands/`:
                    meta, screenshot, vp-audit, winter-check, audit-cards
   - Military:      march, transport, sail, deploy, build, intercept, avoid,
                    retreat, battle, assault, piracy, adjust, foreign-war/fw
-  - Actions:       play, draw, retrieve, capture-key, flip, leader, diplo-mark,
+  - Actions:       play, draw, retrieve, flip, leader, diplo-mark,
                    activate-minor, track, sort-stacks/tidy/sort, debate,
                    debater, jesuit, chateau, pregnancy, command, move, spawn,
                    delete, prop, roll, chat, button
-  - GM tools:      deal, deal-turn, transfer-random, purge-diplomacy, deck,
+  - GM tools:      deal, deal-turn, transfer-random, deck,
                    winter-cleanup, new-world [--launch|--riches], turn,
                    turn-advance, undo, save, load
   - Orchestration: session, init, tag, bootstrap, send, diplomacy, poll, parallel,
-                   react, respond, watch, next, flush-gm, memory, strategy, reset
+                   react, respond, next, flush-gm, memory, strategy, reset
 
 Auto-detects caller identity from `HIS_ROLE` or `$TMUX_PANE` + `.his-session.json`,
 enforces fog-of-war & GM-only guardrails, and namespaces log cursors per role.
@@ -67,7 +67,6 @@ POWER_AI_HIDDEN_HELP_COMMANDS = GM_ONLY_COMMANDS | {
     "prop",
     "roll",
     "button",
-    "capture-key",
 }
 
 

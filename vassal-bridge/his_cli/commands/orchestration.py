@@ -37,7 +37,6 @@ from his_cli.infra import (
     PARALLEL_CHECK_OWNER,
     RELIGION_PARALLEL_POWERS,
     SHELL_COMMANDS,
-    append_chronicle_event,
     atomic_write_json,
     auto_checkpoint_save,
     cancel_parallel_state,
@@ -624,36 +623,6 @@ def deliver_briefs(
     return deliver_tmux(brief_deliveries, enter_delay_sec=enter_delay, dry_run=dry_run, session_path=path)
 
 
-def _evaluate_watch_exclusions(runtime: dict, actor: str) -> Dict[str, List[str]]:
-    """
-    Build `excludeCardsBySide` for `/api/reactions/eligible` from private `watchRules`.
-    Never leaks rules or card names to the caller.
-    """
-    watch_rules = runtime.get("watchRules") or {}
-    if not isinstance(watch_rules, dict):
-        return {}
-    actor_norm = normalize_role(actor) or actor
-    out: Dict[str, List[str]] = {}
-    for side, rules in watch_rules.items():
-        if not isinstance(rules, dict):
-            continue
-        muted: List[str] = []
-        for card_key, cfg in rules.items():
-            if not isinstance(cfg, dict):
-                continue
-            if cfg.get("off"):
-                muted.append(str(card_key))
-                continue
-            allowed = cfg.get("actors")
-            if isinstance(allowed, list) and allowed:
-                norm_allowed = {normalize_role(str(a)) or str(a) for a in allowed}
-                if actor_norm not in norm_allowed:
-                    muted.append(str(card_key))
-        if muted:
-            out[side] = muted
-    return out
-
-
 def _parse_harness_spec(spec: str, powers: List[str]) -> Dict[str, str]:
     raw = spec.strip()
     if "=" not in raw:
@@ -775,7 +744,6 @@ def init_session(
                 "phase": "action",
                 "impulsePassers": [],
                 "batonHistory": [],
-                "watchRules": {},
                 "barriers": {},
             },
         )
@@ -838,12 +806,9 @@ def reset_panes(
             if memory_dir:
                 fresh_rt["memoryDir"] = mem_dir
             transition_runtime_phase(fresh_rt, "card_draw")
-            watch = dict(fresh_rt.get("watchRules") or {})
             for r in recipients:
-                watch.pop(r, None)
                 clear_seen_card_ids(r, path)
                 clear_sitrep_snapshot(r, path)
-            fresh_rt["watchRules"] = watch
             save_runtime_atomic(path, fresh_rt)
 
     plan: List[Tuple[str, str, str, str, Optional[str]]] = []
@@ -1112,7 +1077,7 @@ def check_reactions(
 ) -> Tuple[int, str]:
     """
     Direct AI-to-AI baton reaction coordinator with fog-of-war-safe server-side Response/Combat
-    card gating, board-fact filters, `[PASS IMPULSE]` opt-out, and private `watch` filters.
+    card gating, board-fact filters, and `[PASS IMPULSE]` opt-out.
 
     Returns `(exit_code, outcome)` where outcome is one of:
       "all_clear", "waiting", "escalated", "dry_run", "status", "error".
@@ -1345,7 +1310,6 @@ def check_reactions(
             eff_combat_sides.append(from_role)
 
     runtime = load_runtime(path, session)
-    exclude_cards_by_side = _evaluate_watch_exclusions(runtime, from_role)
 
     gate_payload: Dict[str, object] = {
         "trigger": norm_trigger,
@@ -1368,8 +1332,6 @@ def check_reactions(
             gate_payload["hasMercs"] = has_mercs
         if has_haps_reg3 is not None:
             gate_payload["hasHapsburgRegulars3"] = has_haps_reg3
-    if exclude_cards_by_side:
-        gate_payload["excludeCardsBySide"] = exclude_cards_by_side
 
     # Never let `pass-impulse` silence Response holders on high-stakes moves
     # (entering an enemy-occupied space, enemy fort, key, capital, or electorate).
@@ -1453,21 +1415,6 @@ def check_reactions(
             http_request_status("POST", base_url, "/api/chat", payload={"actor": from_role, "message": chat_msg})
         except Exception as e:
             print(f"WARN: Could not post [ACT] VASSAL chat announcement: {e}", file=sys.stderr)
-
-    if human_optimistic and not dry_run:
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": "best_effort_human",
-                "actor": from_role,
-                "human": human_power,
-                "trigger": norm_trigger,
-                "label": clean_label,
-                "assumed": list(human_assumed_reasons),
-            },
-            runtime=runtime,
-        )
 
     ctx_str = (" | " + "; ".join(board_context_bits)) if board_context_bits else ""
     body_desc = clean_announce or prompt_note or clean_label
@@ -1593,20 +1540,6 @@ def check_reactions(
                 sync_wait=eff_wait,
             )
             save_runtime_atomic(path, fresh_rt)
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": "react_open",
-                "actor": from_role,
-                "trigger": norm_trigger,
-                "label": clean_label,
-                "boardTargets": explicit_ai,
-                "secretTargetCount": len(secret_ai),
-                "syncWait": eff_wait,
-            },
-            runtime=runtime,
-        )
 
     # CRITICAL FOG-OF-WAR MASK: never echo secret_ai target names to caller stdout!
     errors = deliver_tmux(
@@ -2193,80 +2126,6 @@ def cmd_reset(args: argparse.Namespace, ctx: CliContext) -> int:
     )
 
 
-def cmd_watch(args: argparse.Namespace, ctx: CliContext) -> int:
-    """Manage private per-power standing Response card watch filters (zero fog-of-war leak)."""
-    path, session = require_session(ctx)
-    power = resolve_sender_role(args.sender, ctx, allow_gm=False)
-    if not power:
-        print("ERROR: Provide --from <MajorPower> (or run inside a power pane with HIS_ROLE).", file=sys.stderr)
-        return 2
-
-    with runtime_lock(path):
-        runtime = load_runtime(path, session)
-        all_watch = dict(runtime.get("watchRules") or {})
-        my_rules = dict(all_watch.get(power) or {})
-
-        if args.clear:
-            if args.card:
-                ck = norm_key(args.card)
-                my_rules.pop(ck, None)
-                print(f"Cleared watch rule for '{args.card}' ({power}).")
-            else:
-                my_rules = {}
-                print(f"Cleared all watch rules for {power}.")
-            if my_rules:
-                all_watch[power] = my_rules
-            else:
-                all_watch.pop(power, None)
-            runtime["watchRules"] = all_watch
-            save_runtime_atomic(path, runtime)
-            return 0
-
-        if args.off_all:
-            my_rules["*"] = {"off": True}
-            all_watch[power] = my_rules
-            runtime["watchRules"] = all_watch
-            save_runtime_atomic(path, runtime)
-            print(f"Muted ALL secret Response card wakeups for {power} (direct board targets still wake you). Use `./his watch --clear` to restore.")
-            return 0
-
-        if args.card:
-            ck = norm_key(args.card)
-            if args.off:
-                my_rules[ck] = {"off": True}
-                msg = f"Muted '{args.card}' wakeups for {power}."
-            elif args.actors:
-                actors = []
-                for tok in split_csv_args(args.actors):
-                    r = normalize_role(tok)
-                    if not r or r == "GM":
-                        print(f"ERROR: Unknown actor power '{tok}'.", file=sys.stderr)
-                        return 2
-                    if r not in actors:
-                        actors.append(r)
-                my_rules[ck] = {"actors": actors}
-                msg = f"Set '{args.card}' watch for {power}: only wake on actions by {', '.join(actors)}."
-            else:
-                print("ERROR: With --card, pass either --off or --actors <Power1,Power2>.", file=sys.stderr)
-                return 2
-            all_watch[power] = my_rules
-            runtime["watchRules"] = all_watch
-            save_runtime_atomic(path, runtime)
-            print(msg)
-            return 0
-
-        if not my_rules:
-            print(f"Watch rules for {power}: (none — all legal Response cards wake you normally)")
-            return 0
-        print(f"Watch rules for {power}:")
-        for ck, cfg in sorted(my_rules.items()):
-            if cfg.get("off"):
-                print(f"  {ck:<24} -> OFF (muted)")
-            elif cfg.get("actors"):
-                print(f"  {ck:<24} -> only wake for actors: {', '.join(cfg['actors'])}")
-    return 0
-
-
 def cmd_react(args: argparse.Namespace, ctx: CliContext) -> int:
     wait_arg: Optional[bool] = None
     if getattr(args, "wait", False):
@@ -2459,20 +2318,6 @@ def cmd_reveal(args: argparse.Namespace, ctx: CliContext) -> int:
                     save_runtime_atomic(path, fresh_rt)
 
     emit_override_audit(ctx, "reveal", override_reason, power=from_role)
-    append_chronicle_event(
-        path,
-        session,
-        {
-            "kind": "card_reveal",
-            "from": from_role,
-            "to": recipient_roles,
-            "cardNumber": info.get("number"),
-            "cardTitle": info.get("title"),
-            "diplomacyOpen": diplo_open,
-            "note": note_s,
-        },
-        runtime=rt,
-    )
     print(f"Verified reveal sent ({from_role} -> {', '.join(recipient_roles)}): {num_s} {info['title']} ({cp_s}, {cat_s})")
     return 0
 
@@ -2621,16 +2466,6 @@ def handle_parallel_check_decision(
             dry_run=False,
             session_path=path,
             quiet_roles={r for r, _, _ in parallel_on_deck_deliveries},
-        )
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": "on_deck",
-                "phase": "action",
-                "anchor": "Ottoman",
-                "powers": [r for r, _, _ in parallel_on_deck_deliveries],
-            },
         )
     if res.get("religionCurrent") == from_role:
         print(
@@ -2983,16 +2818,6 @@ def cmd_respond(args: argparse.Namespace, ctx: CliContext) -> int:
             save_runtime_atomic(path, fresh_rt)
 
     if handled:
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": "barrier_reply",
-                "from": from_role,
-                "owner": target_owner,
-                "reply": reply_text,
-            },
-        )
         if delivery is not None:
             owner_role, payload = delivery
             owner_target = panes.get(owner_role)
@@ -3124,21 +2949,6 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
             save_runtime_atomic(path, runtime)
 
     emit_override_audit(ctx, "next", override_reason, power=from_role, dry_run=bool(args.dry_run))
-    if not args.dry_run:
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": "baton",
-                "from": from_role,
-                "next": baton.get("nextPower"),
-                "phase": phase,
-                "passed": bool(args.passed),
-                "summary": baton.get("summary") or "",
-                "skipped": baton.get("skipped") or [],
-                "phaseEnded": bool(baton.get("phaseEnded")),
-            },
-        )
 
     if not args.dry_run and phase == "action":
         try:
@@ -3354,16 +3164,6 @@ def cmd_next(args: argparse.Namespace, ctx: CliContext) -> int:
             dry_run=False,
             session_path=path,
             quiet_roles={r for r, _, _ in on_deck_deliveries},
-        )
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": "on_deck",
-                "phase": phase,
-                "anchor": next_power,
-                "powers": [r for r, _, _ in on_deck_deliveries],
-            },
         )
 
     recap_note = f", recap: {len(recent)} impulse(s)" if len(recent) > 1 else ""
@@ -3650,23 +3450,6 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
         except Exception:
             pass
 
-    if not args.dry_run:
-        ev_kind = "gm_message" if from_role == "GM" else (
-            "to_gm" if recipient_roles == ["GM"] else "secret_diplo"
-        )
-        append_chronicle_event(
-            path,
-            session,
-            {
-                "kind": ev_kind,
-                "from": from_role,
-                "to": recipient_roles,
-                "message": message,
-            },
-            runtime=runtime,
-        )
-
-
     # Pause active-turn watchdog if an AI explicitly sends [PAUSE] to GM (preserving impulse ledger & other parallel lane)
     if (
         not args.dry_run
@@ -3761,16 +3544,6 @@ def cmd_send(args: argparse.Namespace, ctx: CliContext) -> int:
                         dry_run=False,
                         session_path=path,
                         quiet_roles={r for r, _, _ in gm_on_deck_deliveries},
-                    )
-                    append_chronicle_event(
-                        path,
-                        session,
-                        {
-                            "kind": "on_deck",
-                            "phase": gm_cue_phase,
-                            "anchor": target_p,
-                            "powers": [r for r, _, _ in gm_on_deck_deliveries],
-                        },
                     )
             except Exception:
                 pass
@@ -3938,15 +3711,6 @@ def register_orchestration_subcommands(add_sub: SubparserAdder) -> None:
     p_rev.add_argument("--dry-run", action="store_true", help="Preview without messaging panes")
     p_rev.add_argument("note", nargs="*", help="Optional private note accompanying the verified card reveal")
     p_rev.set_defaults(func=cmd_reveal)
-
-    p_watch = add_sub("watch", help="Set private standing Response card filters (avoid needless reaction wakeups).")
-    p_watch.add_argument("--from", dest="sender", default=None, help="Own power (auto-detected via HIS_ROLE)")
-    p_watch.add_argument("--card", default=None, help="Response card title or number (e.g. 'Foul Weather')")
-    p_watch.add_argument("--actors", action="append", default=[], help="Only wake for this card when these power(s) act")
-    p_watch.add_argument("--off", action="store_true", help="Mute wakeups for --card completely")
-    p_watch.add_argument("--off-all", action="store_true", help="Mute all secret Response card wakeups until cleared")
-    p_watch.add_argument("--clear", action="store_true", help="Clear --card rule (or all watch rules if --card omitted)")
-    p_watch.set_defaults(func=cmd_watch)
 
     p_next = add_sub("next", help="Pass the baton to the next power in Impulse Order (action/spring/dow).")
     p_next.add_argument("--from", dest="sender", default=None, help="Power finishing its turn (auto-detected via HIS_ROLE)")

@@ -38,7 +38,6 @@ from his_cli.infra import (
     BridgeConnectionError,
     _is_barrier_expired,
     any_pane_queue_has_items,
-    append_chronicle_event,
     deliver_tmux,
     diplomacy_remaining_seconds,
     extract_pane_prompt_draft,
@@ -442,16 +441,6 @@ def _fast_handoff_human_turn(
                 on_deck_deliveries,
                 session_path=config_path,
                 quiet_roles={r for r, _, _ in on_deck_deliveries},
-            )
-            append_chronicle_event(
-                config_path,
-                session,
-                {
-                    "kind": "on_deck",
-                    "phase": phase,
-                    "anchor": next_power,
-                    "powers": [r for r, _, _ in on_deck_deliveries],
-                },
             )
     return next_power, skip_note.strip() or None, True
 

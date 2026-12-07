@@ -250,19 +250,6 @@ def cmd_transfer_random(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
-def cmd_purge_diplomacy(args: argparse.Namespace, ctx: CliContext) -> int:
-    actor = resolve_actor(args, ctx)
-    resp = http_post_json(ctx.base_url, "/api/decks/purge-diplomacy", {"deck": args.deck, "actor": actor})
-    if ctx.as_json:
-        print(json.dumps(resp, indent=2))
-    else:
-        print(
-            f"Purged {resp.get('purgedCount', 0)} stray (D) card(s) from {resp.get('deck')} -> Diplomacy Deck "
-            f"(Cards={resp.get('remainingCount')}, Diplomacy Deck={resp.get('diplomacyDeckCount', '?')})"
-        )
-    return 0
-
-
 def cmd_deck(args: argparse.Namespace, ctx: CliContext) -> int:
     actor = resolve_actor(args, ctx)
     if args.deck_action == "shuffle":
@@ -1752,11 +1739,6 @@ def register_gm_subcommands(add_sub: SubparserAdder) -> None:
     p_tr.add_argument("--exclude-mandatory", action="store_true", help="Exclude Mandatory Events from pool")
     p_tr.add_argument("--actor", default=None, help="Actor attribution (auto-detected)")
     p_tr.set_defaults(func=cmd_transfer_random)
-
-    p_pg = add_sub("purge-diplomacy", help="[GM] Purge stray 2-player (D) cards from Cards back to Diplomacy Deck.")
-    p_pg.add_argument("--deck", default="Cards", help="Deck to purge (default: Cards)")
-    p_pg.add_argument("--actor", default=None, help="Actor attribution (default: GM)")
-    p_pg.set_defaults(func=cmd_purge_diplomacy)
 
     p_dk = add_sub("deck", help="Shuffle (`deck shuffle Cards`), bulk-send (`deck send 'Turn 3'`), or [GM] extract (`deck extract 'Clement VII' --command 'Play as Event'`).")
     p_dk.add_argument("deck_action", choices=["shuffle", "send", "extract"], help="shuffle, send, or extract (GM-only)")

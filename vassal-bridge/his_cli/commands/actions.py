@@ -41,15 +41,6 @@ from his_cli.domain import (
     resolve_space_name,
     space_has_jesuit,
     space_is_fortified,
-    validate_activate_minor_posthoc,
-    validate_capture_key_posthoc,
-    validate_debate_posthoc,
-    validate_diplo_mark_posthoc,
-    validate_flip_posthoc,
-    validate_move_posthoc,
-    validate_play_posthoc,
-    validate_track_posthoc,
-    validate_unrest_posthoc,
 )
 from his_cli.infra import (
     MAJOR_POWERS,
@@ -58,6 +49,7 @@ from his_cli.infra import (
     http_get_json,
     http_post_json,
     http_request_status,
+    is_power_active,
     norm_key,
     normalize_power,
     normalize_role,
@@ -305,13 +297,10 @@ def execute_play_card(
             {"pieceId": pc["id"], "command": give_cmd, "actor": side, "viewer": ctx.viewer},
         )
         emit_override_audit(ctx, "play --give", override_reason, power=side, dry_run=bool(dry_run))
-        rt = load_runtime_optional(ctx)
-        val = validate_play_posthoc(side, info, "give", pieces, runtime=rt)
         if ctx.as_json:
-            print(json.dumps({**resp, "validation": val}, indent=2))
+            print(json.dumps(resp, indent=2))
         else:
             print(f"{side} gave #{info['number']} {info['title']} -> {target_p} via '{give_cmd}'")
-            print_validation_lines(val)
         return 0, {"side": side, "mode": "give", "info": info, "piece": pc, "target": target_p, "response": resp}
 
     eff_mode = (mode or "").strip().lower()
@@ -319,10 +308,13 @@ def execute_play_card(
         print("ERROR: Specify --as <cp|event|mandatory|combat|response|discard> or --give <Power>.", file=sys.stderr)
         return 2, None
 
+    cat_raw = str(info.get("category") or "")
+    cat_key = norm_key(cat_raw)
+
     if eff_mode == "discard":
         disc_cmd = next((c for c in cmds if "discard" in c.lower()), None)
         is_home_card = (
-            norm_key(info.get("category") or "") == "home"
+            cat_key == "home"
             or str((pc.get("properties") or {}).get("Home") or "") == "1"
         )
         ruler_zone = HOME_CARD_RULER_ZONES.get(side) if is_home_card else None
@@ -332,15 +324,44 @@ def execute_play_card(
             dest_lbl = f"Discard Pile via '{disc_cmd}'"
         else:
             dest_lbl = "Discard Pile"
-        pre_val = validate_play_posthoc(side, info, eff_mode, pieces, runtime=rt_pre)
+        disc_violations: List[str] = []
+        disc_warnings: List[str] = []
+        if is_home_card:
+            imp_d = get_impulse_ledger(rt_pre, side) if rt_pre is not None else {}
+            active_p = (rt_pre or {}).get("activePower")
+            has_barrier = any(
+                side in (b.get("waiting") or []) or side in (b.get("targets") or []) or side in (b.get("pending") or [])
+                for b in ((rt_pre or {}).get("barriers") or {}).values()
+                if isinstance(b, dict)
+            )
+            has_wartburg = any(
+                "wartburg" in norm_key(c.get("card") or "")
+                for c in (imp_d.get("combatCards") or [])
+                if isinstance(c, dict)
+            )
+            is_event_ctx = (
+                bool(active_p and not is_power_active(rt_pre, side))
+                or has_barrier
+                or has_wartburg
+                or (imp_d.get("cardMode") in ("event", "mandatory"))
+            )
+            if not is_event_ctx:
+                disc_violations.append(
+                    f"Rule 11: Home card '{info['title']}' cannot be voluntarily discarded in Action Phase (use only when forced/permitted by an event or rule)."
+                )
+        elif cat_key == "mandatory":
+            disc_warnings.append(
+                f"Mandatory Event '{info['title']}' discarded — valid only if forced/random discard or post-turn excess."
+            )
+        disc_val = make_validation(disc_violations, disc_warnings)
         if dry_run:
             print(f"[DRY-RUN] {side}: discard #{info['number']} {info['title']} -> {dest_lbl} ({pc['id']})")
-            print_validation_lines(pre_val)
-            return 0, {"side": side, "mode": "discard", "info": info, "piece": pc, "dest": dest_lbl, "validation": pre_val, "dryRun": True}
+            print_validation_lines(disc_val)
+            return 0, {"side": side, "mode": "discard", "info": info, "piece": pc, "dest": dest_lbl, "dryRun": True, "validation": disc_val}
         if not eff_force and not is_gm_caller(ctx):
-            emit_rule_warnings(pre_val["warnings"])
-            if pre_val["violations"]:
-                return print_blockers_and_fail(pre_val["violations"], pre_val["warnings"]), None
+            emit_rule_warnings(disc_warnings)
+            if disc_violations:
+                return print_blockers_and_fail(disc_violations, disc_warnings), None
         if is_home_card and ruler_zone:
             # Rule 6.1: Home Cards never enter the Discard Pile — place face up on the power's Power Card.
             resp = http_post_json(
@@ -366,13 +387,12 @@ def execute_play_card(
                 {"pieceId": pc["id"], "deck": "Discard Pile", "actor": side, "viewer": ctx.viewer},
             )
         emit_override_audit(ctx, "play --as discard", override_reason, power=side, dry_run=bool(dry_run))
-        val = pre_val
         if ctx.as_json:
-            print(json.dumps({**resp, "dest": dest_lbl, "validation": val}, indent=2))
+            print(json.dumps({**resp, "dest": dest_lbl, "validation": disc_val}, indent=2))
         else:
             print(f"{side} discarded #{info['number']} {info['title']} ({info['cp']} CP -> {dest_lbl})")
-            print_validation_lines(val)
-        return 0, {"side": side, "mode": "discard", "info": info, "piece": pc, "dest": dest_lbl, "response": resp}
+            print_validation_lines(disc_val)
+        return 0, {"side": side, "mode": "discard", "info": info, "piece": pc, "dest": dest_lbl, "response": resp, "validation": disc_val}
 
     def find_cmd(needles: Tuple[str, ...]) -> Optional[str]:
         for nd in needles:
@@ -435,7 +455,6 @@ def execute_play_card(
         print(f"[DRY-RUN] {side}: '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP{dow_s}, id={pc['id']})")
         return 0, {"side": side, "mode": eff_mode, "info": info, "piece": pc, "chosenCmd": chosen_cmd, "dryRun": True}
 
-    pre_val = validate_play_posthoc(side, info, eff_mode, pieces, runtime=rt_pre)
     if not dry_run and not is_gm_caller(ctx) and not eff_force:
         if eff_mode in ("cp", "event", "mandatory"):
             cur_phase = str((rt_pre or {}).get("phase") or "action").strip().lower()
@@ -451,10 +470,18 @@ def execute_play_card(
                 imp_pre = get_impulse_ledger(rt_pre, side)
                 if imp_pre.get("power") == side and imp_pre.get("card"):
                     emit_rule_warnings([f"Rule 11 check: {side} already played '{imp_pre['card']}' this impulse."])
-        emit_rule_warnings(pre_val["warnings"])
-        # Hard-block only strict card-type impossibilities (Combat card as Event, Mandatory as pure CP)
-        hard_v = [v for v in pre_val["violations"] if ("Combat card" in v or "purely for CP" in v)]
-        soft_v = [v for v in pre_val["violations"] if v not in hard_v]
+        hard_v: List[str] = []
+        soft_v: List[str] = []
+        if eff_mode == "cp" and cat_key == "mandatory":
+            hard_v.append(f"Rule 11: Mandatory Event '{info['title']}' cannot be played purely for CP (use `--as mandatory`).")
+        elif eff_mode == "event" and cat_key == "combat":
+            hard_v.append(f"Rule 11: Combat card '{info['title']}' may NEVER be played as an Event.")
+        elif eff_mode == "mandatory" and cat_key and cat_key != "mandatory":
+            soft_v.append(f"Rule 11: Card '{info['title']}' has category '{cat_raw}', not Mandatory.")
+        elif eff_mode == "combat" and cat_key and cat_key not in ("combat", "home"):
+            soft_v.append(f"Rule 11: Card '{info['title']}' ({cat_raw}) cannot be played via `--as combat`.")
+        elif eff_mode == "response" and cat_key and cat_key not in ("response", "home"):
+            soft_v.append(f"Rule 11: Card '{info['title']}' ({cat_raw}) cannot be played via `--as response`.")
         emit_rule_warnings(soft_v)
         if hard_v:
             return print_blockers_and_fail(hard_v), None
@@ -605,8 +632,6 @@ def execute_play_card(
             lambda rt: record_combat_card(rt, side, info["title"]),
         )
 
-    rt = load_runtime_optional(ctx)
-    val = validate_play_posthoc(side, info, eff_mode, pieces, runtime=rt)
     res_obj = {
         "side": side,
         "mode": eff_mode,
@@ -620,11 +645,10 @@ def execute_play_card(
         "lutherNote": luther_note,
         "maritalNote": marital_note,
         "foreignWarStaged": foreign_war_staged,
-        "validation": val,
     }
 
     if ctx.as_json:
-        print(json.dumps({**resp, "seededCp": event_seeded_cp, "dowTarget": dow_target, "lutherNote": luther_note, "maritalNote": marital_note, "foreignWarStaged": foreign_war_staged, "validation": val}, indent=2))
+        print(json.dumps({**resp, "seededCp": event_seeded_cp, "dowTarget": dow_target, "lutherNote": luther_note, "maritalNote": marital_note, "foreignWarStaged": foreign_war_staged}, indent=2))
         return 0, res_obj
     print(f"{side} executed '{chosen_cmd}' on #{info['number']} {info['title']} ({info['cp']} CP, logSeq=#{resp.get('logSeq', '?')})")
     if eff_mode in ("cp", "mandatory") and info["cp"] is not None:
@@ -677,7 +701,6 @@ def execute_play_card(
         print(f"  Event unlocked: {refo_attempts} free Reformation/CR attempt(s){who_s}{z_s}{b_s}{dm_s}")
     for ln in resp.get("newLogLines") or []:
         print(f"  {ln}")
-    print_validation_lines(val)
     return 0, res_obj
 
 
@@ -811,65 +834,6 @@ def cmd_retrieve(args: argparse.Namespace, ctx: CliContext) -> int:
 
 # ==================== Keys, Flips, Diplomacy, Minors, Tracks ====================
 
-def cmd_capture_key(args: argparse.Namespace, ctx: CliContext) -> int:
-    actor = resolve_actor(args, ctx)
-    target_p = normalize_power(args.by) if args.by else (actor if actor in MAJOR_POWERS else None)
-    if not target_p:
-        print("ERROR: Specify --by <Power>.", file=sys.stderr)
-        return 2
-
-    force, _free, override_reason = resolve_override(args, ctx)
-    map_json = load_map_json()
-    state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
-    live_map = (state.get("maps") or {}).get("Map") or {}
-    pc_map = (state.get("maps") or {}).get("Power Cards") or {}
-    diplo = DiplomacyState.from_map(live_map)
-    enforce_power_ownership(
-        ctx, target_p, what="capture-key", diplo=diplo, allow_allied_minor=True,
-        force=force, explicit_actor=getattr(args, "actor", None),
-    )
-
-    decoded, _ = decode_spaces(live_map, map_json)
-    plan = plan_key_capture(live_map, pc_map, map_json, args.space, target_p, actor=actor)
-    if plan.get("alreadyControlled"):
-        print(f"{plan['space']} is already controlled by {target_p}.")
-        return 0
-
-    val = validate_capture_key_posthoc(decoded, plan["space"], target_p)
-    if args.dry_run:
-        if ctx.as_json:
-            print(json.dumps({**plan, "validation": val}, indent=2))
-            return 0
-        print(f"[DRY-RUN] Capture Key {plan['space']}: {plan['oldController']} -> {plan['newController']}")
-        for n in plan.get("notes") or []:
-            print(f"  - {n}")
-        print_validation_lines(val)
-        return 0
-
-    if not is_gm_caller(ctx) and not force:
-        rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-        check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture-key", force=force)
-        advisories: List[str] = list(val.get("violations") or [])
-        sp_obj = decoded[plan["space"]]
-        allies = diplo.allies_of(target_p)
-        if any(u["owner"] not in allies for u in sp_obj["landUnits"]):
-            advisories.append(f"Rule 15/12 check: capturing Key {plan['space']} while enemy land units are present.")
-        if not any(u["owner"] in allies for u in sp_obj["landUnits"]):
-            advisories.append(f"Rule 15/12 check: capturing Key {plan['space']} without friendly land units occupying the space.")
-        emit_rule_warnings(advisories)
-
-    resp = post_batch(ctx, plan["actions"], actor=actor)
-    emit_override_audit(ctx, "capture-key", override_reason, power=actor)
-    if ctx.as_json:
-        print(json.dumps({"plan": plan, "response": resp, "validation": val}, indent=2))
-        return 0
-    print(f"Captured Key {plan['space']}: {plan['oldController']} -> {plan['newController']} (logSeq=#{resp.get('logSeq', '?')})")
-    for n in plan.get("notes") or []:
-        print(f"  - {n}")
-    print_validation_lines(val)
-    return 0
-
-
 def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
     force, is_free, override_reason = resolve_override(args, ctx)
     map_json = load_map_json()
@@ -977,7 +941,10 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             preview_bits.append(f"add marker '{want_add_marker}'")
         if want_rem_markers:
             preview_bits.append(f"remove marker(s) {[m['label'] for m in want_rem_markers]}")
-        print(f"[DRY-RUN] Flip {sp_name}: {'; '.join(preview_bits)}")
+        if ctx.as_json:
+            print(json.dumps({"dryRun": True, "space": sp_name, "preview": preview_bits}, indent=2))
+        else:
+            print(f"[DRY-RUN] Flip {sp_name}: {'; '.join(preview_bits)}")
         return 0
 
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
@@ -997,37 +964,26 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
                 raw_ctrl_cp = 1
     ctrl_cp_cost = 0 if is_free else raw_ctrl_cp
 
-    key_val: Optional[dict] = None
     if is_key_ctrl_transfer and want_ctrl_val is not None:
         enforce_power_ownership(
             ctx, want_ctrl_val, what="flip --controller (key)", diplo=diplo, allow_allied_minor=True,
             force=force, explicit_actor=getattr(args, "actor", None),
         )
-        key_val = validate_capture_key_posthoc(decoded, sp_name, want_ctrl_val)
 
-    base_val: Optional[dict] = None
     if not is_gm_caller(ctx) and not force:
         advisories: List[str] = []
-        base_val = validate_flip_posthoc(
-            sp,
-            want_rel=want_rel_val,
-            want_ctrl=(None if is_key_ctrl_transfer else want_ctrl_val),
-            want_unrest=want_unrest_val,
-            sl_active=sl_active,
-        )
-        advisories.extend(base_val.get("violations") or [])
+        if want_rel_val and not sp["christian"]:
+            advisories.append(f"Rule 18: {sp['name']} is not a Christian space and cannot hold Catholic/Protestant influence.")
+        if want_ctrl_val == "Protestant" and not is_key_ctrl_transfer and not sl_active:
+            advisories.append(f"Rule 21.6: Protestant cannot gain political control of {sp['name']} prior to Schmalkaldic League.")
 
         if want_unrest_val is False and sp["unrest"]:
             check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="clear unrest", force=force)
-            un_pre = validate_unrest_posthoc(decoded, sp_name, actor, clear=True, cp_cost=(0 if is_free else 1), runtime=rt_pre)
-            advisories.extend(un_pre.get("violations") or [])
             check_cp_precondition(ctx, rt_pre, actor, 1, free=is_free, force=force)
 
         if want_ctrl_val is not None and sp["controller"] != want_ctrl_val:
             if is_key_ctrl_transfer:
                 check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="capture key", force=force)
-                if key_val and key_val.get("violations"):
-                    advisories.extend(key_val["violations"])
             else:
                 enforce_power_ownership(
                     ctx, want_ctrl_val, what="flip --controller", diplo=diplo, allow_allied_minor=True,
@@ -1042,7 +998,6 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
         emit_rule_warnings(advisories)
 
     actions_done: List[str] = []
-    unrest_val: Optional[dict] = None
     cp_summary = ""
     rel_or_unrest_mutated = False
 
@@ -1085,19 +1040,8 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             )
             rel_or_unrest_mutated = True
             actions_done.append(f"unrest -> {'ON' if want_unrest_val else 'OFF'} via '{cmd_name}'")
-            if not want_unrest_val:
-                unrest_cp = 0 if is_free else 1
-                if not is_free:
-                    _, _, cp_summary = debit_impulse_cp(ctx, actor, 1)
-                rt = load_runtime_optional(ctx)
-                unrest_val = validate_unrest_posthoc(
-                    decoded,
-                    sp_name,
-                    actor,
-                    clear=True,
-                    cp_cost=unrest_cp,
-                    runtime=rt,
-                )
+            if not want_unrest_val and not is_free:
+                _, _, cp_summary = debit_impulse_cp(ctx, actor, 1)
 
     if want_ctrl_val is not None:
         if sp["controller"] == want_ctrl_val:
@@ -1157,30 +1101,10 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
 
     flip_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=(raw_unrest_cp + raw_ctrl_cp))
     emit_override_audit(ctx, "flip", flip_audit, power=actor)
-    val = base_val if base_val is not None else validate_flip_posthoc(
-        sp,
-        want_rel=want_rel_val,
-        want_ctrl=(None if is_key_ctrl_transfer else want_ctrl_val),
-        want_unrest=want_unrest_val,
-        sl_active=sl_active,
-    )
-    if key_val is not None:
-        val = make_validation(
-            list(val.get("violations") or []) + list(key_val.get("violations") or []),
-            list(val.get("warnings") or []) + list(key_val.get("warnings") or []),
-            list(val.get("notes") or []) + list(key_val.get("notes") or []),
-        )
-    if unrest_val is not None:
-        val = make_validation(
-            list(val.get("violations") or []) + list(unrest_val.get("violations") or []),
-            list(val.get("warnings") or []) + list(unrest_val.get("warnings") or []),
-            list(val.get("notes") or []) + list(unrest_val.get("notes") or []),
-        )
     if ctx.as_json:
-        print(json.dumps({"space": sp_name, "actions": actions_done, "validation": val}, indent=2))
+        print(json.dumps({"space": sp_name, "actions": actions_done}, indent=2))
         return 0
     print(f"Updated {sp_name}: " + "; ".join(actions_done) + cp_summary)
-    print_validation_lines(val)
     return 0
 
 
@@ -1225,7 +1149,28 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
         actions.append({"op": "spawn", "slot": "Allied", "map": "Map", "region": region, "actor": actor})
 
     dow_info = lookup_dow_cost(a, b) if mode == "war" else None
-    val = validate_diplo_mark_posthoc(live_map, a, b, mode, sl_active=sl_active)
+    diplo_cur = DiplomacyState.from_map(live_map or {})
+    pair = {a, b}
+    dm_violations: List[str] = []
+    if mode == "ally":
+        if pair == {"Papacy", "Ottoman"}:
+            dm_violations.append("Rule 9.2: Papacy and Ottoman may NEVER become allies.")
+        if diplo_cur.are_at_war(a, b):
+            dm_violations.append(f"Rule 9.2: {a} and {b} are currently At War — must clear war/make peace before forming an alliance.")
+    elif mode == "war":
+        if not sl_active and "Protestant" in pair and not ("Hapsburgs" in pair or "Papacy" in pair):
+            dm_violations.append(f"Rule 9.6 / 21.6: Cannot declare war involving Protestant before Schmalkaldic League ({a} vs {b}).")
+        if diplo_cur.are_allied(a, b):
+            dm_violations.append(f"Rule 9.6: {a} and {b} are currently Allied — cannot declare war on a current ally.")
+        for mp in (a, b):
+            if mp in MINOR_POWERS:
+                maj = diplo_cur.major_controller(mp)
+                if maj != mp:
+                    dm_violations.append(f"Rule 9.6: {mp} is allied to {maj} — DOW must target {maj} instead.")
+    elif mode == "clear":
+        if sl_active and "Protestant" in pair and ("Hapsburgs" in pair or "Papacy" in pair):
+            dm_violations.append("Rule 9.1 / 9.3: Protestant may never end wars with Hapsburgs or Papacy triggered by Schmalkaldic League.")
+    val = make_validation(dm_violations)
 
     if args.dry_run:
         out = {"pair": [a, b], "region": region, "zone": zone, "mode": mode, "actions": actions, "dow": dow_info, "validation": val}
@@ -1250,7 +1195,7 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
             what=f"diplo-mark --{mode}",
             force=force,
         )
-        emit_rule_warnings(val.get("violations") or [])
+        emit_rule_warnings(dm_violations)
 
     if actions:
         res = post_batch(ctx, actions, actor=actor)
@@ -1268,7 +1213,6 @@ def cmd_diplo_mark(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"  Rule 9.6 DOW cost ({a} -> {b}): {dow_info['cost']}")
         for w in dow_info["warnings"]:
             print(f"  WARN: {w}")
-    print_validation_lines(val)
     return 0
 
 
@@ -1304,6 +1248,18 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards"})
     live_map = state["maps"]["Map"]
     pc_map = state["maps"]["Power Cards"]
+
+    am_violations: List[str] = []
+    if not args.deactivate:
+        diplo_am = DiplomacyState.from_map(live_map or {})
+        prev_ctrl = diplo_am.major_controller(minor)
+        direct_war = any({by_power, minor} == set(wp) for wp in diplo_am._war_pairs)
+        if (prev_ctrl == minor or prev_ctrl == by_power) and direct_war:
+            am_violations.append(f"Rule 9.2 / 22.2: {by_power} cannot activate {minor} while directly At War with {minor}.")
+    val = make_validation(am_violations)
+    if not args.dry_run and not force and not is_gm_caller(ctx) and am_violations:
+        return print_blockers_and_fail(am_violations)
+
     decoded, _ = decode_spaces(live_map, map_json)
     key_spaces, non_key_spaces = minor_power_spaces(minor, map_json)
 
@@ -1381,8 +1337,6 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
                 actions.append({"op": "command", "pieceId": sp["hexMarkerId"], "command": "Independent", "actor": actor})
                 notes.append(f"Returned {nsp} -> {minor} (Independent hex)")
 
-    val = validate_activate_minor_posthoc(live_map, map_json, minor, by_power, deactivate=bool(args.deactivate))
-
     if args.dry_run:
         if ctx.as_json:
             print(json.dumps({"minor": minor, "by": by_power, "prevAllies": prev_allies, "deactivate": bool(args.deactivate), "notes": notes, "actions": actions, "validation": val}, indent=2))
@@ -1395,9 +1349,6 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
             print_validation_lines(val)
         return 0
 
-    if not force and not is_gm_caller(ctx) and val.get("violations"):
-        return print_blockers_and_fail(val["violations"], val.get("warnings"))
-
     if actions:
         post_batch(ctx, actions, actor=actor)
     emit_override_audit(ctx, "activate-minor", override_reason, power=actor)
@@ -1409,7 +1360,6 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
     print(f"{verb} {minor} for {by_power}{prev_s} ({len(actions)} op(s)):")
     for n in notes:
         print(f"  - {n}")
-    print_validation_lines(val)
     if not args.quiet:
         post_act_silent(ctx.base_url, actor, f"{verb} {minor} as {by_power} ally ({', '.join(key_spaces + non_key_spaces)}).")
     return 0
@@ -1635,13 +1585,20 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
     if vp_gain > 0:
         rollover_banner = f"*** ST. PETER'S ROLLOVER (Rule 18.7): +{cp_spent_delta} CP rolled over +{vp_gain} StPetersVP ({cur_vp} -> {new_vp}/5 VP; StPetersCP {cur_val} -> {new_val})! ***"
 
-    pre_val = validate_track_posthoc(key, cur_val, new_val, eff_power, global_props=gp, cp_cost=charge_cp, runtime=rt_pre)
-    if deb_blockers:
-        pre_val = make_validation(
-            violations=list(pre_val.get("violations") or []) + deb_blockers,
-            warnings=list(pre_val.get("warnings") or []),
-            notes=list(pre_val.get("notes") or []),
-        )
+    track_violations: List[str] = list(deb_blockers)
+    if new_val < 0:
+        track_violations.append(f"Track '{key}' cannot be negative ({new_val}).")
+    if key.endswith("-bible") and new_val > cur_val:
+        lang_prefix = key.split("-", 1)[0].capitalize()
+        nt_prop = f"{lang_prefix}NTCP"
+        if nt_prop in gp and int(gp.get(nt_prop) or 0) < 6:
+            track_violations.append(
+                f"Rule 18.1: Cannot advance {lang_prefix} Full Bible until {lang_prefix} New Testament is complete "
+                f"({nt_prop}={gp.get(nt_prop)}/6)."
+            )
+    if key in ("piracy", "piracy-vp") and int(gp.get("PiracyVP") or 0) > 10:
+        track_violations.append("Rule 16.4: Piracy VP cannot exceed 10.")
+    pre_val = make_validation(track_violations)
 
     if args.dry_run:
         if ctx.as_json:
@@ -1669,26 +1626,20 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
         return 0
 
     if not is_gm_caller(ctx) and not force:
-        pre_blockers: List[str] = list(deb_blockers)
         if spec.get("cpTrack"):
             check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what=f"advance track '{key}'", force=force)
-        for v in pre_val.get("violations") or []:
-            if v not in pre_blockers:
-                pre_blockers.append(v)
         check_cp_precondition(ctx, rt_pre, eff_power, charge_cp, free=is_free, force=force)
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, pre_val.get("warnings"))
+        if track_violations:
+            return print_blockers_and_fail(track_violations)
     elif deb_blockers and not force:
         return print_blockers_and_fail(deb_blockers)
 
     res = post_batch(ctx, actions, actor=actor) if actions else {"ok": True, "noop": True}
     track_audit = filter_noop_free_audit(args, override_reason, cp_would_charge=raw_charge_cp)
     emit_override_audit(ctx, f"track {key}", track_audit, power=eff_power)
-    rt_for_val: Optional[dict] = None
-    cp_warn: Optional[str] = None
     cp_summary = ""
 
-    def _upd_track_rt(rt: dict) -> Tuple[dict, Optional[str], dict]:
+    def _upd_track_rt(rt: dict) -> Tuple[dict, Optional[str]]:
         w: Optional[str] = None
         if charge_cp > 0:
             imp, w = record_impulse_cp(rt, eff_power, charge_cp)
@@ -1705,23 +1656,13 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
             if bible_completed:
                 imp["refoDieMod"] = max(int(imp.get("refoDieMod") or 0), 1)
         save_impulse_ledger(rt, eff_power, imp)
-        return imp, w, dict(rt)
+        return imp, w
 
     if charge_cp > 0 or committed_deb is not None or nt_completed or bible_completed:
         upd = update_impulse_runtime(ctx.session_path, ctx.session, _upd_track_rt)
         if upd:
-            imp, cp_warn, rt_for_val = upd
+            imp, _ = upd
             cp_summary = format_cp_summary(imp)
-    else:
-        rt_for_val = load_runtime_optional(ctx, ignore_errors=True)
-
-    val = validate_track_posthoc(key, cur_val, new_val, eff_power, global_props=gp, cp_cost=charge_cp, runtime=rt_for_val)
-    if cp_warn and cp_warn not in (val.get("violations") or []):
-        val = make_validation(
-            violations=list(val.get("violations") or []) + [cp_warn],
-            warnings=list(val.get("warnings") or []),
-            notes=list(val.get("notes") or []),
-        )
 
     if ctx.as_json:
         print(json.dumps({
@@ -1735,7 +1676,7 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
             "rollover": {"vpGain": vp_gain, "curVP": cur_vp, "newVP": new_vp} if key == "stpeters-cp" else None,
             "actions": actions,
             "result": res,
-            "validation": val,
+            "validation": pre_val,
         }, indent=2))
         return 0
 
@@ -1745,7 +1686,6 @@ def cmd_track(args: argparse.Namespace, ctx: CliContext) -> int:
         print(f"  {rollover_banner}")
     if completion_banner:
         print(f"  {completion_banner}")
-    print_validation_lines(val)
     return 0
 
 
@@ -1888,53 +1828,11 @@ def cmd_move(args: argparse.Namespace, ctx: CliContext) -> int:
                 "(use `./his play --give` or `./his transfer-random`)."
             )
     payload: Dict[str, Any] = {"pieceIds": piece_ids, "actor": actor, "viewer": ctx.viewer, **dest_payload}
-
-    # Snapshot board before moving so we can emit post-hoc rule validation on Map moves
-    pre_state: Optional[dict] = None
-    dest_space: Optional[str] = None
-    dest_sea: Optional[str] = None
-    map_json: Optional[dict] = None
-    if not args.deck and dest_payload.get("map") == "Map" and actor in POWERS:
-        try:
-            map_json = load_map_json()
-            sp_idx, sea_idx = get_space_lookup()
-            dest_space, dest_sea = resolve_space_name(dest_payload.get("region") or dest_payload.get("zone") or dest_raw, sp_idx, sea_idx)
-            if dest_space or dest_sea:
-                pre_state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map"})
-        except Exception:
-            pre_state = None
-
     resp = http_post_json(ctx.base_url, "/api/pieces/move", payload)
-
-    val: Optional[dict] = None
-    if pre_state and map_json and (dest_space or dest_sea):
-        try:
-            pre_map = (pre_state.get("maps") or {}).get("Map") or {}
-            gp = pre_state.get("globalProperties") or {}
-            sl_active = is_schmalkaldic_active(gp) if "SLeague" in gp else True
-            rt = load_runtime_optional(ctx)
-            val = validate_move_posthoc(
-                pre_map,
-                map_json,
-                actor,
-                piece_ids,
-                dest_space=dest_space,
-                dest_sea=dest_sea,
-                sl_active=sl_active,
-                runtime=rt,
-            )
-        except Exception:
-            val = None
-
     if ctx.as_json:
-        out_json = dict(resp)
-        if val is not None:
-            out_json["validation"] = val
-        print(json.dumps(out_json, indent=2))
+        print(json.dumps(resp, indent=2))
     else:
         print(f"Moved {len(piece_ids)} piece(s) -> {dest_raw} (logSeq=#{resp.get('logSeq', '?')})")
-        if val is not None:
-            print_validation_lines(val)
     return 0
 
 
@@ -2300,16 +2198,6 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                 imp, _ = upd_res
                 cp_summary = format_cp_summary(imp)
 
-        post_rt = load_runtime_optional(ctx)
-        val = validate_debate_posthoc(
-            lang_zone,
-            att_side,
-            attacker,
-            defender,
-            cp_cost=eff_cp,
-            runtime=post_rt,
-            round2=is_round2,
-        )
         if ctx.as_json:
             print(json.dumps({
                 "stage": "draw",
@@ -2323,7 +2211,6 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                 "notes": notes,
                 "reactionEligible": (sub_check or {}).get("eligibleSides"),
                 "cpCost": eff_cp,
-                "validation": val,
             }, indent=2))
             return 0
         tag = "[DRAW]" if args.draw else "[DRY-RUN]"
@@ -2343,7 +2230,6 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
                 print("  Window:   [ALL CLEAR] No Protestant German-debate substitution card eligible — proceed to `--resolve`!")
         r2_s = " --round2" if is_round2 else ""
         print(f"  Next:     `./his debate --zone {lang_zone} --target {args.target}{r2_s} --resolve`")
-        print_validation_lines(val)
         return 0
 
     lbl = f"{lang_zone} Debate: {attacker['name']} ({att_dice}d6) vs {defender['name']} ({def_dice}d6)"
@@ -2462,16 +2348,6 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         cp_summary = format_cp_summary(imp)
 
     campeggio_check = bool(campeggio_active and winner is not None and winner != "Papacy")
-    post_rt = load_runtime_optional(ctx)
-    val = validate_debate_posthoc(
-        lang_zone,
-        att_side,
-        attacker,
-        defender,
-        cp_cost=eff_cp,
-        runtime=post_rt,
-        round2=is_round2,
-    )
 
     if ctx.as_json:
         print(json.dumps({
@@ -2496,7 +2372,6 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
             "campeggioIgnored": campeggio_ignored,
             "cpCost": eff_cp,
             "notes": notes,
-            "validation": val,
         }, indent=2))
         return 0
 
@@ -2520,7 +2395,6 @@ def cmd_debate(args: argparse.Namespace, ctx: CliContext) -> int:
         app_s = " [APPLIED in VASSAL]" if fate_applied else (" (--no-apply skipped burn/disgrace)" if fatal else "")
         ref_s = f" | Removed {reformer_removed} Reformer from Map (Rule 18.5 Step 8)" if reformer_removed else ""
         print(f"  Result:    {winner} WINS by {margin} -> flip {flips} space(s) in {lang_zone} zone! {loser_deb['name']} {fate}{app_s}{ref_s}")
-    print_validation_lines(val)
     return 0
 
 
@@ -2939,7 +2813,7 @@ def cmd_chateau(args: argparse.Namespace, ctx: CliContext) -> int:
     total_mod = plan["totalMod"] + extra_mod
 
     roll_res: Optional[dict] = None
-    want_roll = bool(args.roll or args.apply)
+    want_roll = bool(args.roll)
     do_apply = want_roll and not bool(getattr(args, "no_apply", False))
     if want_roll:
         if not is_gm_caller(ctx) and not force:
@@ -3036,7 +2910,7 @@ def cmd_pregnancy(args: argparse.Namespace, ctx: CliContext) -> int:
     cmds_by_id = fetch_commands_by_id(ctx.base_url, "Power Cards", ctx.viewer)
 
     plan = compute_pregnancy_plan(state, wife_override=args.wife, commands_by_id=cmds_by_id)
-    want_roll = bool(args.roll or args.apply)
+    want_roll = bool(args.roll)
     do_apply = want_roll and not bool(getattr(args, "no_apply", False))
     roll_res: Optional[dict] = None
     if want_roll:
@@ -3129,18 +3003,6 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
         force_help="Override ownership / destination guardrails",
     )
     p_ldr.set_defaults(func=cmd_leader)
-
-    p_ck = add_sub("capture-key", help="Transfer a Key space cleanly (alias of `./his flip <Key> --controller <Power>`).")
-    p_ck.add_argument("space", help="Key space name (accent-insensitive)")
-    p_ck.add_argument("--by", required=True, help="Capturing power (e.g. France, Hapsburgs, Ottoman, England, Papacy, Protestant)")
-    add_override_flags(
-        p_ck,
-        with_dry_run=True,
-        actor_help="Actor attribution / override (auto-detected via HIS_ROLE)",
-        force_help="Override occupancy / phase / ownership guardrails (e.g. events or peace treaties)",
-        dry_run_help="Preview Key swap without mutating",
-    )
-    p_ck.set_defaults(func=cmd_capture_key)
 
     p_flip = add_sub("flip", help="Flip space religion (auto-deploying Electorate regulars), control (Key/non-Key), unrest, or space markers.")
     p_flip.add_argument("space", help="Space name (accent-insensitive)")
@@ -3273,7 +3135,6 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_dbt.add_argument("--prot-mod", type=int, default=0, help="Manual modifier to Protestant dice")
     p_dbt.add_argument("--draw", action="store_true", help="Stage 1: randomly draw & lock debaters, check Here I Stand eligibility without rolling")
     p_dbt.add_argument("--resolve", action="store_true", help="Stage 2: roll dice, auto-roll Campeggio, commit debaters, and burn/disgrace if fatal (default when --draw omitted)")
-    p_dbt.add_argument("--apply", action="store_true", help="(Default on --resolve; retained for compatibility)")
     p_dbt.add_argument("--no-apply", action="store_true", help="Skip auto burn/disgrace on fatal margin")
     p_dbt.add_argument("--round2", action="store_true", help="Round 2 tiebreaker debate (skip 3 CP charge)")
     add_override_flags(
@@ -3310,7 +3171,6 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
 
     p_ch = add_sub("chateau", help="France's Patron of the Arts Chateau Table (`--roll` auto-updates ChateauxVP and draws card(s)).")
     p_ch.add_argument("--roll", action="store_true", help="Roll native VASSAL 1d6, increment ChateauxVP, and draw card(s) automatically.")
-    p_ch.add_argument("--apply", action="store_true", help="(Default on --roll; retained for compatibility)")
     p_ch.add_argument("--no-apply", action="store_true", help="Roll only without mutating ChateauxVP or drawing cards.")
     p_ch.add_argument("--tournament", action="store_true", help="Include +1 Tournament Scenario modifier.")
     p_ch.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")
@@ -3320,7 +3180,6 @@ def register_action_subcommands(add_sub: SubparserAdder) -> None:
     p_pr = add_sub("pregnancy", help="England's Henry's Wives Pregnancy Chart (`--advance` moves Marital Status right; `--roll` auto-bumps and applies the Wife marker).")
     p_pr.add_argument("--advance", action="store_true", help="Advance Henry's Marital Status marker 1 space right on Power Cards (Rule 21.3 / 9.1 Divorce).")
     p_pr.add_argument("--roll", action="store_true", help="Roll native VASSAL 1d6, auto-bump past occupied lines, and apply marker.")
-    p_pr.add_argument("--apply", action="store_true", help="(Default on --roll; retained for compatibility)")
     p_pr.add_argument("--no-apply", action="store_true", help="Roll only without mutating the Wife marker.")
     p_pr.add_argument("--wife", default=None, help="Override current wife name (auto-detected from Henry's Marital Status).")
     p_pr.add_argument("--mod", type=int, default=0, help="Extra manual die modifier.")

@@ -37,7 +37,6 @@ GM_ONLY_COMMANDS: Set[str] = {
     "reset",
     "deal",
     "deal-turn",
-    "purge-diplomacy",
     "winter-cleanup",
     "turn",
     "turn-advance",
@@ -490,40 +489,6 @@ def clear_sitrep_snapshot(role: str, session_path: Optional[str]) -> None:
         pass
 
 
-def chronicle_path_for(session_path: Optional[str], session: Optional[dict] = None, runtime: Optional[dict] = None) -> str:
-    """Return the append-only Observer/GM game chronicle JSONL path under `<memoryDir>/chronicle.jsonl`."""
-    base_dir = os.path.dirname(os.path.abspath(session_path)) if session_path else repo_root()
-    mem_dir = effective_memory_dir(session or {}, runtime or {})
-    abs_mem = mem_dir if os.path.isabs(mem_dir) else os.path.join(base_dir, mem_dir)
-    return os.path.join(abs_mem, "chronicle.jsonl")
-
-
-def append_chronicle_event(
-    session_path: Optional[str],
-    session: Optional[dict],
-    event: Dict[str, Any],
-    *,
-    runtime: Optional[dict] = None,
-) -> Optional[str]:
-    """
-    Append one structured JSON event to `<memoryDir>/chronicle.jsonl` under a file lock.
-    Best-effort: never raises or blocks gameplay if disk I/O fails.
-    """
-    if not session_path or not isinstance(event, dict):
-        return None
-    try:
-        cpath = chronicle_path_for(session_path, session, runtime)
-        os.makedirs(os.path.dirname(cpath), exist_ok=True)
-        record = {"ts": time.time(), **event}
-        line = json.dumps(record, ensure_ascii=False) + "\n"
-        with file_lock(f"{cpath}.lock"):
-            with open(cpath, "a", encoding="utf-8") as f:
-                f.write(line)
-        return cpath
-    except Exception:
-        return None
-
-
 # ==================== Shared Runtime, Diplomacy, Baton & Barrier Helpers ====================
 
 def is_pass_reply(text: str) -> bool:
@@ -712,8 +677,6 @@ def load_runtime(session_path: str, session: dict) -> dict:
     rt["barriers"] = dict(barriers) if isinstance(barriers, dict) else {}
     imp_pass = rt.get("impulsePassers")
     rt["impulsePassers"] = list(imp_pass) if isinstance(imp_pass, list) else []
-    watch = rt.get("watchRules")
-    rt["watchRules"] = dict(watch) if isinstance(watch, dict) else {}
     ddone = rt.get("diplomacyDone")
     rt["diplomacyDone"] = list(ddone) if isinstance(ddone, list) else []
     rt["diplomacyWarned60"] = bool(rt.get("diplomacyWarned60", False))

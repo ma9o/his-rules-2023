@@ -1908,7 +1908,7 @@ def plan_deploy(
     """
     Piece-ID-free multi-hop friendly move for Rule 10 Spring Deployment (default)
     or Rule 19.3 Winter Return to Home (`winter=True`), with auto counter-splitting
-    and full post-hoc rule validation.
+    and rule validation.
     """
     canon_p, eff_actor, decoded, sea_pieces, diplo, _, src, _, dst, _ = _resolve_move_endpoints(
         live_map, map_json, power, origin, dest, require_known_power=True, actor=actor

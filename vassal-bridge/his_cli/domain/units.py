@@ -34,7 +34,7 @@ from .data import (
     space_is_fortified,
 )
 from .diplomacy import DiplomacyState, format_leader_badge
-from .validation import UNIT_BUILD_COSTS, make_validation, validate_build_posthoc
+from .validation import UNIT_BUILD_COSTS, make_validation, validate_build
 
 
 # ==================== Space / Sea Force & Siege Aggregation ====================
@@ -1315,7 +1315,7 @@ def plan_build(
     """
     CP-aware recruitment planner supporting multi-type unit specs (e.g. `2reg,1merc` or `1sqdn`).
     Tracks pool IDs across types so no counter is double-allocated, computes Rule 12 CP cost,
-    and attaches full post-hoc build validation.
+    and attaches Rule 12 build validation.
     """
     canon_p = normalize_power(power)
     if not canon_p or canon_p not in POWERS:
@@ -1337,7 +1337,7 @@ def plan_build(
     all_violations: List[str] = []
     all_warnings: List[str] = []
     for kind, cnt in spec.items():
-        val = validate_build_posthoc(
+        val = validate_build(
             sp,
             canon_p,
             kind,

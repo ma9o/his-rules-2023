@@ -27,6 +27,7 @@ from his_cli.domain import (
     lookup_event_card_spec,
     make_validation,
     parse_signed_unit_spec,
+    piece_display_name,
     plan_build,
     plan_deploy,
     plan_foreign_war_build,
@@ -44,9 +45,8 @@ from his_cli.domain import (
     resolve_foreign_war_spec,
     resolve_space_name,
     sea_zone_move_payload,
-    validate_build_posthoc,
-    validate_piracy_posthoc,
 )
+from his_cli.domain.data import is_truthy_prop
 from his_cli.infra import (
     MAJOR_POWERS,
     default_impulse_ledger,
@@ -89,7 +89,6 @@ from .context import (
     resolve_override_values,
     run_inline_react_gate,
 )
-from .orchestration import _evaluate_watch_exclusions
 
 
 def _check_post_roll_gate(
@@ -107,14 +106,10 @@ def _check_post_roll_gate(
         sides_norm = {normalize_role(s) or s for s in (combat_sides or [])}
         if "Ottoman" not in sides_norm:
             return {"trigger": trigger, "allClear": True, "otherEligibleCount": 0, "attackerEligible": False, "checked": True}
-    rt = load_runtime_optional(ctx, ignore_errors=True) or {}
     human_power = normalize_role(ctx.session.get("humanPower"))
     payload: Dict[str, Any] = {"trigger": trigger, "actor": attacker, "includeAttacker": True}
     if combat_sides:
         payload["combatSides"] = list(combat_sides)
-    excl = _evaluate_watch_exclusions(rt, attacker)
-    if excl:
-        payload["excludeCardsBySide"] = excl
     try:
         code, resp = http_request_status("POST", ctx.base_url, "/api/reactions/eligible", payload=payload)
     except Exception:
@@ -908,7 +903,6 @@ def execute_intercept_or_avoid(
     attacker_origin: Optional[str] = None,
     mod: int = 0,
     roll: bool = False,
-    apply: bool = False,
     no_apply: bool = False,
     explicit_actor: Optional[str] = None,
     override: Optional[str] = None,
@@ -962,7 +956,7 @@ def execute_intercept_or_avoid(
         return 2, None
 
     is_naval = plan.get("modeKind") == "naval"
-    want_roll = bool(roll or apply)
+    want_roll = bool(roll)
     do_apply = want_roll and (not bool(no_apply))
     if want_roll and not eff_force and not is_gm_caller(ctx) and plan["validation"]["violations"]:
         return print_blockers_and_fail(plan["validation"]["violations"], plan["validation"].get("warnings")), None
@@ -1036,7 +1030,6 @@ def _run_intercept_or_avoid(args: argparse.Namespace, ctx: CliContext, mode: str
         attacker_origin=getattr(args, "attacker_origin", None),
         mod=int(getattr(args, "mod", 0) or 0),
         roll=bool(getattr(args, "roll", False)),
-        apply=bool(getattr(args, "apply", False)),
         no_apply=bool(getattr(args, "no_apply", False)),
         explicit_actor=getattr(args, "actor", None),
         override=getattr(args, "override", None),
@@ -1584,18 +1577,43 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
         return 2
 
     roll_res: Optional[dict] = None
-    cp_warn: Optional[str] = None
     pir_cp = 0 if is_free else 2
     marker_placed = False
     corsairs_eliminated = 0
     rt_pre = load_runtime_optional(ctx, ignore_errors=True)
-    val = validate_piracy_posthoc(live_map, map_json, info["seaZone"], target, info, global_props=gp, runtime=rt_pre)
+    pir_blockers: List[str] = []
+    if int(info.get("corsairs") or 0) <= 0:
+        pir_blockers.append(f"Rule 16.4: Ottoman has no corsairs in {info['seaZone']} to initiate piracy.")
+    port_ctrls = info.get("portControllers") or []
+    if target not in port_ctrls:
+        pir_blockers.append(
+            f"Rule 16.4: {target} controls no port adjacent to {info['seaZone']} (adjacent controllers: {', '.join(port_ctrls) or 'none'})."
+        )
+    if "BarbaryPirates" in gp and not is_truthy_prop(gp.get("BarbaryPirates")):
+        pir_blockers.append("Rule 16.4: Global property BarbaryPirates is False — Ottoman cannot initiate piracy until Barbary Pirates has been played.")
+    pir_markers = 0
+    pir_in_zone = False
+    for pc in (live_map or {}).get("pieces") or []:
+        if pc.get("deck"):
+            continue
+        disp = piece_display_name(pc).lower()
+        bn = str(pc.get("basicName") or "").lower()
+        zn = str(pc.get("zone") or "")
+        loc = str(pc.get("location") or "")
+        if ("piracy" in disp or "piracy" in bn) and "haven" not in disp and "haven" not in bn and norm_key(zn) != "ottoman piracy":
+            pir_markers += 1
+            if norm_key(zn) == norm_key(info["seaZone"]) or norm_key(loc) == norm_key(info["seaZone"]):
+                pir_in_zone = True
+    if pir_in_zone:
+        pir_blockers.append(f"Rule 16.4: {info['seaZone']} already has a Piracy marker this turn (max 1 piracy per sea zone per turn).")
+    if pir_markers >= 4:
+        pir_blockers.append(f"Rule 16.4: {pir_markers} Piracy markers already on Map (max 4 per turn).")
+    val = make_validation(pir_blockers)
     if args.roll:
         check_phase_and_turn_block(ctx, rt_pre, allowed_phases=("action",), require_active=True, what="piracy", force=force)
         check_cp_precondition(ctx, rt_pre, "Ottoman", pir_cp, free=is_free, force=force)
-        pre_blockers = list(val["violations"]) if (not force and not is_gm_caller(ctx)) else []
-        if pre_blockers:
-            return print_blockers_and_fail(pre_blockers, val.get("warnings"))
+        if pir_blockers and not force and not is_gm_caller(ctx):
+            return print_blockers_and_fail(pir_blockers)
 
         if getattr(args, "react", False) and ctx.session_path and ctx.session:
             human_power = normalize_role((ctx.session or {}).get("humanPower"))
@@ -1679,14 +1697,7 @@ def cmd_piracy(args: argparse.Namespace, ctx: CliContext) -> int:
             "corsairsEliminated": corsairs_eliminated,
         }
         if pir_cp > 0:
-            _, cp_warn, _ = debit_impulse_cp(ctx, "Ottoman", pir_cp)
-
-    if cp_warn and cp_warn not in (val.get("violations") or []):
-        val = make_validation(
-            violations=list(val.get("violations") or []) + [cp_warn],
-            warnings=list(val.get("warnings") or []),
-            notes=list(val.get("notes") or []),
-        )
+            debit_impulse_cp(ctx, "Ottoman", pir_cp)
 
     if ctx.as_json:
         print(json.dumps({**info, "roll": roll_res, "validation": val}, indent=2))
@@ -1780,9 +1791,6 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
     all_actions: List[dict] = []
     used_pool_ids: set = set()
     used_removed_ids: set = set()
-    all_violations: List[str] = []
-    all_warnings: List[str] = []
-    all_notes: List[str] = []
 
     for raw_kind, delta_v in deltas_by_kind.items():
         # Default naval removals to next Turn Track (`eliminated_ships=True`) per Rule 16.2/16.4 unless `--to-pool`
@@ -1820,26 +1828,6 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
         plans.append({**sub_plan, "delta": delta_v})
         all_actions.extend(sub_plan["actions"])
 
-        sub_val = validate_build_posthoc(
-            decoded[sp_name] if sp_name else None,
-            power,
-            sub_plan["kind"],
-            delta_v,
-            diplo=diplo,
-            runtime=rt,
-            sl_active=sl_active,
-            global_props=gp,
-            event_adjust=bool(imp_adj.get("cardMode") in ("event", "mandatory")),
-        )
-        all_violations.extend(sub_val.get("violations") or [])
-        all_warnings.extend(sub_val.get("warnings") or [])
-        all_notes.extend(sub_val.get("notes") or [])
-
-    val = make_validation(
-        list(dict.fromkeys(all_violations)),
-        list(dict.fromkeys(all_warnings)),
-        list(dict.fromkeys(all_notes)),
-    )
     primary_plan = plans[0] if len(plans) == 1 else {
         "kind": ",".join(p["kind"] for p in plans),
         "plans": plans,
@@ -1851,20 +1839,19 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
 
     if args.dry_run:
         if ctx.as_json:
-            print(json.dumps({**primary_plan, "validation": val}, indent=2))
+            print(json.dumps(primary_plan, indent=2))
             return 0
         loc_lbl = sp_name or sea_name
         for sp_p in plans:
             flp_s = f" | flip={sp_p['flipped']}" if sp_p.get("flipped") else ""
             print(f"[DRY-RUN] Adjust {power} {sp_p['kind']} at {loc_lbl} (delta={sp_p['delta']:+d}): remove={sp_p['removed'] or '(none)'} | add={sp_p['added'] or '(none)'}{flp_s}")
         print(f"  Batch:  {len(all_actions)} step(s)")
-        print_validation_lines(val)
         return 0
 
     resp = post_batch(ctx, all_actions, actor=actor)
     emit_override_audit(ctx, "adjust", override_reason, power=power)
     if ctx.as_json:
-        print(json.dumps({"plan": primary_plan, "response": resp, "validation": val}, indent=2))
+        print(json.dumps({"plan": primary_plan, "response": resp}, indent=2))
         return 0
     loc_lbl = sp_name or sea_name
     parts_s = ", ".join(
@@ -1877,7 +1864,6 @@ def cmd_adjust(args: argparse.Namespace, ctx: CliContext) -> int:
         f"Adjusted {power} at {loc_lbl}: {parts_s} "
         f"(removed={len(primary_plan['removed'])}, added={len(primary_plan['added'])}{flp_tail}, logSeq=#{resp.get('logSeq', '?')})"
     )
-    print_validation_lines(val)
     return 0
 
 
@@ -2495,7 +2481,7 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     add_override_flags(p_dp, with_dry_run=True, force_help="Override phase / turn-order / path guardrails.")
     p_dp.set_defaults(func=cmd_deploy)
 
-    p_bl = add_sub("build", help="CP-aware recruitment (`--units 2reg,1merc` or `1sqdn`) with post-hoc Rule 12 validation.")
+    p_bl = add_sub("build", help="CP-aware recruitment (`--units 2reg,1merc` or `1sqdn`) with Rule 12 validation.")
     p_bl.add_argument("space", help="Space to build units in.")
     p_bl.add_argument("--units", required=True, help="Unit spec e.g. '2reg,1merc', '2cav', '1sqdn', '2cor'.")
     p_bl.add_argument("--power", default=None, help="Building power (auto-detected).")
@@ -2516,7 +2502,6 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_ic.add_argument("--mod", type=int, default=0, help="Extra die modifier (note: Ottoman land cavalry +/-1 is auto-included).")
     add_override_flags(p_ic, force_help="Override validation guardrails.")
     p_ic.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 and auto-move stack on 9+.")
-    p_ic.add_argument("--apply", action="store_true", help="Alias for --roll (auto-moves on 9+).")
     p_ic.add_argument("--no-apply", action="store_true", help="Roll 2d6 without moving the stack on 9+.")
     p_ic.set_defaults(func=cmd_intercept)
 
@@ -2531,7 +2516,6 @@ def register_military_subcommands(add_sub: SubparserAdder) -> None:
     p_av.add_argument("--mod", type=int, default=0, help="Extra die modifier (note: Ottoman land cavalry +/-1 is auto-included).")
     add_override_flags(p_av, force_help="Override validation guardrails.")
     p_av.add_argument("--roll", action="store_true", help="Roll native VASSAL 2d6 and auto-move stack on 9+.")
-    p_av.add_argument("--apply", action="store_true", help="Alias for --roll (auto-moves on 9+).")
     p_av.add_argument("--no-apply", action="store_true", help="Roll 2d6 without moving the stack on 9+.")
     p_av.set_defaults(func=cmd_avoid)
 
