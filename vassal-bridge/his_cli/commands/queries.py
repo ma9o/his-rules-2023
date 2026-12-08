@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 from his_cli.domain import (
+    KEY_POWER_ZONES,
     LEADER_OWNERS,
     LEADER_RATINGS,
     POWERS,
@@ -49,6 +50,7 @@ from his_cli.domain import (
     load_map_json,
     load_tables_json,
     piece_display_name,
+    plan_power_card_key_unrest_sync,
     resolve_card_meta,
     resolve_space_name,
     space_has_jesuit,
@@ -99,6 +101,7 @@ from .context import (
     has_map_marker,
     is_gm_caller,
     load_runtime_optional,
+    post_batch,
     print_blockers_and_fail,
     print_hand_cards,
     resolve_actor,
@@ -1698,6 +1701,19 @@ def cmd_refo(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         sp_obj["unrest"] = True
         carlstadt_unrest_placed = True
+        if sp_obj.get("key") and sp_obj.get("controller") in KEY_POWER_ZONES:
+            ctrl_p = sp_obj["controller"]
+            pc_map_refo = (state.get("maps") or {}).get("Power Cards") or {}
+            sync_plan = plan_power_card_key_unrest_sync(
+                live_map,
+                pc_map_refo,
+                map_json,
+                powers=[ctrl_p],
+                actor=att_side,
+                decoded=decoded,
+            )
+            if sync_plan["actions"]:
+                post_batch(ctx, sync_plan["actions"], actor=att_side)
 
     if tetzel_active and do_apply:
         from .actions import advance_st_peters_cp
@@ -2462,10 +2478,35 @@ def cmd_screenshot(args: argparse.Namespace, ctx: CliContext) -> int:
 def cmd_vp_audit(args: argparse.Namespace, ctx: CliContext) -> int:
     map_json = load_map_json()
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards,Religion"})
+    synced_notes: List[str] = []
+    did_sync = bool(getattr(args, "sync_key_unrest", False))
+    if did_sync:
+        actor = resolve_actor(args, ctx)
+        sync_plan = plan_power_card_key_unrest_sync(
+            (state.get("maps") or {}).get("Map") or {},
+            (state.get("maps") or {}).get("Power Cards") or {},
+            map_json,
+            actor=actor,
+        )
+        if sync_plan["actions"]:
+            post_batch(ctx, sync_plan["actions"], actor=actor)
+            synced_notes = list(sync_plan["notes"])
+            state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": "Map,Power Cards,Religion"})
+
     audit = compute_vp_audit(state, map_json)
+    if did_sync:
+        audit["syncedKeyUnrest"] = synced_notes
     if ctx.as_json:
         print(json.dumps(audit, indent=2))
         return 0
+
+    if did_sync:
+        if synced_notes:
+            print(f"Synced Power Card KeyUnrest ({len(synced_notes)} toggle(s)):")
+            for sn in synced_notes:
+                print(f"  - {sn}")
+        else:
+            print("Power Card KeyUnrest overlays already in sync with Map.")
 
     sl_s = f" | HapsElec={audit['hapsElectoratesClean']}/6 (SL)" if audit.get("sLeagueActive") else ""
     print(f"=== VP Audit (Turn {audit['turn']} | ProtSpaces={audit['protSpacesClean']} clean, {audit['protSpacesUnrest']} unrest | ProtElec={audit['protElectoratesClean']}/6{sl_s}) ===")
@@ -2741,6 +2782,7 @@ def register_query_subcommands(add_sub: SubparserAdder) -> None:
     p_ss.set_defaults(func=cmd_screenshot)
 
     p_vp = add_sub("vp-audit", help="Recompute exact per-power VP from live board, diff VASSAL counters & check victory triggers.")
+    p_vp.add_argument("--sync-key-unrest", action="store_true", help="Reconcile Power Card KeyUnrest overlays with Map unrest keys (Rule 12.4)")
     p_vp.set_defaults(func=cmd_vp_audit)
 
     p_wc = add_sub("winter-check", help="Audit board for Rule 19.3 Winter violations (sea units, unfortified, overstacks).")

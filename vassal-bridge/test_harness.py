@@ -501,14 +501,16 @@ class TestBoardDomain(unittest.TestCase):
         actions = plan["actions"]
         # Old French key converted to Catholic & cleared of unrest, returned to rightmost empty slot (slot #1 -> x=216)
         self.assertEqual(actions[0], {"op": "command", "pieceId": "milan_key", "command": "Convert to Catholic", "actor": "Hapsburgs"})
-        self.assertEqual(actions[1], {"op": "command", "pieceId": "milan_key", "command": "Unrest", "actor": "Hapsburgs"})
+        self.assertEqual(actions[1], {"op": "command", "pieceId": "milan_key", "command": "Remove Unrest", "actor": "Hapsburgs"})
         self.assertEqual(actions[2]["map"], "Power Cards")
         self.assertEqual(actions[2]["x"], 216)
-        # Leftmost Hapsburg key (hkey_card1) moved to Milan, then restored to Protestant & Unrest
+        # Leftmost Hapsburg key (hkey_card1) moved to Milan, then restored to Protestant & Unrest,
+        # and Hapsburgs' newly vacated Power Card slot (hslot1) is covered with KeyUnrest (Rule 12.4)
         self.assertEqual(actions[3]["pieceId"], "hkey_card1")
         self.assertEqual(actions[3]["region"], "Milan")
         self.assertEqual(actions[4]["command"], "Convert to Protestant")
         self.assertEqual(actions[5]["command"], "Unrest")
+        self.assertEqual(actions[6], {"op": "command", "pieceId": "hslot1", "command": "ToggleUnrest", "actor": "Hapsburgs"})
 
     def test_turn_draw_counts_and_battle_facts(self):
         calc = board.compute_turn_draw_counts(self.live_map, self.pc_map, self.map_json, self.tables_json)
@@ -7226,6 +7228,106 @@ class TestBestEffortMoveProtocol(unittest.TestCase):
         self.assertIn("Piracy Roll", out_p)
         self.assertNotIn("[ESCALATED TO GM]", out_p)
         self.assertEqual(delivered, [])
+
+    def test_power_card_key_unrest_cli_flip_refo_activate_and_vp_audit_sync(self):
+        # Set up clean Ottoman Keys (oslot0..2, okey_card2 on slot 2) and Hapsburg Keys (hslot0..2, hkey_card2 on slot 2)
+        self.bridge.map_pieces = [
+            self._sp_piece("ath_key", "Athens", "Ottoman Key", "N", {"Power": "Ottoman", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("sal_key", "Salonika", "Ottoman Key", "N", {"Power": "Ottoman", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("sof_hex", "Sofia", "", "N", {"Status": "0", "Unrest": "N"}),
+            self._sp_piece("vie_key", "Vienna", "Hapsburg Key", "N", {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}),
+            self._sp_piece("lin_hex", "Linz", "", "N", {"Status": "11", "Unrest": "N"}),  # Protestant neighbor for Carlstadt refo
+            self._sp_piece("buda_ind", "Buda", "", "Y", {"Status": "1", "Unrest": "Y"}),  # Unrested Hungary minor key
+        ]
+        self.bridge.pc_pieces = [
+            {"id": "r_ot", "basicName": "OtRuler", "name": "Suleiman", "zone": "Ottoman Ruler", "location": "Ottoman Ruler", "x": 1, "y": 1, "properties": {}},
+            {"id": "r_hap", "basicName": "HapRuler", "name": "Charles V", "zone": "Hapsburg Ruler", "location": "Hapsburg Ruler", "x": 1, "y": 1, "properties": {}},
+            {"id": "r_prot", "basicName": "ProtRuler", "name": "Luther", "zone": "Protestant Ruler", "location": "Protestant Ruler", "x": 1, "y": 1, "properties": {}},
+            {"id": "oslot0", "basicName": "", "name": "", "zone": "Ottoman Keys", "x": 99, "y": 615, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "oslot1", "basicName": "", "name": "", "zone": "Ottoman Keys", "x": 211, "y": 615, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "oslot2", "basicName": "", "name": "", "zone": "Ottoman Keys", "x": 324, "y": 615, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "okey_card2", "basicName": "Ottoman Key", "name": "N", "zone": "Ottoman Keys", "x": 324, "y": 615, "properties": {"Power": "Ottoman", "Religion": "1", "Unrest": "N"}},
+            {"id": "hslot0", "basicName": "", "name": "", "zone": "Hapsburg Keys", "x": 1372, "y": 499, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "hslot1", "basicName": "", "name": "", "zone": "Hapsburg Keys", "x": 1485, "y": 499, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "hslot2", "basicName": "", "name": "", "zone": "Hapsburg Keys", "x": 1599, "y": 499, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "hslot3", "basicName": "", "name": "", "zone": "Hapsburg Keys", "x": 1712, "y": 499, "properties": {"KeyUnrest_Level": 0}},
+            {"id": "hkey_card1", "basicName": "Hapsburg Key", "name": "N", "zone": "Hapsburg Keys", "x": 1485, "y": 499, "properties": {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}},
+            {"id": "hkey_card2", "basicName": "Hapsburg Key", "name": "N", "zone": "Hapsburg Keys", "x": 1599, "y": 499, "properties": {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}},
+            {"id": "hkey_card3", "basicName": "Hapsburg Key", "name": "N", "zone": "Hapsburg Keys", "x": 1712, "y": 499, "properties": {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"}},
+        ]
+        self.bridge.religion_pieces = [
+            {"id": "deb_carl", "basicName": "Carlstadt", "name": "Carlstadt", "zone": "German", "location": "German", "x": 100, "y": 100, "properties": {"DebateVal": "1", "Committed": "false"}},
+        ]
+
+        # 1. flip --unrest on (dry-run and live) on Key space covers rightmost empty Power Card slot (oslot1)
+        rc_d, out_d, err_d = _run_his(["--config", self.cfg_path, "flip", "Athens", "--unrest", "on", "--dry-run"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_d, 0, err_d)
+        self.assertIn("Cover Ottoman Power Card KeyUnrest slot #2 (oslot1)", out_d)
+
+        self.bridge.requests.clear()
+        rc_on, out_on, err_on = _run_his(["--config", self.cfg_path, "flip", "Athens", "--unrest", "on"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_on, 0, err_on)
+        self.assertIn("Cover Ottoman Power Card KeyUnrest slot #2 (oslot1)", out_on)
+        batches = [body["actions"] for method, path, body in self.bridge.requests if method == "POST" and path == "/api/batch"]
+        self.assertEqual(batches[-1], [{"op": "command", "pieceId": "oslot1", "command": "ToggleUnrest", "actor": "GM"}])
+
+        # 2. flip --unrest on on NON-Key space (Sofia) does NOT touch Power Cards
+        self.bridge.requests.clear()
+        rc_nk, out_nk, err_nk = _run_his(["--config", self.cfg_path, "flip", "Sofia", "--unrest", "on"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_nk, 0, err_nk)
+        self.assertFalse(any(method == "POST" and path == "/api/batch" for method, path, _ in self.bridge.requests))
+
+        # 3. flip --unrest off on unrested Key space clears Power Card KeyUnrest slot (oslot1)
+        self.bridge.map_pieces[0]["name"] = "Y"
+        self.bridge.map_pieces[0]["properties"]["Unrest"] = "Y"
+        self.bridge.pc_pieces[4]["properties"]["KeyUnrest_Level"] = 1  # oslot1 covered
+        self.bridge.requests.clear()
+        rc_off, out_off, err_off = _run_his(["--config", self.cfg_path, "flip", "Athens", "--unrest", "off"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_off, 0, err_off)
+        self.assertIn("Clear Ottoman Power Card KeyUnrest slot #2 (oslot1)", out_off)
+        batches_off = [body["actions"] for method, path, body in self.bridge.requests if method == "POST" and path == "/api/batch"]
+        self.assertEqual(batches_off[-1], [{"op": "command", "pieceId": "oslot1", "command": "ToggleUnrest", "actor": "GM"}])
+
+        # 4. Carlstadt failed German refo on Hapsburg Key (Vienna) places Unrest AND covers hslot0 on Power Cards
+        self._set_impulse("Protestant", 5)
+        self.bridge.dice_queue = [[1, 1], [6, 6]]  # Protestant fails vs Papacy -> Carlstadt triggers unrest!
+        self.bridge.requests.clear()
+        rc_rf, out_rf, err_rf = _run_his(
+            ["--config", self.cfg_path, "refo", "Vienna", "--roll", "--debater", "Carlstadt", "--free"],
+            {"HIS_ROLE": "Protestant"},
+        )
+        self.assertEqual(rc_rf, 0, err_rf)
+        batches_rf = [body["actions"] for method, path, body in self.bridge.requests if method == "POST" and path == "/api/batch"]
+        self.assertTrue(any(
+            any(a.get("pieceId") == "hslot0" and a.get("command") == "ToggleUnrest" for a in b)
+            for b in batches_rf
+        ))
+
+        # 5. activate-minor on Hungary (3 keys: Belgrade, unrested Buda, Prague -> Hapsburgs):
+        #    transfers all 3 keys, preserves Buda Unrest, and covers ONLY final rightmost slot hslot3 in one atomic batch!
+        self.bridge.requests.clear()
+        rc_am, out_am, err_am = _run_his(
+            ["--config", self.cfg_path, "activate-minor", "Hungary", "--by", "Hapsburgs"],
+            {"HIS_ROLE": "GM"},
+        )
+        self.assertEqual(rc_am, 0, err_am)
+        batches_am = [body["actions"] for method, path, body in self.bridge.requests if method == "POST" and path == "/api/batch"]
+        toggles_am = [a["pieceId"] for a in batches_am[-1] if a.get("command") == "ToggleUnrest"]
+        self.assertEqual(toggles_am, ["hslot3"])
+
+        # 6. vp-audit detects drift (Athens in unrest on Map while oslot1=0) and --sync-key-unrest repairs it
+        self.bridge.pc_pieces[4]["properties"]["KeyUnrest_Level"] = 0  # oslot1 drifted back to 0 while Athens is still Unrest='Y'
+        rc_va, out_va, err_va = _run_his(["--config", self.cfg_path, "vp-audit"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_va, 0, err_va)
+        self.assertIn("Ottoman Power Card KeyUnrest", out_va)
+        self.assertIn("--sync-key-unrest", out_va)
+
+        self.bridge.requests.clear()
+        rc_vs, out_vs, err_vs = _run_his(["--config", self.cfg_path, "vp-audit", "--sync-key-unrest"], {"HIS_ROLE": "GM"})
+        self.assertEqual(rc_vs, 0, err_vs)
+        self.assertIn("Synced Power Card KeyUnrest", out_vs)
+        batches_vs = [body["actions"] for method, path, body in self.bridge.requests if method == "POST" and path == "/api/batch"]
+        self.assertEqual(batches_vs[-1], [{"op": "command", "pieceId": "oslot1", "command": "ToggleUnrest", "actor": "GM"}])
 
 
 if __name__ == "__main__":

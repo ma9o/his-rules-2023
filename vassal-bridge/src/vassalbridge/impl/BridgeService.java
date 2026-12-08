@@ -33,6 +33,7 @@ import VASSAL.counters.KeyCommand;
 import VASSAL.counters.PieceCloner;
 import VASSAL.counters.PieceIterator;
 import VASSAL.counters.Properties;
+import VASSAL.counters.PropertyExporter;
 import VASSAL.counters.Stack;
 import vassalbridge.impl.DestinationResolver.Destination;
 import vassalbridge.impl.DestinationResolver.RegionInfo;
@@ -805,8 +806,9 @@ public final class BridgeService {
         }
         VASSAL.build.module.Map oldMap = piece.getMap();
 
-        KeyCommand matched = PieceSerializer.findMatchingKeyCommand(piece, commandName, keyName);
-        if (matched == null) {
+        PieceSerializer.ResolvedPieceCommand resolved =
+            PieceSerializer.resolvePieceCommand(piece, commandName, keyName);
+        if (resolved == null) {
           List<String> avail = new ArrayList<>();
           for (Map<String, Object> cm : PieceSerializer.extractKeyCommands(piece)) {
             avail.add(String.valueOf(cm.get("name")));
@@ -816,9 +818,13 @@ public final class BridgeService {
             id + " (" + PieceSerializer.safeName(piece, true) + "). Available: " + avail);
         }
 
-        KeyStroke ks = PieceSerializer.resolveKeyStroke(matched);
+        KeyStroke ks = resolved.keyStroke;
         if (ks == null) {
-          throw new HttpException(400, "Matched command '" + matched.getName() + "' has no KeyStroke");
+          throw new HttpException(400, "Matched command '" + resolved.label + "' has no KeyStroke");
+        }
+
+        if (resolved.actionButton && piece instanceof PropertyExporter) {
+          piece.setProperty("snapshot", ((PropertyExporter) piece).getProperties());
         }
 
         Command c = piece.keyEvent(ks);
@@ -830,7 +836,7 @@ public final class BridgeService {
 
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("id", piece.getId());
-        item.put("command", matched.getName());
+        item.put("command", resolved.label);
         boolean stillExists = gm.getGameState().getPieceForId(piece.getId()) != null;
         item.put("exists", stillExists);
         if (stillExists) {

@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 import re
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from his_cli.infra import MAJOR_POWERS, norm_key, normalize_power
 
@@ -894,7 +894,71 @@ def plan_unit_adjustment(
     }
 
 
-# ==================== Key Capture ====================
+# ==================== Key Capture & Power Card KeyUnrest ====================
+
+def inspect_power_card_key_slots(power_cards_map: dict, power: str) -> dict:
+    """
+    Inspect `Power Cards` key slots (`KeyBoxUnrest` pieces) and unused Key markers
+    for a Key-owning major power (`Ottoman`, `Hapsburgs`, `England`, `France`, `Papacy`).
+    Slots are sorted left-to-right, top-to-bottom (matching the Power Card grid).
+    """
+    if power not in KEY_POWER_ZONES:
+        return {"power": power, "zone": None, "slots": [], "keysOnCard": []}
+    zone_name, key_basic = KEY_POWER_ZONES[power]
+    pieces = (power_cards_map or {}).get("pieces") or []
+    raw_slot_pieces: List[dict] = []
+    raw_keys: List[dict] = []
+    for pc in pieces:
+        if str(pc.get("zone") or "") != zone_name:
+            continue
+        bn = str(pc.get("basicName") or "")
+        if bn == "":
+            raw_slot_pieces.append(pc)
+        elif bn == key_basic or "Key" in bn:
+            raw_keys.append(pc)
+
+    raw_slot_pieces.sort(key=lambda pc: (round(int(pc.get("y") or 0) / 30), int(pc.get("x") or 0)))
+
+    slots: List[dict] = []
+    for idx, spc in enumerate(raw_slot_pieces):
+        props = spc.get("properties") or {}
+        try:
+            unrest_lvl = int(props.get("KeyUnrest_Level") or 0)
+        except (TypeError, ValueError):
+            unrest_lvl = 0
+        slots.append({
+            "slotIdx": idx,
+            "id": spc.get("id"),
+            "x": int(spc.get("x") or 0),
+            "y": int(spc.get("y") or 0),
+            "unrest": unrest_lvl >= 1,
+            "hasKey": False,
+            "keyIds": [],
+            "piece": spc,
+        })
+
+    keys_on_card: List[dict] = []
+    for kpc in raw_keys:
+        kx, ky = int(kpc.get("x") or 0), int(kpc.get("y") or 0)
+        best_idx = 0
+        best_d = 10**9
+        for s in slots:
+            d = math.hypot(kx - s["x"], ky - s["y"])
+            if d < best_d:
+                best_d = d
+                best_idx = s["slotIdx"]
+        if slots:
+            slots[best_idx]["hasKey"] = True
+            slots[best_idx]["keyIds"].append(kpc["id"])
+        keys_on_card.append({"id": kpc["id"], "x": kx, "y": ky, "slotIdx": best_idx, "piece": kpc})
+    keys_on_card.sort(key=lambda item: (item["slotIdx"], item["x"]))
+    return {
+        "power": power,
+        "zone": zone_name,
+        "slots": slots,
+        "keysOnCard": keys_on_card,
+    }
+
 
 def _power_card_key_slots(power_cards_map: dict, power: str) -> Tuple[List[Tuple[int, int]], List[dict]]:
     """
@@ -902,38 +966,116 @@ def _power_card_key_slots(power_cards_map: dict, power: str) -> Tuple[List[Tuple
     `ordered_slots` is a list of `(x, y)` coordinates ordered left-to-right, top-to-bottom.
     `keys_on_card` is a list of `{id, x, y, slotIdx, piece}` sorted by `slotIdx` ascending.
     """
-    if power not in KEY_POWER_ZONES:
-        return [], []
-    zone_name, key_basic = KEY_POWER_ZONES[power]
-    pieces = (power_cards_map or {}).get("pieces") or []
-    raw_slots: List[Tuple[int, int]] = []
-    raw_keys: List[dict] = []
-    for pc in pieces:
-        if str(pc.get("zone") or "") != zone_name:
+    info = inspect_power_card_key_slots(power_cards_map, power)
+    return [(s["x"], s["y"]) for s in info["slots"]], info["keysOnCard"]
+
+
+def plan_power_card_key_unrest_sync(
+    live_map: dict,
+    power_cards_map: dict,
+    map_json: dict,
+    *,
+    powers: Optional[Iterable[str]] = None,
+    unrest_count_overrides: Optional[Dict[str, int]] = None,
+    occupied_slot_overrides: Optional[Dict[str, Set[int]]] = None,
+    actor: str = "GM",
+    decoded: Optional[Dict[str, dict]] = None,
+) -> dict:
+    """
+    Build `/api/batch` `ToggleUnrest` actions reconciling `Power Cards` `KeyBoxUnrest` overlays
+    with unrested Keys on `Map` (Rule 12.4 / Rule 6.2 / Rule 23.2).
+
+    Invariant for each Key-owning major power:
+      - Unused Key markers occupy `occupied_by_key` slots.
+      - The rightmost `U` unoccupied-by-key slots have `KeyUnrest_Level >= 1` (`Unrest.svg`),
+        where `U` is the number of controlled Keys currently in unrest on `Map`.
+      - All other slots (including any slot holding a Key marker) have `KeyUnrest_Level == 0`.
+    """
+    target_powers = [
+        p for p in (powers if powers is not None else KEY_POWER_ZONES.keys())
+        if p in KEY_POWER_ZONES
+    ]
+    need_decode = decoded is None and any(
+        (unrest_count_overrides is None or p not in unrest_count_overrides)
+        for p in target_powers
+    )
+    if need_decode:
+        decoded, _ = decode_spaces(live_map, map_json)
+
+    unrest_keys_by_power: Dict[str, List[str]] = {p: [] for p in target_powers}
+    if decoded is not None:
+        for sp_name, sp in sorted(decoded.items()):
+            if sp.get("key") and sp.get("unrest") and sp.get("controller") in unrest_keys_by_power:
+                unrest_keys_by_power[sp["controller"]].append(sp_name)
+
+    actions: List[dict] = []
+    notes: List[str] = []
+    by_power: Dict[str, dict] = {}
+    drifts: List[str] = []
+
+    for p in target_powers:
+        info = inspect_power_card_key_slots(power_cards_map, p)
+        slots = info["slots"]
+        if not slots:
             continue
-        bn = str(pc.get("basicName") or "")
-        x = int(pc.get("x") or 0)
-        y = int(pc.get("y") or 0)
-        if bn == "":
-            raw_slots.append((x, y))
-        elif bn == key_basic or "Key" in bn:
-            raw_keys.append(pc)
+        if occupied_slot_overrides is not None and p in occupied_slot_overrides:
+            occ_idxs = set(occupied_slot_overrides[p])
+        else:
+            occ_idxs = {s["slotIdx"] for s in slots if s["hasKey"]}
+        empty_idxs = [s["slotIdx"] for s in slots if s["slotIdx"] not in occ_idxs]
 
-    raw_slots.sort(key=lambda pt: (round(pt[1] / 30), pt[0]))
+        if unrest_count_overrides is not None and p in unrest_count_overrides:
+            unrest_count = max(0, int(unrest_count_overrides[p]))
+        else:
+            unrest_count = len(unrest_keys_by_power[p])
 
-    keys_on_card: List[dict] = []
-    for kpc in raw_keys:
-        kx, ky = int(kpc.get("x") or 0), int(kpc.get("y") or 0)
-        best_idx = 0
-        best_d = 10**9
-        for idx, (sx, sy) in enumerate(raw_slots):
-            d = math.hypot(kx - sx, ky - sy)
-            if d < best_d:
-                best_d = d
-                best_idx = idx
-        keys_on_card.append({"id": kpc["id"], "x": kx, "y": ky, "slotIdx": best_idx, "piece": kpc})
-    keys_on_card.sort(key=lambda item: (item["slotIdx"], item["x"]))
-    return raw_slots, keys_on_card
+        eff_count = min(unrest_count, len(empty_idxs))
+        desired_idxs = set(empty_idxs[-eff_count:]) if eff_count > 0 else set()
+        current_idxs = {s["slotIdx"] for s in slots if s["unrest"]}
+
+        to_clear = sorted(current_idxs - desired_idxs)
+        to_cover = sorted(desired_idxs - current_idxs)
+
+        for idx in to_clear:
+            sid = slots[idx]["id"]
+            if sid:
+                actions.append({"op": "command", "pieceId": sid, "command": "ToggleUnrest", "actor": actor})
+                notes.append(f"Clear {p} Power Card KeyUnrest slot #{idx + 1} ({sid})")
+        for idx in to_cover:
+            sid = slots[idx]["id"]
+            if sid:
+                actions.append({"op": "command", "pieceId": sid, "command": "ToggleUnrest", "actor": actor})
+                notes.append(f"Cover {p} Power Card KeyUnrest slot #{idx + 1} ({sid})")
+
+        in_sync = (current_idxs == desired_idxs)
+        if not in_sync:
+            cur_lbl = [i + 1 for i in sorted(current_idxs)]
+            des_lbl = [i + 1 for i in sorted(desired_idxs)]
+            u_names = unrest_keys_by_power.get(p) or []
+            u_note = f" [{', '.join(u_names)}]" if u_names else ""
+            drifts.append(
+                f"{p} Power Card KeyUnrest: {len(current_idxs)} slot(s) covered ({cur_lbl}) "
+                f"vs {unrest_count} key(s) in unrest{u_note} (expected slots {des_lbl})"
+            )
+
+        by_power[p] = {
+            "unrestKeyCount": unrest_count,
+            "unrestKeys": list(unrest_keys_by_power.get(p) or []),
+            "occupiedKeySlots": sorted(occ_idxs),
+            "currentUnrestSlots": sorted(current_idxs),
+            "desiredUnrestSlots": sorted(desired_idxs),
+            "toClear": to_clear,
+            "toCover": to_cover,
+            "inSync": in_sync,
+        }
+
+    return {
+        "actions": actions,
+        "notes": notes,
+        "drifts": drifts,
+        "byPower": by_power,
+        "inSync": len(drifts) == 0,
+    }
 
 
 def plan_key_capture(
@@ -944,6 +1086,7 @@ def plan_key_capture(
     new_power: str,
     *,
     actor: str,
+    sync_card_unrest: bool = True,
 ) -> dict:
     """
     Build an atomic `/api/batch` plan to transfer a Key space to `new_power`:
@@ -951,6 +1094,8 @@ def plan_key_capture(
         empty slot on its `Power Cards` Keys box (resetting Protestant/Unrest on the returning marker).
       - Moves the leftmost available Key marker from `new_power`'s `Power Cards` Keys box
         to `space_name` (if `new_power` is a Key-owning major power), preserving Religion & Unrest.
+      - Reconciles `Power Cards` `KeyBoxUnrest` overlays for affected powers (Rule 12.4) when
+        `sync_card_unrest=True`.
     """
     decoded, _ = decode_spaces(live_map, map_json)
     sp_idx, _ = build_space_lookup(map_json)
@@ -970,6 +1115,11 @@ def plan_key_capture(
             "oldController": sp["controller"],
             "newController": target_power,
             "alreadyControlled": True,
+            "oldKeyOwner": None,
+            "returnedSlotIdx": None,
+            "takenSlotIdx": None,
+            "keyHadUnrest": bool(sp["unrest"]),
+            "notes": [],
             "actions": [],
         }
 
@@ -984,12 +1134,25 @@ def plan_key_capture(
     key_was_protestant = False
     key_had_unrest = False
     hex_already_protestant = False
+    hex_had_unrest = False
     if hex_piece:
         hp = hex_piece.get("properties") or {}
         try:
             hex_already_protestant = int(str(hp.get("Status") or "1")) >= 11
         except ValueError:
             hex_already_protestant = False
+        hex_had_unrest = is_unrest_prop(hp.get("Unrest"))
+
+    old_key_owner: Optional[str] = None
+    returned_slot_idx: Optional[int] = None
+    taken_slot_idx: Optional[int] = None
+    post_occupied: Dict[str, Set[int]] = {}
+    post_unrest: Dict[str, int] = {}
+
+    unrest_counts_before: Counter = Counter()
+    for d_sp in decoded.values():
+        if d_sp.get("key") and d_sp.get("unrest"):
+            unrest_counts_before[d_sp["controller"]] += 1
 
     if old_key_piece is not None:
         kp = old_key_piece.get("properties") or {}
@@ -1001,7 +1164,7 @@ def plan_key_capture(
         if key_was_protestant:
             actions.append({"op": "command", "pieceId": old_key_piece["id"], "command": "Convert to Catholic", "actor": actor})
         if key_had_unrest:
-            actions.append({"op": "command", "pieceId": old_key_piece["id"], "command": "Unrest", "actor": actor})
+            actions.append({"op": "command", "pieceId": old_key_piece["id"], "command": "Remove Unrest", "actor": actor})
 
         slots, keys_on_card = _power_card_key_slots(power_cards_map, old_key_owner)
         if not slots:
@@ -1011,6 +1174,7 @@ def plan_key_capture(
         if not empty_idxs:
             raise ValueError(f"No empty Key slot found on Power Cards for {old_key_owner}.")
         return_idx = max(empty_idxs)
+        returned_slot_idx = return_idx
         rx, ry = slots[return_idx]
         actions.append({
             "op": "move",
@@ -1022,12 +1186,29 @@ def plan_key_capture(
             "actor": actor,
         })
         notes.append(f"Return {old_key_owner} Key ({old_key_piece['id']}) -> Power Cards slot #{return_idx + 1} ({rx},{ry})")
+        if old_key_owner in KEY_POWER_ZONES:
+            post_occupied[old_key_owner] = occupied_idxs | {return_idx}
+            post_unrest[old_key_owner] = max(0, unrest_counts_before[old_key_owner] - (1 if sp["unrest"] else 0))
+
+    effective_had_unrest = key_had_unrest or hex_had_unrest
 
     if target_power in KEY_POWER_ZONES:
         slots, keys_on_card = _power_card_key_slots(power_cards_map, target_power)
         if not keys_on_card:
             raise ValueError(f"No unused {target_power} Key markers remaining on Power Cards!")
         chosen = keys_on_card[0]
+        taken_slot_idx = chosen["slotIdx"]
+
+        # If transferring an Independent/Minor key that had Unrest on its base IndKey marker,
+        # clear Unrest off the base marker so Unrest lives on the Major Power Key marker
+        # (ensuring VASSAL's KeyVP and ProtestantSpaces macros stay balanced).
+        moved_hex_protestant = False
+        if old_key_piece is None and hex_piece is not None and hex_had_unrest:
+            actions.append({"op": "command", "pieceId": hex_piece["id"], "command": "Remove Unrest", "actor": actor})
+            if hex_already_protestant:
+                actions.append({"op": "command", "pieceId": hex_piece["id"], "command": "Convert to Catholic", "actor": actor})
+                moved_hex_protestant = True
+
         actions.append({
             "op": "move",
             "pieceId": chosen["id"],
@@ -1036,12 +1217,17 @@ def plan_key_capture(
             "actor": actor,
         })
         notes.append(f"Place {target_power} Key ({chosen['id']}) from slot #{chosen['slotIdx'] + 1} -> {canon_sp}")
-        if key_was_protestant and not hex_already_protestant:
+        if (key_was_protestant and not hex_already_protestant) or moved_hex_protestant:
             actions.append({"op": "command", "pieceId": chosen["id"], "command": "Convert to Protestant", "actor": actor})
             notes.append("Preserved Protestant religion on new Key")
-        if key_had_unrest:
+        if effective_had_unrest:
             actions.append({"op": "command", "pieceId": chosen["id"], "command": "Unrest", "actor": actor})
             notes.append("Preserved Unrest on new Key")
+
+        target_occ = {k["slotIdx"] for k in keys_on_card}
+        target_occ.discard(taken_slot_idx)
+        post_occupied[target_power] = target_occ
+        post_unrest[target_power] = unrest_counts_before[target_power] + (1 if effective_had_unrest else 0)
     else:
         if hex_piece is not None:
             ctrl_cmd = (POWERS.get(target_power) or {}).get("controlCommand")
@@ -1054,7 +1240,7 @@ def plan_key_capture(
             if key_was_protestant and not hex_already_protestant:
                 actions.append({"op": "command", "pieceId": hex_piece["id"], "command": "Convert to Protestant", "actor": actor})
                 notes.append("Preserved Protestant religion on base hex marker")
-            if key_had_unrest and not is_unrest_prop((hex_piece.get("properties") or {}).get("Unrest")):
+            if key_had_unrest and not hex_had_unrest:
                 actions.append({"op": "command", "pieceId": hex_piece["id"], "command": "Unrest", "actor": actor})
                 notes.append("Preserved Unrest on base hex marker")
         elif target_power != sp["home"]:
@@ -1063,11 +1249,29 @@ def plan_key_capture(
                 "Only Key-owning major powers (Ottoman/Hapsburgs/England/France/Papacy) or the space's home power can hold it directly."
             )
 
+    if sync_card_unrest and post_occupied:
+        sync_plan = plan_power_card_key_unrest_sync(
+            live_map,
+            power_cards_map,
+            map_json,
+            powers=list(post_occupied.keys()),
+            unrest_count_overrides=post_unrest,
+            occupied_slot_overrides=post_occupied,
+            actor=actor,
+            decoded=decoded,
+        )
+        actions.extend(sync_plan["actions"])
+        notes.extend(sync_plan["notes"])
+
     return {
         "space": canon_sp,
         "oldController": old_ctrl,
         "newController": target_power,
         "alreadyControlled": False,
+        "oldKeyOwner": old_key_owner,
+        "returnedSlotIdx": returned_slot_idx,
+        "takenSlotIdx": taken_slot_idx,
+        "keyHadUnrest": effective_had_unrest,
         "notes": notes,
         "actions": actions,
     }

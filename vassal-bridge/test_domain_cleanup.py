@@ -2241,5 +2241,172 @@ class TestDomainCleanupAndFixes(unittest.TestCase):
         self.assertEqual(handoff["parallelCheckPowers"], [])
 
 
+    def test_power_card_key_unrest_sync_captures_and_vp_audit(self) -> None:
+        from his_cli.domain import (
+            compute_vp_audit,
+            inspect_power_card_key_slots,
+            plan_key_capture,
+            plan_power_card_key_unrest_sync,
+        )
+
+        # Build realistic 2-row Ottoman (11 slots: 0..5 empty, 6..10 keys) & 3-row Hapsburg (14 slots: 0..9 empty, 10..13 keys)
+        def _ott_slots(unrest_idxs: set[int], key_idxs: set[int]) -> list[dict]:
+            coords = [
+                (99, 615), (211, 615), (324, 615), (436, 615), (549, 615), (661, 615),
+                (99, 725), (211, 725), (324, 725), (436, 725), (549, 725),
+            ]
+            out = []
+            for idx, (x, y) in enumerate(coords):
+                out.append({
+                    "id": f"oslot{idx}", "basicName": "", "name": "", "zone": "Ottoman Keys",
+                    "x": x, "y": y, "properties": {"KeyUnrest_Level": 1 if idx in unrest_idxs else 0},
+                })
+                if idx in key_idxs:
+                    out.append({
+                        "id": f"okey{idx}", "basicName": "Ottoman Key", "name": "N", "zone": "Ottoman Keys",
+                        "x": x, "y": y, "properties": {"Power": "Ottoman", "Religion": "1", "Unrest": "N"},
+                    })
+            return out
+
+        def _hap_slots(unrest_idxs: set[int], key_idxs: set[int]) -> list[dict]:
+            coords = [
+                (1372, 499), (1485, 499), (1599, 499), (1712, 499), (1825, 499),
+                (1372, 612), (1485, 612), (1599, 612), (1712, 612), (1825, 612),
+                (1372, 725), (1485, 725), (1599, 725), (1712, 725),
+            ]
+            out = []
+            for idx, (x, y) in enumerate(coords):
+                out.append({
+                    "id": f"hslot{idx}", "basicName": "", "name": "", "zone": "Hapsburg Keys",
+                    "x": x, "y": y, "properties": {"KeyUnrest_Level": 1 if idx in unrest_idxs else 0},
+                })
+                if idx in key_idxs:
+                    out.append({
+                        "id": f"hkey{idx}", "basicName": "Hapsburg Key", "name": "N", "zone": "Hapsburg Keys",
+                        "x": x, "y": y, "properties": {"Power": "Hapsburg", "Religion": "1", "Unrest": "N"},
+                    })
+            return out
+
+        def _map_key(pid: str, loc: str, owner: str, unrest: bool = False) -> dict:
+            bn = "Hapsburg Key" if owner == "Hapsburgs" else f"{owner} Key"
+            return _piece(
+                pid, name="Y" if unrest else "N", basic=bn, loc=loc,
+                props={"Power": owner, "Religion": "1", "Unrest": "Y" if unrest else "N"},
+            )
+
+        # 1. Inspect slot sorting across 2 rows (Ottoman)
+        pc_2u = {"pieces": _ott_slots(unrest_idxs=set(), key_idxs={6, 7, 8, 9, 10})}
+        insp = inspect_power_card_key_slots(pc_2u, "Ottoman")
+        self.assertEqual([s["id"] for s in insp["slots"]], [f"oslot{i}" for i in range(11)])
+        self.assertEqual([s["slotIdx"] for s in insp["slots"] if s["hasKey"]], [6, 7, 8, 9, 10])
+
+        # 2. 2 Ottoman keys in unrest (Athens & Salonika) -> covers rightmost 2 empty slots (oslot4, oslot5)
+        live_2u = {"pieces": [
+            _map_key("ok_ist", "Istanbul", "Ottoman", False),
+            _map_key("ok_ath", "Athens", "Ottoman", True),
+            _map_key("ok_sal", "Salonika", "Ottoman", True),
+            _map_key("ok_bud", "Buda", "Ottoman", False),
+        ]}
+        sync2 = plan_power_card_key_unrest_sync(live_2u, pc_2u, self.map_json, powers=["Ottoman"], actor="Hapsburgs")
+        self.assertFalse(sync2["inSync"])
+        self.assertEqual(
+            sync2["actions"],
+            [
+                {"op": "command", "pieceId": "oslot4", "command": "ToggleUnrest", "actor": "Hapsburgs"},
+                {"op": "command", "pieceId": "oslot5", "command": "ToggleUnrest", "actor": "Hapsburgs"},
+            ],
+        )
+
+        # 3. Clearing 1 unrest key -> clears leftmost covered slot (oslot4), leaves oslot5 covered
+        pc_covered2 = {"pieces": _ott_slots(unrest_idxs={4, 5}, key_idxs={6, 7, 8, 9, 10})}
+        live_1u = {"pieces": [
+            _map_key("ok_ist", "Istanbul", "Ottoman", False),
+            _map_key("ok_ath", "Athens", "Ottoman", False),
+            _map_key("ok_sal", "Salonika", "Ottoman", True),
+            _map_key("ok_bud", "Buda", "Ottoman", False),
+        ]}
+        sync1 = plan_power_card_key_unrest_sync(live_1u, pc_covered2, self.map_json, powers=["Ottoman"], actor="Ottoman")
+        self.assertEqual(
+            sync1["actions"],
+            [{"op": "command", "pieceId": "oslot4", "command": "ToggleUnrest", "actor": "Ottoman"}],
+        )
+
+        # 4. Clearing ALL unrest keys (0 unrest) -> clears all covered slots (guards against empty[-0:])
+        live_0u = {"pieces": [_map_key("ok_ist", "Istanbul", "Ottoman", False)]}
+        sync0 = plan_power_card_key_unrest_sync(live_0u, pc_covered2, self.map_json, powers=["Ottoman"], actor="Ottoman")
+        self.assertEqual(
+            sync0["actions"],
+            [
+                {"op": "command", "pieceId": "oslot4", "command": "ToggleUnrest", "actor": "Ottoman"},
+                {"op": "command", "pieceId": "oslot5", "command": "ToggleUnrest", "actor": "Ottoman"},
+            ],
+        )
+
+        # 5. Self-healing: stale unrest on a slot holding a Key marker is cleared while true unrest shifts to empty slot
+        pc_drifted = {"pieces": _ott_slots(unrest_idxs={6}, key_idxs={6, 7, 8, 9, 10})}
+        sync_heal = plan_power_card_key_unrest_sync(live_1u, pc_drifted, self.map_json, powers=["Ottoman"], actor="GM")
+        self.assertEqual(
+            sync_heal["actions"],
+            [
+                {"op": "command", "pieceId": "oslot6", "command": "ToggleUnrest", "actor": "GM"},
+                {"op": "command", "pieceId": "oslot5", "command": "ToggleUnrest", "actor": "GM"},
+            ],
+        )
+
+        # 6. Capture CLEAN Ottoman key (Buda) by Hapsburgs (who already has 1 unrest key on hslot9):
+        #    - Ottoman (2 unrest keys on oslot4,5): key returns to oslot5 -> clear oslot5, cover oslot3!
+        #    - Hapsburgs (1 unrest key on hslot9, keys on 10..13): hkey10 leaves -> clear hslot9, cover hslot10!
+        live_cap_clean = {"pieces": [
+            _map_key("ok_ath", "Athens", "Ottoman", True),
+            _map_key("ok_sal", "Salonika", "Ottoman", True),
+            _map_key("ok_bud", "Buda", "Ottoman", False),
+            _map_key("hk_vie", "Vienna", "Hapsburgs", True),
+        ]}
+        pc_both = {"pieces": _ott_slots({4, 5}, {6, 7, 8, 9, 10}) + _hap_slots({9}, {10, 11, 12, 13})}
+        cap_clean = plan_key_capture(live_cap_clean, pc_both, self.map_json, "Buda", "Hapsburgs", actor="Hapsburgs")
+        toggle_ids = [a["pieceId"] for a in cap_clean["actions"] if a.get("command") == "ToggleUnrest"]
+        self.assertEqual(toggle_ids, ["oslot5", "oslot3", "hslot9", "hslot10"])
+
+        # 7. Capture UNRESTED Ottoman key (Athens) by Hapsburgs (0 prior unrest keys):
+        #    - Ottoman clears Remove Unrest on ok_ath, returns to oslot5 -> clears oslot5, keeps oslot4!
+        #    - Hapsburgs places hkey10 on Athens, adds Unrest -> covers hslot10!
+        pc_both_h0 = {"pieces": _ott_slots({4, 5}, {6, 7, 8, 9, 10}) + _hap_slots(set(), {10, 11, 12, 13})}
+        live_cap_unr = {"pieces": [
+            _map_key("ok_ath", "Athens", "Ottoman", True),
+            _map_key("ok_sal", "Salonika", "Ottoman", True),
+            _map_key("ok_bud", "Buda", "Ottoman", False),
+        ]}
+        cap_unr = plan_key_capture(live_cap_unr, pc_both_h0, self.map_json, "Athens", "Hapsburgs", actor="Hapsburgs")
+        self.assertIn({"op": "command", "pieceId": "ok_ath", "command": "Remove Unrest", "actor": "Hapsburgs"}, cap_unr["actions"])
+        self.assertIn({"op": "command", "pieceId": "hkey10", "command": "Unrest", "actor": "Hapsburgs"}, cap_unr["actions"])
+        toggle_ids_u = [a["pieceId"] for a in cap_unr["actions"] if a.get("command") == "ToggleUnrest"]
+        self.assertEqual(toggle_ids_u, ["oslot5", "hslot10"])
+
+        # 8. Capture UNRESTED Independent key (Florence base IndKey with Unrest='Y') by Hapsburgs:
+        #    clears Remove Unrest on IndKey, sets Unrest on Hapsburg Key, covers hslot10!
+        live_ind_u = {"pieces": [
+            _piece("flor_ind", name="Y", basic="", loc="Florence", props={"Status": "1", "Unrest": "Y"}),
+        ]}
+        cap_ind = plan_key_capture(live_ind_u, pc_both_h0, self.map_json, "Florence", "Hapsburgs", actor="Hapsburgs")
+        self.assertIn({"op": "command", "pieceId": "flor_ind", "command": "Remove Unrest", "actor": "Hapsburgs"}, cap_ind["actions"])
+        self.assertIn({"op": "command", "pieceId": "hkey10", "command": "Unrest", "actor": "Hapsburgs"}, cap_ind["actions"])
+        self.assertIn({"op": "command", "pieceId": "hslot10", "command": "ToggleUnrest", "actor": "Hapsburgs"}, cap_ind["actions"])
+
+        # 9. vp-audit detects Power Card KeyUnrest drift when Map unrest keys != Power Card overlays, and clears once synced
+        vp_state_drift = {
+            "turn": {"turn": 2},
+            "globalProperties": {"OttomanVP": 0, "HapsburgVP": 0, "EnglandVP": 0, "FranceVP": 0, "PapacyVP": 15, "ProtestantVP": 0, "ProtestantSpaces": 0},
+            "maps": {"Map": live_2u, "Power Cards": pc_2u, "Religion": {"pieces": []}},
+        }
+        aud_drift = compute_vp_audit(vp_state_drift, self.map_json)
+        self.assertTrue(any("Ottoman Power Card KeyUnrest" in d and "--sync-key-unrest" in d for d in aud_drift["drifts"]))
+        self.assertFalse(aud_drift["keyUnrestCardSync"]["Ottoman"]["inSync"])
+
+        vp_state_ok = {**vp_state_drift, "maps": {"Map": live_2u, "Power Cards": pc_covered2, "Religion": {"pieces": []}}}
+        aud_ok = compute_vp_audit(vp_state_ok, self.map_json)
+        self.assertFalse(any("Power Card KeyUnrest" in d for d in aud_ok["drifts"]))
+        self.assertTrue(aud_ok["keyUnrestCardSync"]["Ottoman"]["inSync"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

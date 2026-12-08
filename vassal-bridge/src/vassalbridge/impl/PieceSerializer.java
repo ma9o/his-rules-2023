@@ -1,6 +1,7 @@
 package vassalbridge.impl;
 
 import VASSAL.build.GameModule;
+import VASSAL.counters.ActionButton;
 import VASSAL.counters.BasicPiece;
 import VASSAL.counters.Deck;
 import VASSAL.counters.Decorator;
@@ -287,31 +288,122 @@ public final class PieceSerializer {
     return key.endsWith("Rpt") || "Layer".equals(key) || "InventoryOrder".equals(key);
   }
 
+  public static final class ResolvedPieceCommand {
+    public final String label;
+    public final KeyStroke keyStroke;
+    public final boolean actionButton;
+
+    public ResolvedPieceCommand(String label, KeyStroke keyStroke, boolean actionButton) {
+      this.label = label;
+      this.keyStroke = keyStroke;
+      this.actionButton = actionButton;
+    }
+  }
+
   public static List<Map<String, Object>> extractKeyCommands(GamePiece p) {
     List<Map<String, Object>> out = new ArrayList<>();
-    Object raw = p.getProperty(Properties.KEY_COMMANDS);
-    if (!(raw instanceof KeyCommand[])) return out;
-    KeyCommand[] cmds = (KeyCommand[]) raw;
     Set<String> seen = new HashSet<>();
-    for (KeyCommand kc : cmds) {
-      if (kc == null || !kc.isEnabled() || kc.isMenuSeparator() || kc instanceof KeyCommandSubMenu) {
-        continue;
-      }
-      String name = kc.getName();
-      if (isBlank(name)) continue;
-      NamedKeyStroke nks = kc.getNamedKeyStroke();
-      KeyStroke ks = kc.getKeyStroke();
-      String namedKey = (nks != null && nks.isNamed()) ? nks.getName() : null;
-      String dedup = name + "|" + (namedKey != null ? namedKey : String.valueOf(ks));
-      if (!seen.add(dedup)) continue;
+    Object raw = p.getProperty(Properties.KEY_COMMANDS);
+    if (raw instanceof KeyCommand[]) {
+      KeyCommand[] cmds = (KeyCommand[]) raw;
+      for (KeyCommand kc : cmds) {
+        if (kc == null || !kc.isEnabled() || kc.isMenuSeparator() || kc instanceof KeyCommandSubMenu) {
+          continue;
+        }
+        String name = kc.getName();
+        if (isBlank(name)) continue;
+        NamedKeyStroke nks = kc.getNamedKeyStroke();
+        KeyStroke ks = kc.getKeyStroke();
+        String namedKey = (nks != null && nks.isNamed()) ? nks.getName() : null;
+        String dedup = name + "|" + (namedKey != null ? namedKey : String.valueOf(ks));
+        if (!seen.add(dedup)) continue;
 
-      Map<String, Object> m = new LinkedHashMap<>();
-      m.put("name", name);
-      if (namedKey != null) m.put("namedKey", namedKey);
-      if (ks != null) m.put("keyStroke", ks.toString());
-      out.add(m);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", name);
+        if (namedKey != null) m.put("namedKey", namedKey);
+        if (ks != null) m.put("keyStroke", ks.toString());
+        out.add(m);
+      }
+    }
+
+    // Also expose click-triggered ActionButton traits (e.g., Power Card KeyBoxUnrest ToggleUnrest).
+    GamePiece cur = Decorator.getOutermost(p);
+    while (cur instanceof Decorator) {
+      if (cur instanceof ActionButton) {
+        ActionButton ab = (ActionButton) cur;
+        String desc = ab.getDescriptionField();
+        List<NamedKeyStroke> strokes = ab.getNamedKeyStrokeList();
+        if (strokes != null) {
+          for (NamedKeyStroke nks : strokes) {
+            if (nks == null || nks.isNull()) continue;
+            KeyStroke ks = nks.getKeyStroke();
+            if (ks == null) continue;
+            String namedKey = nks.isNamed() ? nks.getName() : null;
+            String name = !isBlank(desc) ? desc.trim() : (!isBlank(namedKey) ? namedKey : ks.toString());
+            String dedup = name + "|" + (namedKey != null ? namedKey : String.valueOf(ks));
+            if (!seen.add(dedup)) continue;
+
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("name", name);
+            if (namedKey != null) m.put("namedKey", namedKey);
+            m.put("keyStroke", ks.toString());
+            m.put("actionButton", true);
+            out.add(m);
+          }
+        }
+      }
+      cur = ((Decorator) cur).getInner();
     }
     return out;
+  }
+
+  public static ResolvedPieceCommand resolvePieceCommand(GamePiece p, String commandName, String keyName) {
+    KeyCommand matched = findMatchingKeyCommand(p, commandName, keyName);
+    if (matched != null) {
+      return new ResolvedPieceCommand(matched.getName(), resolveKeyStroke(matched), false);
+    }
+
+    String normCmd = isBlank(commandName) ? null : normalizeKey(commandName);
+    String normKey = isBlank(keyName) ? null : normalizeKey(keyName);
+    ResolvedPieceCommand ciMatch = null;
+    ResolvedPieceCommand keyMatch = null;
+
+    GamePiece cur = Decorator.getOutermost(p);
+    while (cur instanceof Decorator) {
+      if (cur instanceof ActionButton) {
+        ActionButton ab = (ActionButton) cur;
+        String desc = ab.getDescriptionField();
+        String normDesc = isBlank(desc) ? null : normalizeKey(desc);
+        List<NamedKeyStroke> strokes = ab.getNamedKeyStrokeList();
+        if (strokes != null) {
+          for (NamedKeyStroke nks : strokes) {
+            if (nks == null || nks.isNull()) continue;
+            KeyStroke ks = nks.getKeyStroke();
+            if (ks == null) continue;
+            String nk = nks.isNamed() ? nks.getName() : null;
+            String normNk = isBlank(nk) ? null : normalizeKey(nk);
+            String label = !isBlank(desc) ? desc.trim() : (!isBlank(nk) ? nk : ks.toString());
+
+            if (commandName != null) {
+              if ((!isBlank(desc) && commandName.equals(desc.trim())) || (nk != null && commandName.equals(nk))) {
+                return new ResolvedPieceCommand(label, ks, true);
+              }
+              if (ciMatch == null && ((normDesc != null && normDesc.equals(normCmd)) || (normNk != null && normNk.equals(normCmd)))) {
+                ciMatch = new ResolvedPieceCommand(label, ks, true);
+              }
+            }
+            if (normKey != null && normNk != null && normNk.equals(normKey)) {
+              keyMatch = new ResolvedPieceCommand(label, ks, true);
+            } else if (normCmd != null && normNk != null && normNk.equals(normCmd) && keyMatch == null) {
+              keyMatch = new ResolvedPieceCommand(label, ks, true);
+            }
+          }
+        }
+      }
+      cur = ((Decorator) cur).getInner();
+    }
+    if (ciMatch != null) return ciMatch;
+    return keyMatch;
   }
 
   public static KeyCommand findMatchingKeyCommand(GamePiece p, String commandName, String keyName) {

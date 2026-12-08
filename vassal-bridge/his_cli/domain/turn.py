@@ -31,6 +31,7 @@ from .data import (
 from .diplomacy import DiplomacyState, extract_rulers
 from .foreign_war import extract_foreign_wars, is_foreign_war_card_title
 from .religion import extract_active_debaters
+from .units import plan_power_card_key_unrest_sync
 from .validation import make_validation
 
 
@@ -492,6 +493,10 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
     if gp_prot != prot_spaces_clean:
         drifts.append(f"ProtestantSpaces: unrest-free board count={prot_spaces_clean} (unrest={prot_spaces_unrest}) vs VASSAL={gp_prot}")
 
+    key_unrest_sync = plan_power_card_key_unrest_sync(live_map, pc_map, map_json, decoded=decoded)
+    for kd in key_unrest_sync["drifts"]:
+        drifts.append(f"{kd} — run `./his vp-audit --sync-key-unrest`")
+
     return {
         "turn": turn,
         "sLeagueActive": sl_active,
@@ -502,6 +507,7 @@ def compute_vp_audit(state: dict, map_json: dict, tables: Optional[dict] = None)
         "breakdown": breakdown,
         "drifts": drifts,
         "victoryAlerts": victory_alerts,
+        "keyUnrestCardSync": key_unrest_sync["byPower"],
     }
 
 

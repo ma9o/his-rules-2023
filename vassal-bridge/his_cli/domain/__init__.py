@@ -19,6 +19,7 @@ from .combat import (
 )
 from .data import (
     HOME_CARD_RULER_ZONES,
+    KEY_POWER_ZONES,
     LEADER_OWNERS,
     MINOR_POWERS,
     NAVAL_LEADERS,
@@ -119,8 +120,10 @@ from .units import (
     compute_all_forces,
     compute_power_forces,
     format_all_forces_lines,
+    inspect_power_card_key_slots,
     plan_build,
     plan_key_capture,
+    plan_power_card_key_unrest_sync,
     plan_unit_adjustment,
     plan_winter_cleanup,
 )
@@ -139,6 +142,7 @@ __all__ = [
     "REFORMER_NAMES",
     "NAVAL_LEADERS",
     "HOME_CARD_RULER_ZONES",
+    "KEY_POWER_ZONES",
     "lookup_event_card_spec",
     "resolve_refo_event_bundle",
     "NAVAL_UNIT_KINDS",
@@ -206,7 +210,9 @@ __all__ = [
     "format_all_forces_lines",
     "plan_unit_adjustment",
     "plan_build",
+    "inspect_power_card_key_slots",
     "plan_key_capture",
+    "plan_power_card_key_unrest_sync",
     "check_winter_violations",
     "plan_winter_cleanup",
     # turn

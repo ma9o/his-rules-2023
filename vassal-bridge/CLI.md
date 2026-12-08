@@ -41,7 +41,7 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
 | `./his path` | Shortest land path and optional friendly/LOC trace (including sea zones).<br>`<origin> <dest> [--power P] [--no-passes]` |
 | `./his spring-targets` | Rule 10 legal Spring Deployment destinations & blocked seas.<br>`[--power P]` |
 | `./his interceptors` | Rule 13.2 legal interceptors, defenders, or sea-zone anti-piracy dice.<br>`<dest> [--mover P] [--origin S] [--target P]` |
-| `./his vp-audit` | Exact board VP breakdown vs VASSAL `GlobalProperties` + automatic victory triggers. |
+| `./his vp-audit` | Exact board VP breakdown vs VASSAL `GlobalProperties`, Power Card KeyUnrest alignment (`--sync-key-unrest` to repair), and automatic victory triggers. |
 | `./his card` | Search `rules/cards.json` by 1+ card `#`, ID, or title substring.<br>`[<query...>] [--category Home\|Mandatory\|Response\|Combat\|Event] [--deck D] [--text]` |
 | `./his discards` / `played` | Public Discard Pile, Removed From Game, and Played Home Cards (fog-of-war safe).<br>`[--category C] [--text]` |
 | `./his table` | Print static HIS tables: `debaters`, `dow`, `chateau`, `newworld`, `pregnancy`, `protestant`, `powers`, `leaders`.<br>`[<topic>]` |
@@ -202,7 +202,7 @@ All mutating board verbs check physical/map legality (unknown spaces, insufficie
   ```bash
   ./his flip <space> [--religion Catholic|Protestant] [--controller P] [--unrest clear|on] [--marker <Slot>] [--remove-marker <Slot>] [--free] [--override "<reason>"] [--force] [--actor P] [--dry-run]
   ```
-  - Automatically delegates Key-space `--controller` changes to atomic Map ↔ Power Cards Key swaps (preserving religion/unrest), auto-deploys Electorate regulars on Protestant conversion, and spawns/removes palette space markers (`Fortress`, `Pirate Haven`, etc.) validated against `/api/meta`.
+  - Automatically delegates Key-space `--controller` changes to atomic Map ↔ Power Cards Key swaps (preserving religion/unrest), syncs Power Card KeyUnrest overlays whenever a Key enters/leaves unrest or changes controller (Rule 12.4), auto-deploys Electorate regulars on Protestant conversion, and spawns/removes palette space markers (`Fortress`, `Pirate Haven`, etc.) validated against `/api/meta`.
 - **Leader & Reformer Relocation, Capture, Ransom, Elimination & Excommunication:**
   ```bash
   ./his leader <name> (--to <space> [--with <leader2,...>] | --capture <Power> | --ransom <space> | --eliminate | --excommunicate) [--actor P] [--override "<reason>"] [--force] [--dry-run]

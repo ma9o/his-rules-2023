@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from his_cli.domain import (
     HOME_CARD_RULER_ZONES,
+    KEY_POWER_ZONES,
     LEADER_OWNERS,
     MINOR_POWERS,
     POWERS,
@@ -26,6 +27,7 @@ from his_cli.domain import (
     extract_active_debaters,
     extract_rulers,
     get_space_lookup,
+    inspect_power_card_key_slots,
     is_foreign_war_card_title,
     is_leader_piece,
     is_schmalkaldic_active,
@@ -37,6 +39,7 @@ from his_cli.domain import (
     piece_display_name,
     plan_foreign_war_start,
     plan_key_capture,
+    plan_power_card_key_unrest_sync,
     resolve_refo_event_bundle,
     resolve_space_name,
     space_has_jesuit,
@@ -837,7 +840,7 @@ def cmd_retrieve(args: argparse.Namespace, ctx: CliContext) -> int:
 def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
     force, is_free, override_reason = resolve_override(args, ctx)
     map_json = load_map_json()
-    maps_req = "Map,Power Cards" if args.controller else "Map"
+    maps_req = "Map,Power Cards" if (args.controller or args.unrest) else "Map"
     state = http_get_json(ctx.base_url, "/api/state", {"viewer": ctx.viewer, "maps": maps_req})
     live_map = (state.get("maps") or {}).get("Map") or {}
     pc_map = (state.get("maps") or {}).get("Power Cards") or {}
@@ -935,6 +938,25 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             preview_bits.append(f"religion -> {want_rel_val}")
         if want_unrest_val is not None:
             preview_bits.append(f"unrest -> {'ON' if want_unrest_val else 'OFF'}")
+            if sp["key"] and sp["controller"] in KEY_POWER_ZONES and not is_key_ctrl_transfer:
+                ctrl_p = sp["controller"]
+                post_u = sum(
+                    1
+                    for k_nm, k_sp in decoded.items()
+                    if k_sp["key"]
+                    and k_sp["controller"] == ctrl_p
+                    and (want_unrest_val if k_nm == sp_name else k_sp["unrest"])
+                )
+                sync_preview = plan_power_card_key_unrest_sync(
+                    live_map,
+                    pc_map,
+                    map_json,
+                    powers=[ctrl_p],
+                    unrest_count_overrides={ctrl_p: post_u},
+                    actor=actor,
+                    decoded=decoded,
+                )
+                preview_bits.extend(sync_preview["notes"])
         if want_ctrl_val is not None:
             preview_bits.append(f"controller -> {want_ctrl_val}")
         if want_add_marker:
@@ -1042,6 +1064,28 @@ def cmd_flip(args: argparse.Namespace, ctx: CliContext) -> int:
             actions_done.append(f"unrest -> {'ON' if want_unrest_val else 'OFF'} via '{cmd_name}'")
             if not want_unrest_val and not is_free:
                 _, _, cp_summary = debit_impulse_cp(ctx, actor, 1)
+
+        if sp["key"] and sp["controller"] in KEY_POWER_ZONES and not is_key_ctrl_transfer:
+            ctrl_p = sp["controller"]
+            post_u = sum(
+                1
+                for k_nm, k_sp in decoded.items()
+                if k_sp["key"]
+                and k_sp["controller"] == ctrl_p
+                and (want_unrest_val if k_nm == sp_name else k_sp["unrest"])
+            )
+            sync_plan = plan_power_card_key_unrest_sync(
+                live_map,
+                pc_map,
+                map_json,
+                powers=[ctrl_p],
+                unrest_count_overrides={ctrl_p: post_u},
+                actor=actor,
+                decoded=decoded,
+            )
+            if sync_plan["actions"]:
+                post_batch(ctx, sync_plan["actions"], actor=actor)
+                actions_done.extend(sync_plan["notes"])
 
     if want_ctrl_val is not None:
         if sp["controller"] == want_ctrl_val:
@@ -1296,6 +1340,57 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
         actions.append({"op": "spawn", "slot": "Allied", "map": "Map", "region": region, "actor": actor})
         notes.append(f"Placed Allied marker in '{region}'")
 
+    affected_key_powers: Set[str] = set()
+    occupied_overrides: Dict[str, Set[int]] = {}
+    unrest_overrides: Dict[str, int] = {}
+    pc_work_pieces: List[dict] = [dict(p) for p in (pc_map.get("pieces") or [])]
+
+    def _seed_key_power(pwr: str) -> None:
+        if pwr not in KEY_POWER_ZONES or pwr in occupied_overrides:
+            return
+        affected_key_powers.add(pwr)
+        occupied_overrides[pwr] = {
+            s["slotIdx"] for s in inspect_power_card_key_slots(pc_map, pwr)["slots"] if s["hasKey"]
+        }
+        unrest_overrides[pwr] = sum(
+            1 for d_sp in decoded.values() if d_sp["key"] and d_sp["unrest"] and d_sp["controller"] == pwr
+        )
+
+    def _record_minor_key_plan(ksp: str, dest_power: str, plan: dict) -> None:
+        nonlocal pc_work_pieces
+        taken_ids = {
+            act["pieceId"]
+            for act in plan["actions"]
+            if act.get("op") == "move" and act.get("map") == "Map"
+        }
+        if taken_ids:
+            pc_work_pieces = [p for p in pc_work_pieces if p.get("id") not in taken_ids]
+
+        old_owner = plan.get("oldKeyOwner")
+        if old_owner in KEY_POWER_ZONES and plan.get("returnedSlotIdx") is not None:
+            _seed_key_power(old_owner)
+            occupied_overrides[old_owner].add(int(plan["returnedSlotIdx"]))
+            if decoded[ksp]["unrest"]:
+                unrest_overrides[old_owner] = max(0, unrest_overrides[old_owner] - 1)
+            ret_zone, ret_bn = KEY_POWER_ZONES[old_owner]
+            for act in plan["actions"]:
+                if act.get("op") == "move" and act.get("map") == "Power Cards":
+                    pc_work_pieces.append({
+                        "id": act["pieceId"],
+                        "basicName": ret_bn,
+                        "name": "N",
+                        "zone": ret_zone,
+                        "x": act["x"],
+                        "y": act["y"],
+                        "properties": {"Power": old_owner},
+                    })
+
+        if dest_power in KEY_POWER_ZONES and plan.get("takenSlotIdx") is not None:
+            _seed_key_power(dest_power)
+            occupied_overrides[dest_power].discard(int(plan["takenSlotIdx"]))
+            if plan.get("keyHadUnrest"):
+                unrest_overrides[dest_power] += 1
+
     if not args.deactivate:
         from_sources: Set[str] = {minor}
         from_sources.update(prev_allies)
@@ -1304,17 +1399,11 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
         from_sources.discard(by_power)
 
         ctrl_cmd = (POWERS.get(by_power) or {}).get("controlCommand")
-        used_key_ids = set()
         for ksp in key_spaces:
             if decoded[ksp]["controller"] in from_sources:
-                pc_filtered = {
-                    **pc_map,
-                    "pieces": [p for p in (pc_map.get("pieces") or []) if p.get("id") not in used_key_ids],
-                }
-                plan = plan_key_capture(live_map, pc_filtered, map_json, ksp, by_power, actor=actor)
-                for act in plan["actions"]:
-                    if act.get("op") == "move" and act.get("map") == "Map":
-                        used_key_ids.add(act["pieceId"])
+                pc_work = {**pc_map, "pieces": pc_work_pieces}
+                plan = plan_key_capture(live_map, pc_work, map_json, ksp, by_power, actor=actor, sync_card_unrest=False)
+                _record_minor_key_plan(ksp, by_power, plan)
                 actions.extend(plan["actions"])
                 notes.extend(plan.get("notes") or [f"Captured Key {ksp} -> {by_power}"])
         for nsp in non_key_spaces:
@@ -1328,7 +1417,9 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
             deact_sources.add(explicit_from)
         for ksp in key_spaces:
             if decoded[ksp]["controller"] in deact_sources:
-                plan = plan_key_capture(live_map, pc_map, map_json, ksp, minor, actor=actor)
+                pc_work = {**pc_map, "pieces": pc_work_pieces}
+                plan = plan_key_capture(live_map, pc_work, map_json, ksp, minor, actor=actor, sync_card_unrest=False)
+                _record_minor_key_plan(ksp, minor, plan)
                 actions.extend(plan["actions"])
                 notes.extend(plan.get("notes") or [f"Returned Key {ksp} -> {minor}"])
         for nsp in non_key_spaces:
@@ -1336,6 +1427,20 @@ def cmd_activate_minor(args: argparse.Namespace, ctx: CliContext) -> int:
             if sp["controller"] in deact_sources and sp.get("hexMarkerId"):
                 actions.append({"op": "command", "pieceId": sp["hexMarkerId"], "command": "Independent", "actor": actor})
                 notes.append(f"Returned {nsp} -> {minor} (Independent hex)")
+
+    if affected_key_powers:
+        sync_plan = plan_power_card_key_unrest_sync(
+            live_map,
+            pc_map,
+            map_json,
+            powers=sorted(affected_key_powers),
+            unrest_count_overrides=unrest_overrides,
+            occupied_slot_overrides=occupied_overrides,
+            actor=actor,
+            decoded=decoded,
+        )
+        actions.extend(sync_plan["actions"])
+        notes.extend(sync_plan["notes"])
 
     if args.dry_run:
         if ctx.as_json:
